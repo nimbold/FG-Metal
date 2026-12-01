@@ -209,7 +209,7 @@ typedef struct {
 typedef struct {
     uint64_t sequence;
     uint64_t sourcePresentOrdinal;
-    uint8_t disposition; // 1 = CAPTURE_READY, 2 = NO_CAPTURE
+    uint8_t disposition; // 1 = CAPTURE_READY, 2 = NO_CAPTURE, 3 = SOURCE_LOST
 } R132EstimatorTerminalEntry;
 
 static pthread_mutex_t r132EstimatorLock = PTHREAD_MUTEX_INITIALIZER;
@@ -222,6 +222,7 @@ static uint64_t r132NewestPublishedSequence;
 static uint64_t r132EstimatorStagePeak;
 static uint64_t r132EstimatorReadyCount;
 static uint64_t r132EstimatorNoCaptureCount;
+static uint64_t r132EstimatorSourceLostCount;
 static uint64_t r132EstimatorLateCaptureCount;
 static uint64_t r132EstimatorStageRefusalCount;
 static uint64_t r132EstimatorStageReclaimCount;
@@ -345,6 +346,7 @@ typedef struct {
     BOOL committed;      // copy encoded in the producer command buffer
     BOOL complete;       // producer command buffer completed successfully
     BOOL failed;         // preflight/allocation/copy/epoch failure
+    BOOL syncSignalEncoded; // exact R135 shared-event signal encoded for this sequence
     uint64_t committedNs;
     uint64_t completeNs;
 } R133CaptureRecord;
@@ -361,15 +363,52 @@ static void r133ClearCaptureAvailability(uint64_t sequence);
 static BOOL r133CaptureKnownForSequence(uint64_t sequence);
 static BOOL r133CaptureEnabled(void);
 static BOOL r133CaptureCommittedForSequence(uint64_t sequence);
+static BOOL r133CaptureReadyForFGForSequence(uint64_t sequence);
+static BOOL r133ProducerCopySucceededForSequence(uint64_t sequence);
+static void r133NoteCaptureSyncSignal(uint64_t sequence, BOOL encoded);
+static BOOL r135SyncEnabled(void);
 static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer);
-static void r135SyncArmForSequence(uint64_t sequence, id<MTLDevice> device,
+static BOOL r135SyncArmForSequence(uint64_t sequence, id<MTLDevice> device,
                                    id<MTLCommandBuffer> commandBuffer);
-static void r135SyncEncodeWaitForSequence(uint64_t sequence,
-                                          id<MTLCommandBuffer> commandBuffer);
+static id<MTLSharedEvent> r135SyncEncodeWaitForSequence(
+    uint64_t sequence, id<MTLCommandBuffer> commandBuffer,
+    BOOL *outEncoded, uint64_t *outExpectedGeneration);
+static BOOL r151TerminalizePendingCommittedSources(const char *reason,
+                                                   R123DisplayItem *currentItem);
+static BOOL r151ReserveGpuResource(BOOL producer, uint64_t sequence,
+                                   uint64_t *outToken);
+static void r151ReleaseUncommittedGpuResource(BOOL producer, uint64_t token);
+static BOOL r151CompleteGpuResource(BOOL producer, uint64_t sequence,
+                                   uint64_t token);
+static BOOL r151CompleteGpuResourceLocked(BOOL producer, uint64_t sequence,
+                                          uint64_t token);
+static BOOL r151GpuResourceIsTerminal(BOOL producer, uint64_t sequence,
+                                      uint64_t token,
+                                      BOOL *outActiveIdentityMatches);
+static BOOL r151RecordProducerCompletionLocked(uint64_t sequence,
+                                                uint64_t token,
+                                                BOOL success,
+                                                BOOL activeIdentityValidated);
+static void r151MarkGpuResourcesTerminal(BOOL producer, uint64_t sequence);
+static void r132QueueHistoryGapReset(void);
+static R123RuntimeEpochResult r127AdvanceRuntimeEpochLocked(uint32_t newMode);
 static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
                                    BOOL success, uint64_t completionNs);
+static void r133CaptureDidCompleteWithTerminalFlag(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, BOOL terminalSourceLost);
+static void r133CaptureDidCompleteForGpuResource(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, uint64_t resourceToken);
+static BOOL r133CaptureDidCompleteStateLocked(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, BOOL terminalSourceLost,
+    R133ActionList *actions, BOOL *outTestSink);
 static void r133ExecuteActions(R133ActionList *actions, BOOL testSink);
 static void r133EmitProbeSummary(const char *reason);
+static R132EstimatorStageEntry *r132FindStageLocked(uint64_t sequence);
+static void r132ClearStageEntryLocked(R132EstimatorStageEntry *entry);
+static void r133RemovePendingLocked(NSUInteger index);
 
 // R134 pair-level critical-path timeline. Instrumentation only: every entry
 // point records an instant that already exists; none of them decides anything.
@@ -494,6 +533,7 @@ enum {
     R137DirectReservationRefused = 1u << 8,
     R137DirectCapacityRefused = 1u << 9,
     R137DirectOwnershipAmbiguous = 1u << 10,
+    R137DirectSyncUnavailable = 1u << 11,
 };
 enum {
     R137PumpStateOff = 0,
@@ -541,7 +581,9 @@ static BOOL r132StageCapture(uint64_t sequence, uint64_t drawableID,
                              BOOL generationOnly);
 static void r132PublishPresentation(uint64_t sequence,
                                     uint64_t sourcePresentOrdinal,
-                                    R127SourceOwner owner);
+                                    R127SourceOwner owner,
+                                    R133ActionList *outActions,
+                                    BOOL *outTestSink);
 static void r132ReleaseStage(uint64_t sequence, uint64_t sourcePresentOrdinal);
 static void r132ResetForIntegrationTest(void);
 static FGMetalInternalFrame *r132InterpolateAdjacentPair(
@@ -2527,6 +2569,57 @@ static R123DisplayItem *r127PumpItemInFlight;
 static id<MTLTexture> r127CachedSourceTexture;
 static uint64_t r127CachedSourceSequence;
 static uint64_t r130CachedSourceEpoch;
+static pthread_mutex_t r151GpuResourceLock = PTHREAD_MUTEX_INITIALIZER;
+static NSUInteger r151OutstandingProducerCaptureResources;
+static NSUInteger r151PeakProducerCaptureResources;
+static uint64_t r151ProducerResourceCapacityRefusals;
+static uint64_t r151LateProducerCallbacks;
+static uint64_t r151OutstandingConsumerResources;
+static uint64_t r151PeakConsumerResources;
+static uint64_t r151LateConsumerCallbacks;
+static uint64_t r151TerminalLosses;
+static uint64_t r151FailureTriggeredOffTransitions;
+static uint64_t r151LossPumpReservationsRetired;
+static uint64_t r151LossPendingDispatchesRetired;
+static uint64_t r151ProducerFailures;
+static uint64_t r151ProducerStatusOverwrites;
+static uint64_t r151ProducerStatusRefusals;
+static uint64_t r151ProducerStatusMismatches;
+static uint64_t r151ConsumerTimeouts;
+static uint64_t r151ConsumerCommandFailures;
+static uint64_t r151SignalProofFailures;
+static uint64_t r151ConsumerResourceCapacityRefusals;
+static uint64_t r151ResourceAccountingMismatches;
+static uint64_t r151GpuResourceTokenSequence;
+static uint64_t r135SyncSignalsEncoded;
+static uint64_t r135SyncWaitsEncoded;
+static uint64_t r135SyncWaitSkips;
+#define kR151MaxProducerCaptureResources kR132EstimatorStageCapacity
+#define kR151MaxConsumerResources kR132EstimatorStageCapacity
+typedef struct {
+    uint64_t token;
+    uint64_t sequence;
+    BOOL terminal;
+    BOOL active;
+} R151GpuResourceRecord;
+typedef enum {
+    R151ProducerCompletionUnknown = 0,
+    R151ProducerCompletionPending = 1,
+    R151ProducerCompletionSucceeded = 2,
+    R151ProducerCompletionFailed = 3,
+} R151ProducerCompletionDisposition;
+typedef struct {
+    uint64_t sequence;
+    uint64_t resourceToken;
+    R151ProducerCompletionDisposition disposition;
+    BOOL leaseIdentityValidated;
+} R151ProducerCompletionRecord;
+#define kR151ProducerCompletionHistoryCapacity R127_SOURCE_OWNERSHIP_CAPACITY
+static R151GpuResourceRecord
+    r151ProducerResources[kR151MaxProducerCaptureResources];
+static R151GpuResourceRecord r151ConsumerResources[kR151MaxConsumerResources];
+static R151ProducerCompletionRecord
+    r151ProducerCompletionHistory[kR151ProducerCompletionHistoryCapacity];
 static uint64_t r127LastQueuedSourceSequence;
 static uint64_t r127MinimumSourceSequence;
 static BOOL r127EnableBoundaryResolved;
@@ -2551,9 +2644,13 @@ static uint64_t r130PendingFGDispatches;
 // Acquisition identity and AppFrameId retain their existing meaning. This
 // ordinal is assigned only at a logical SOURCE presentation boundary.
 static uint64_t r130NextSourcePresentOrdinal = 1;
+// The resolved frontier includes ordered physical dispatches and explicit
+// terminal losses. `Last...Dispatched` remains strictly WSI-issued.
+static uint64_t r130ResolvedSourcePresentOrdinal;
 static uint64_t r130LastSourcePresentOrdinalDispatched;
 static uint64_t r130SourcePresentOrderViolations;
 static BOOL r130AcquireAccountingAmbiguous;
+
 
 static void r130WaitForPriorCommittedSource(uint64_t sequence) {
     pthread_mutex_lock(&r127RuntimeLock);
@@ -2583,16 +2680,212 @@ static uint64_t r130AllocateSourcePresentOrdinalLocked(void) {
 static void r130MarkSourcePresentOrdinalDispatchedLocked(
     uint64_t sourcePresentOrdinal, uint64_t acquisitionId) {
     if (!sourcePresentOrdinal || sourcePresentOrdinal !=
-        r130LastSourcePresentOrdinalDispatched + 1) {
+        r130ResolvedSourcePresentOrdinal + 1) {
         ++r130SourcePresentOrderViolations;
         logLine("R130_SOURCE_PRESENT_ORDER=VIOLATION acquisitionId=%llu "
-                "sourcePresentOrdinal=%llu lastDispatched=%llu",
+                "sourcePresentOrdinal=%llu resolved=%llu physicalDispatched=%llu",
             (unsigned long long)acquisitionId,
             (unsigned long long)sourcePresentOrdinal,
+            (unsigned long long)r130ResolvedSourcePresentOrdinal,
             (unsigned long long)r130LastSourcePresentOrdinalDispatched);
         return;
     }
+    r130ResolvedSourcePresentOrdinal = sourcePresentOrdinal;
     r130LastSourcePresentOrdinalDispatched = sourcePresentOrdinal;
+}
+
+static BOOL r151ReserveGpuResource(BOOL producer, uint64_t sequence,
+                                   uint64_t *outToken) {
+    if (outToken) *outToken = 0;
+    if (!sequence) return NO;
+    // The producer result ring is owned by the runtime lock. Reserve the
+    // resource lease and its exact sequence/token status row as one operation
+    // so no admitted SOURCE can exist without a queryable completion identity.
+    pthread_mutex_lock(&r127RuntimeLock);
+    R151ProducerCompletionRecord *completion = producer
+        ? &r151ProducerCompletionHistory[
+            sequence % kR151ProducerCompletionHistoryCapacity] : NULL;
+    if (producer && completion->sequence >= sequence) {
+        ++r151ProducerStatusRefusals;
+        pthread_mutex_unlock(&r127RuntimeLock);
+        return NO;
+    }
+    pthread_mutex_lock(&r151GpuResourceLock);
+    R151GpuResourceRecord *records = producer
+        ? r151ProducerResources : r151ConsumerResources;
+    const NSUInteger capacity = producer
+        ? kR151MaxProducerCaptureResources : kR151MaxConsumerResources;
+    NSUInteger slot = capacity;
+    for (NSUInteger i = 0; i < capacity; ++i) {
+        if (!records[i].active) { slot = i; break; }
+    }
+    if (slot == capacity || r151GpuResourceTokenSequence == UINT64_MAX) {
+        if (producer) ++r151ProducerResourceCapacityRefusals;
+        else ++r151ConsumerResourceCapacityRefusals;
+        pthread_mutex_unlock(&r151GpuResourceLock);
+        pthread_mutex_unlock(&r127RuntimeLock);
+        return NO;
+    }
+    const uint64_t token = ++r151GpuResourceTokenSequence;
+    records[slot] = (R151GpuResourceRecord){
+        .token = token, .sequence = sequence, .terminal = NO, .active = YES,
+    };
+    if (producer) {
+        ++r151OutstandingProducerCaptureResources;
+        if (r151OutstandingProducerCaptureResources > r151PeakProducerCaptureResources)
+            r151PeakProducerCaptureResources = r151OutstandingProducerCaptureResources;
+        if (completion->sequence != 0) ++r151ProducerStatusOverwrites;
+        *completion = (R151ProducerCompletionRecord){
+            .sequence = sequence,
+            .resourceToken = token,
+            .disposition = R151ProducerCompletionPending,
+            .leaseIdentityValidated = NO,
+        };
+    } else {
+        ++r151OutstandingConsumerResources;
+        if (r151OutstandingConsumerResources > r151PeakConsumerResources)
+            r151PeakConsumerResources = r151OutstandingConsumerResources;
+    }
+    if (outToken) *outToken = token;
+    pthread_mutex_unlock(&r151GpuResourceLock);
+    pthread_mutex_unlock(&r127RuntimeLock);
+    return YES;
+}
+
+static void r151ReleaseUncommittedGpuResource(BOOL producer, uint64_t token) {
+    if (!token) return;
+    pthread_mutex_lock(&r151GpuResourceLock);
+    R151GpuResourceRecord *records = producer
+        ? r151ProducerResources : r151ConsumerResources;
+    const NSUInteger capacity = producer
+        ? kR151MaxProducerCaptureResources : kR151MaxConsumerResources;
+    BOOL found = NO;
+    for (NSUInteger i = 0; i < capacity; ++i) {
+        if (!records[i].active || records[i].token != token) continue;
+        records[i] = (R151GpuResourceRecord){0};
+        if (producer) {
+            if (r151OutstandingProducerCaptureResources > 0)
+                --r151OutstandingProducerCaptureResources;
+            else
+                ++r151ResourceAccountingMismatches;
+        } else {
+            if (r151OutstandingConsumerResources > 0)
+                --r151OutstandingConsumerResources;
+            else
+                ++r151ResourceAccountingMismatches;
+        }
+        found = YES;
+        break;
+    }
+    if (!found) ++r151ResourceAccountingMismatches;
+    pthread_mutex_unlock(&r151GpuResourceLock);
+}
+
+static BOOL r151CompleteGpuResourceLocked(BOOL producer, uint64_t sequence,
+                                          uint64_t token) {
+    if (!sequence || !token) return NO;
+    pthread_mutex_lock(&r151GpuResourceLock);
+    R151GpuResourceRecord *records = producer
+        ? r151ProducerResources : r151ConsumerResources;
+    const NSUInteger capacity = producer
+        ? kR151MaxProducerCaptureResources : kR151MaxConsumerResources;
+    BOOL found = NO;
+    BOOL terminal = NO;
+    for (NSUInteger i = 0; i < capacity; ++i) {
+        R151GpuResourceRecord *record = &records[i];
+        if (!record->active || record->token != token ||
+            record->sequence != sequence) continue;
+        if (record->terminal) {
+            terminal = YES;
+            if (producer) ++r151LateProducerCallbacks;
+            else ++r151LateConsumerCallbacks;
+        }
+        if (producer) {
+            if (r151OutstandingProducerCaptureResources > 0)
+                --r151OutstandingProducerCaptureResources;
+            else
+                ++r151ResourceAccountingMismatches;
+        } else {
+            if (r151OutstandingConsumerResources > 0)
+                --r151OutstandingConsumerResources;
+            else
+                ++r151ResourceAccountingMismatches;
+        }
+        *record = (R151GpuResourceRecord){0};
+        found = YES;
+        break;
+    }
+    if (!found) ++r151ResourceAccountingMismatches;
+    pthread_mutex_unlock(&r151GpuResourceLock);
+    return found && terminal;
+}
+
+static BOOL r151CompleteGpuResource(BOOL producer, uint64_t sequence,
+                                   uint64_t token) {
+    if (!sequence || !token) return NO;
+    pthread_mutex_lock(&r127RuntimeLock);
+    const BOOL terminal = r151CompleteGpuResourceLocked(producer, sequence,
+                                                         token);
+    pthread_mutex_unlock(&r127RuntimeLock);
+    return terminal;
+}
+
+static BOOL r151GpuResourceIsTerminal(BOOL producer, uint64_t sequence,
+                                      uint64_t token,
+                                      BOOL *outActiveIdentityMatches) {
+    if (outActiveIdentityMatches) *outActiveIdentityMatches = NO;
+    if (!sequence || !token) return NO;
+    BOOL terminal = NO;
+    pthread_mutex_lock(&r151GpuResourceLock);
+    R151GpuResourceRecord *records = producer
+        ? r151ProducerResources : r151ConsumerResources;
+    const NSUInteger capacity = producer
+        ? kR151MaxProducerCaptureResources : kR151MaxConsumerResources;
+    for (NSUInteger i = 0; i < capacity; ++i) {
+        if (records[i].active && records[i].sequence == sequence &&
+            records[i].token == token) {
+            if (outActiveIdentityMatches) *outActiveIdentityMatches = YES;
+            terminal = records[i].terminal;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&r151GpuResourceLock);
+    return terminal;
+}
+
+// Caller holds r127RuntimeLock. The status row remains independent of the R133
+// availability ring, whose slot may be cleared after estimator finalization.
+static BOOL r151RecordProducerCompletionLocked(uint64_t sequence,
+                                                uint64_t token,
+                                                BOOL success,
+                                                BOOL activeIdentityValidated) {
+    if (!sequence || !token) return NO;
+    R151ProducerCompletionRecord *record = &r151ProducerCompletionHistory[
+        sequence % kR151ProducerCompletionHistoryCapacity];
+    if (!activeIdentityValidated || record->sequence != sequence ||
+        record->resourceToken != token ||
+        record->disposition != R151ProducerCompletionPending) {
+        ++r151ProducerStatusMismatches;
+        return NO;
+    }
+    record->leaseIdentityValidated = YES;
+    record->disposition = success ? R151ProducerCompletionSucceeded
+                                  : R151ProducerCompletionFailed;
+    return YES;
+}
+
+static void r151MarkGpuResourcesTerminal(BOOL producer, uint64_t sequence) {
+    if (!sequence) return;
+    pthread_mutex_lock(&r151GpuResourceLock);
+    R151GpuResourceRecord *records = producer
+        ? r151ProducerResources : r151ConsumerResources;
+    const NSUInteger capacity = producer
+        ? kR151MaxProducerCaptureResources : kR151MaxConsumerResources;
+    for (NSUInteger i = 0; i < capacity; ++i) {
+        if (records[i].active && records[i].sequence == sequence)
+            records[i].terminal = YES;
+    }
+    pthread_mutex_unlock(&r151GpuResourceLock);
 }
 
 static void r130BeginTitleAcquisition(void) {
@@ -2903,6 +3196,202 @@ static void r127AbandonPumpItem(R123DisplayItem *item) {
     pthread_mutex_unlock(&r127RuntimeLock);
 }
 
+static BOOL r151TerminalizePendingCommittedSources(const char *reason,
+                                                   R123DisplayItem *currentItem) {
+    R123SourceTerminalLossRecord preflight[kR123MaxDepth] = {0};
+    R123SourceTerminalLossRecord retired[kR123MaxDepth] = {0};
+    NSUInteger preflightCount = 0, retiredCount = 0;
+    BOOL terminalized = NO;
+    uint64_t newEpoch = 0;
+    const char *refusal = NULL;
+    R123DisplayItem *effectiveCurrentItem = currentItem;
+    if (!reason || !*reason) reason = "unspecified-consumer-failure";
+
+    pthread_mutex_lock(&r127RuntimeLock);
+    [r110WsiDispatchLock lock];
+    if (!effectiveCurrentItem) effectiveCurrentItem = r127PumpItemInFlight;
+    if (!r123Pump) {
+        refusal = "pump-unavailable";
+        goto unlock_wsi;
+    }
+    if (r127PumpItemInFlight && effectiveCurrentItem &&
+        r127PumpItemInFlight != effectiveCurrentItem) {
+        refusal = "different-item-in-flight";
+        goto unlock_wsi;
+    }
+    pthread_mutex_lock(&r127SourceOwnershipLock);
+    if (![r123Pump copyPendingCommittedSourceRecords:preflight
+                                           capacity:kR123MaxDepth
+                                           outCount:&preflightCount]) {
+        refusal = "pump-preflight-refused";
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        goto unlock_wsi;
+    }
+    if (preflightCount != r130PendingFGDispatches ||
+        preflightCount != [r123Pump activeSourceReservations]) {
+        refusal = "pending-reservation-count-mismatch";
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        goto unlock_wsi;
+    }
+    if (r127RuntimeEpoch == UINT64_MAX ||
+        [r123Pump runtimeEpoch] != r127RuntimeEpoch) {
+        refusal = "runtime-pump-epoch-mismatch";
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        goto unlock_wsi;
+    }
+    uint64_t expectedOrdinal = r130ResolvedSourcePresentOrdinal;
+    BOOL ownerFrontierValid = YES;
+    for (NSUInteger i = 0; i < preflightCount; ++i) {
+        const R123SourceTerminalLossRecord record = preflight[i];
+        if (expectedOrdinal == UINT64_MAX ||
+            record.sourcePresentOrdinal != expectedOrdinal + 1 ||
+            R127SourceOwnershipRead(&r127SourceOwnership, record.sequence) !=
+                R127SourceOwnerSuppressed ||
+            R127SourceOwnershipPresentOrdinal(&r127SourceOwnership,
+                record.sequence) != record.sourcePresentOrdinal) {
+            ownerFrontierValid = NO;
+            break;
+        }
+        expectedOrdinal = record.sourcePresentOrdinal;
+    }
+    if (!ownerFrontierValid) {
+        refusal = "ownership-or-resolved-frontier-mismatch";
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        goto unlock_wsi;
+    }
+    if (effectiveCurrentItem &&
+        effectiveCurrentItem.kind == R123ItemKindSource) {
+        BOOL currentIncluded = NO;
+        for (NSUInteger i = 0; i < preflightCount; ++i) {
+            if (preflight[i].sequence == effectiveCurrentItem.seqB &&
+                preflight[i].sourcePresentOrdinal ==
+                    effectiveCurrentItem.sourcePresentOrdinal) {
+                currentIncluded = YES;
+                break;
+            }
+        }
+        if (!currentIncluded && !effectiveCurrentItem.sourceTerminalLost) {
+            refusal = "current-source-not-in-pending-batch";
+            pthread_mutex_unlock(&r127SourceOwnershipLock);
+            goto unlock_wsi;
+        }
+    }
+
+    if (![r123Pump terminalizeCommittedSourcesForFailureMatching:preflight
+                                                 expectedCount:preflightCount
+                                                       records:retired
+                                                      capacity:kR123MaxDepth
+                                                       outCount:&retiredCount] ||
+        retiredCount != preflightCount) {
+        refusal = "pump-terminalization-refused";
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        goto unlock_wsi;
+    }
+    for (NSUInteger i = 0; i < retiredCount; ++i) {
+        assert(retired[i].sequence == preflight[i].sequence &&
+               retired[i].sourcePresentOrdinal ==
+                    preflight[i].sourcePresentOrdinal &&
+               retired[i].wasClaimed == preflight[i].wasClaimed);
+    }
+    for (NSUInteger i = 0; i < retiredCount; ++i) {
+        const R123SourceTerminalLossRecord record = retired[i];
+        const int marked = R127SourceOwnershipMarkLost(&r127SourceOwnership,
+            record.sequence, record.sourcePresentOrdinal);
+        assert(marked);
+        r130ResolvedSourcePresentOrdinal = record.sourcePresentOrdinal;
+        if (r127CachedSourceSequence == record.sequence) {
+            r127CachedSourceTexture = nil;
+            r127CachedSourceSequence = 0;
+            r130CachedSourceEpoch = 0;
+        }
+    }
+    pthread_mutex_unlock(&r127SourceOwnershipLock);
+
+    pthread_mutex_lock(&r132EstimatorLock);
+    for (NSUInteger i = 0; i < retiredCount; ++i) {
+        const R123SourceTerminalLossRecord record = retired[i];
+        R132EstimatorTerminalEntry *terminal = &r132EstimatorTerminals[
+            record.sequence % R127_SOURCE_OWNERSHIP_CAPACITY];
+        terminal->sequence = record.sequence;
+        terminal->sourcePresentOrdinal = record.sourcePresentOrdinal;
+        terminal->disposition = 3; // SOURCE_LOST; never CAPTURE_READY/NO_CAPTURE.
+        if (record.sourcePresentOrdinal > r133LastResolvedOrdinal)
+            r133LastResolvedOrdinal = record.sourcePresentOrdinal;
+        for (NSUInteger p = 0; p < r133PendingCount;) {
+            if (r133Pending[p].sequence == record.sequence)
+                r133RemovePendingLocked(p);
+            else
+                ++p;
+        }
+        R132EstimatorStageEntry *stage = r132FindStageLocked(record.sequence);
+        if (stage && !stage->inFlight) r132ClearStageEntryLocked(stage);
+        ++r132EstimatorSourceLostCount;
+    }
+    pthread_mutex_unlock(&r132EstimatorLock);
+
+    for (NSUInteger i = 0; i < retiredCount; ++i) {
+        const uint64_t sequence = retired[i].sequence;
+        r151MarkGpuResourcesTerminal(YES, sequence);
+        r151MarkGpuResourcesTerminal(NO, sequence);
+    }
+    if (effectiveCurrentItem)
+        r151MarkGpuResourcesTerminal(NO, effectiveCurrentItem.seqB);
+
+    assert(retiredCount <= r130PendingFGDispatches);
+    r130PendingFGDispatches -= retiredCount;
+    r151TerminalLosses += retiredCount;
+    r151LossPumpReservationsRetired += retiredCount;
+    r151LossPendingDispatchesRetired += retiredCount;
+    pthread_cond_broadcast(&r130DispatchCondition);
+
+    // The batch already removed any claimed SOURCE/INTERNAL item. Clear this
+    // pointer before OFF so the generic epoch helper cannot retry a loss.
+    r127PumpItemInFlight = nil;
+    if (r127RuntimeModeSnapshot() != R127RuntimeModeOff)
+        ++r151FailureTriggeredOffTransitions;
+    (void)r127AdvanceRuntimeEpochLocked(R127RuntimeModeOff);
+    newEpoch = r127RuntimeEpochSnapshot();
+    assert(!r123Pump || [r123Pump runtimeEpoch] == newEpoch);
+    if (r127DisableRequestId) {
+        r127TransitionRequestId = r127DisableRequestId;
+        r127DisableRequestId = 0;
+        r127DisableRequestCutoffSequence = 0;
+        r127LatestSuppressedSequence = 0;
+        r127LastQueuedSourceSequence = 0;
+        r127TransitionEpoch = newEpoch;
+        r127TransitionBoundarySequence = 0;
+    }
+    r132QueueHistoryGapReset();
+    terminalized = YES;
+
+unlock_wsi:
+    [r110WsiDispatchLock unlock];
+    pthread_mutex_unlock(&r127RuntimeLock);
+    if (!terminalized) {
+        logLine("R151_SOURCE_TERMINALIZATION=REFUSED reason=%s detail=%s "
+                "pendingFG=%llu resolvedOrdinal=%llu pumpReservations=%lu "
+                "action=fail-closed-no-wsi",
+            reason, refusal ?: "unknown",
+            (unsigned long long)r130PendingFGDispatches,
+            (unsigned long long)r130ResolvedSourcePresentOrdinal,
+            (unsigned long)(r123Pump ? r123Pump.activeSourceReservations : 0));
+        return NO;
+    }
+    logLine("R151_SOURCE_TERMINALIZATION=COMMITTED reason=%s lostSources=%lu "
+            "pumpReservationsRetired=%lu pendingDispatchesRetired=%lu "
+            "resolvedOrdinal=%llu physicalDispatchedOrdinal=%llu "
+            "pumpDepth=%lu pendingFG=%llu runtimeMode=OFF epoch=%llu "
+            "physicalDisplayAck=UNCHANGED wsiIssued=0",
+        reason, (unsigned long)retiredCount, (unsigned long)retiredCount,
+        (unsigned long)retiredCount,
+        (unsigned long long)r130ResolvedSourcePresentOrdinal,
+        (unsigned long long)r130LastSourcePresentOrdinalDispatched,
+        (unsigned long)(r123Pump ? r123Pump.depth : 0),
+        (unsigned long long)r130PendingFGDispatches,
+        (unsigned long long)newEpoch);
+    return YES;
+}
+
 // The pump presents through the *original* MTLDrawable present so that no hook
 // in this file observes its own output as a SOURCE present.
 static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
@@ -2957,8 +3446,25 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
     // by a command buffer on the title's queue. Hold this presentation buffer
     // on the shared event until that copy's signal retires; INTERNAL payloads
     // are produced behind a synchronous wait and need no edge.
-    if (item.kind == R123ItemKindSource)
-        r135SyncEncodeWaitForSequence(item.seqB, commandBuffer);
+    BOOL sourceWaitEncoded = NO;
+    uint64_t sourceExpectedGeneration = 0;
+    id<MTLSharedEvent> sourceWaitEvent = nil;
+    if (item.kind == R123ItemKindSource) {
+        sourceWaitEvent = r135SyncEncodeWaitForSequence(item.seqB,
+            commandBuffer, &sourceWaitEncoded, &sourceExpectedGeneration);
+        if (!sourceWaitEncoded || !sourceWaitEvent) {
+            __atomic_add_fetch(&r151SignalProofFailures, 1, __ATOMIC_RELAXED);
+            ++r123PresentFailures;
+            (void)r151TerminalizePendingCommittedSources(
+                "r135-consumer-wait-unavailable", item);
+            logLine("R123_SLOT_ABORTED reason=source-wait-unavailable "
+                    "sequence=%llu expectedGeneration=%llu "
+                    "action=terminalize-pending-batch",
+                (unsigned long long)item.seqB,
+                (unsigned long long)sourceExpectedGeneration);
+            return;
+        }
+    }
     r126LogSelfPresentGate();
     r127LogSelfPresentGateActive();
 
@@ -3037,6 +3543,18 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
     [encoder setFragmentTexture:source atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
+    uint64_t consumerResourceToken = 0;
+    if (!r151ReserveGpuResource(NO, item.seqB, &consumerResourceToken)) {
+        isInternalPresentationCall = NO;
+        ++r123PresentFailures;
+        (void)r151TerminalizePendingCommittedSources(
+            "bounded-consumer-resource-capacity", item);
+        logLine("R123_SLOT_ABORTED reason=consumer-resource-capacity "
+                "kind=%s a=%llu b=%llu action=terminalize-pending-batch",
+            item.kind == R123ItemKindInternal ? "INTERNAL" : "SOURCE",
+            (unsigned long long)item.seqA, (unsigned long long)item.seqB);
+        return;
+    }
     const uint64_t commitNs = r105NowNs();
     // Bounded wait. The pump thread must never hang on the GPU: a slot that
     // cannot verify its copy fails safely by dropping the frame. The completion
@@ -3046,6 +3564,12 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         (void)completed;
         (void)drawable;
+        (void)source;
+        (void)destination;
+        (void)item;
+        (void)sourceWaitEvent;
+        (void)r151CompleteGpuResource(NO, item.seqB,
+                                      consumerResourceToken);
         dispatch_semaphore_signal(copyDone);
     }];
     r137SetPumpState(R137PumpStateGpuSyncWait, commitNs);
@@ -3073,8 +3597,15 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
                        ? copyGpuEndNs - copyGpuStartNs : 0);
     r137SetPumpState(R137PumpStateProcessingClaimed, copyWakeNs);
     if (!copyOk) {
-        r127AbandonPumpItem(item);
         ++r123PresentFailures;
+        if (copyWait != 0)
+            __atomic_add_fetch(&r151ConsumerTimeouts, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_add_fetch(&r151ConsumerCommandFailures, 1,
+                               __ATOMIC_RELAXED);
+        const char *failureReason = copyWait == 0
+            ? "consumer-command-buffer-failed" : "consumer-three-second-timeout";
+        (void)r151TerminalizePendingCommittedSources(failureReason, item);
         __atomic_store_n(&r136LastCopyAbortNs, r105NowNs(), __ATOMIC_RELAXED);
         logLine("R123_SLOT_ABORTED reason=copy-%s status=%lu error=%s kind=%s a=%llu b=%llu",
             copyWait == 0 ? "failed" : "timeout",
@@ -3083,6 +3614,40 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
             item.kind == R123ItemKindInternal ? "INTERNAL" : "SOURCE",
             (unsigned long long)item.seqA, (unsigned long long)item.seqB);
         return;
+    }
+
+    if (item.kind == R123ItemKindSource) {
+        const uint64_t signaledValue = sourceWaitEvent.signaledValue;
+        const BOOL exactGeneration = signaledValue == sourceExpectedGeneration;
+        const BOOL advancedGeneration = signaledValue > sourceExpectedGeneration;
+        const BOOL producerSucceeded = advancedGeneration &&
+            r133ProducerCopySucceededForSequence(item.seqB);
+        const BOOL eventProof = sourceWaitEncoded && sourceWaitEvent &&
+            (exactGeneration || (advancedGeneration && producerSucceeded));
+        if (!eventProof) {
+            __atomic_add_fetch(&r151SignalProofFailures, 1, __ATOMIC_RELAXED);
+            ++r123PresentFailures;
+            logLine("R135_SOURCE_SIGNAL_PROOF=FAILED sequence=%llu "
+                    "expectedGeneration=%llu signaledValue=%llu "
+                    "exactProducerSuccess=%d waitedEvent=%p "
+                    "action=terminalize-pending-batch",
+                (unsigned long long)item.seqB,
+                (unsigned long long)sourceExpectedGeneration,
+                (unsigned long long)signaledValue,
+                producerSucceeded ? 1 : 0,
+                (__bridge void *)sourceWaitEvent);
+            (void)r151TerminalizePendingCommittedSources(
+                "r135-exact-source-signal-unproved", item);
+            return;
+        }
+        if (advancedGeneration)
+            logLine("R135_SOURCE_SIGNAL_PROOF=ADVANCED_GENERATION_ACCEPTED "
+                    "sequence=%llu expectedGeneration=%llu signaledValue=%llu "
+                    "exactProducerSuccess=1 event=%p",
+                (unsigned long long)item.seqB,
+                (unsigned long long)sourceExpectedGeneration,
+                (unsigned long long)signaledValue,
+                (__bridge void *)sourceWaitEvent);
     }
 
     // R136: the payload is verified and the slot will present. Record the
@@ -3116,8 +3681,9 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
     const BOOL itemIsInternal = item.kind == R123ItemKindInternal;
 
     if (!presentOriginal) {
-        r127AbandonPumpItem(item);
         ++r123PresentFailures;
+        (void)r151TerminalizePendingCommittedSources(
+            "consumer-present-imp-unavailable", item);
         logLine("R123_SLOT_ABORTED reason=present-imp-unavailable kind=%s a=%llu b=%llu",
             origin, (unsigned long long)itemPairA, (unsigned long long)itemPairB);
         return;
@@ -3141,7 +3707,7 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
         const uint64_t sourceOrdinal = item.sourcePresentOrdinal;
         eligible = itemIsInternal ||
             (sourceOrdinal != 0 &&
-             sourceOrdinal == r130LastSourcePresentOrdinalDispatched + 1);
+             sourceOrdinal == r130ResolvedSourcePresentOrdinal + 1);
         if (eligible) {
             wsiPresentId = allocateWsiPresentId();
             eligible = [r123Pump markItemDispatched:item wsiIdentity:wsiPresentId];
@@ -3152,6 +3718,7 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
             BOOL marked = R127SourceOwnershipMarkDispatched(&r127SourceOwnership, itemPairB);
             pthread_mutex_unlock(&r127SourceOwnershipLock);
             assert(marked);
+            r130ResolvedSourcePresentOrdinal = sourceOrdinal;
             r130LastSourcePresentOrdinalDispatched = sourceOrdinal;
         }
     }
@@ -3293,7 +3860,47 @@ static void r123EmitSummary(const char *reason) {
     const uint64_t r133PrereqOk = r133CommitPrerequisiteSatisfied;
     const uint64_t r133PrereqMissing = r133CommitPrerequisiteAbsent;
     const uint64_t r133PendingPeakValue = r133PendingPeak;
+    const uint64_t estimatorSourceLost = r132EstimatorSourceLostCount;
     pthread_mutex_unlock(&r132EstimatorLock);
+    NSUInteger producerOutstanding = 0, producerPeak = 0;
+    NSUInteger consumerOutstanding = 0, consumerPeak = 0;
+    uint64_t producerCapacityRefusals = 0, consumerCapacityRefusals = 0;
+    uint64_t lateProducerCallbacks = 0, lateConsumerCallbacks = 0;
+    uint64_t resourceAccountingMismatches = 0;
+    uint64_t terminalLosses = 0, pumpReservationsRetired = 0;
+    uint64_t pendingDispatchesRetired = 0, consumerTimeouts = 0;
+    uint64_t producerFailures = 0, consumerFailures = 0;
+    uint64_t signalProofFailures = 0;
+    uint64_t producerStatusOverwrites = 0, producerStatusRefusals = 0;
+    uint64_t producerStatusMismatches = 0;
+    uint64_t offTransitions = 0;
+    pthread_mutex_lock(&r127RuntimeLock);
+    terminalLosses = r151TerminalLosses;
+    pumpReservationsRetired = r151LossPumpReservationsRetired;
+    pendingDispatchesRetired = r151LossPendingDispatchesRetired;
+    producerFailures = r151ProducerFailures;
+    producerStatusOverwrites = r151ProducerStatusOverwrites;
+    producerStatusRefusals = r151ProducerStatusRefusals;
+    producerStatusMismatches = r151ProducerStatusMismatches;
+    consumerTimeouts = __atomic_load_n(&r151ConsumerTimeouts,
+                                        __ATOMIC_RELAXED);
+    consumerFailures = __atomic_load_n(&r151ConsumerCommandFailures,
+                                        __ATOMIC_RELAXED);
+    signalProofFailures = __atomic_load_n(&r151SignalProofFailures,
+                                           __ATOMIC_RELAXED);
+    offTransitions = r151FailureTriggeredOffTransitions;
+    pthread_mutex_lock(&r151GpuResourceLock);
+    producerOutstanding = r151OutstandingProducerCaptureResources;
+    producerPeak = r151PeakProducerCaptureResources;
+    producerCapacityRefusals = r151ProducerResourceCapacityRefusals;
+    lateProducerCallbacks = r151LateProducerCallbacks;
+    consumerOutstanding = r151OutstandingConsumerResources;
+    consumerPeak = r151PeakConsumerResources;
+    consumerCapacityRefusals = r151ConsumerResourceCapacityRefusals;
+    lateConsumerCallbacks = r151LateConsumerCallbacks;
+    resourceAccountingMismatches = r151ResourceAccountingMismatches;
+    pthread_mutex_unlock(&r151GpuResourceLock);
+    pthread_mutex_unlock(&r127RuntimeLock);
     logLine("R133_CAPTURE_SUMMARY committed=%llu complete=%llu failed=%llu "
             "allocationFailures=%llu preflightFailures=%llu pendingReady=%llu "
             "pendingExpired=%llu pendingPeak=%llu pendingGrace=%llu "
@@ -3324,6 +3931,51 @@ static void r123EmitSummary(const char *reason) {
         (unsigned long long)estimatorOrderViolations,
         (unsigned long long)estimatorFgMissing,
         (unsigned long long)nextEstimatorOrdinal);
+    logLine("R132_ESTIMATOR_TERMINAL_SUMMARY sourceLost=%llu",
+        (unsigned long long)estimatorSourceLost);
+    logLine("R151_RECOVERY_SUMMARY producerFailures=%llu "
+            "terminalLosses=%llu offTransitions=%llu "
+            "pumpReservationsRetired=%llu "
+            "pendingDispatchesRetired=%llu consumerTimeouts=%llu "
+            "consumerCommandFailures=%llu signalProofFailures=%llu "
+            "producerOutstanding=%lu producerPeak=%lu producerCapacity=%u "
+            "producerCapacityRefusals=%llu lateProducerCallbacks=%llu "
+            "producerStatusCapacity=%u producerStatusOverwrites=%llu "
+            "producerStatusRefusals=%llu producerStatusMismatches=%llu "
+            "consumerOutstanding=%lu consumerPeak=%lu consumerCapacity=%u "
+            "consumerCapacityRefusals=%llu lateConsumerCallbacks=%llu "
+            "resourceAccountingMismatches=%llu producerWake=NONE "
+            "timeoutBackstopMs=3000",
+        (unsigned long long)producerFailures,
+        (unsigned long long)terminalLosses,
+        (unsigned long long)offTransitions,
+        (unsigned long long)pumpReservationsRetired,
+        (unsigned long long)pendingDispatchesRetired,
+        (unsigned long long)consumerTimeouts,
+        (unsigned long long)consumerFailures,
+        (unsigned long long)signalProofFailures,
+        (unsigned long)producerOutstanding, (unsigned long)producerPeak,
+        kR151MaxProducerCaptureResources,
+        (unsigned long long)producerCapacityRefusals,
+        (unsigned long long)lateProducerCallbacks,
+        kR151ProducerCompletionHistoryCapacity,
+        (unsigned long long)producerStatusOverwrites,
+        (unsigned long long)producerStatusRefusals,
+        (unsigned long long)producerStatusMismatches,
+        (unsigned long)consumerOutstanding, (unsigned long)consumerPeak,
+        kR151MaxConsumerResources,
+        (unsigned long long)consumerCapacityRefusals,
+        (unsigned long long)lateConsumerCallbacks,
+        (unsigned long long)resourceAccountingMismatches);
+    logLine("R135_SYNC_SUMMARY enabled=%d signalsEncoded=%llu waitsEncoded=%llu "
+            "waitSkips=%llu",
+        r135SyncEnabled() ? 1 : 0,
+        (unsigned long long)__atomic_load_n(&r135SyncSignalsEncoded,
+                                             __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r135SyncWaitsEncoded,
+                                             __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r135SyncWaitSkips,
+                                             __ATOMIC_RELAXED));
     logLine("R123_PUMP_SUMMARY=COMPLETE reason=%s sourceEnqueued=%llu sourcePresented=%llu "
             "internalEnqueued=%llu internalPresented=%llu internalResolved=%llu "
             "deadlineMisses=%llu droppedInternal=%llu droppedSource=%llu "
@@ -4626,7 +5278,8 @@ static BOOL r132StageCapture(uint64_t sequence, uint64_t drawableID,
                 "reason=terminal-disposition-published disposition=%s "
                 "action=no-estimator-insert ordinal=%llu count=%llu",
             (unsigned long long)sequence,
-            logReadyDisposition ? "CAPTURE_READY" : "NO_CAPTURE",
+                logReadyDisposition ? "CAPTURE_READY" :
+                    (terminal->disposition == 3 ? "SOURCE_LOST" : "NO_CAPTURE"),
             (unsigned long long)logOrdinal, (unsigned long long)logCount);
     else if (logKind == 2 && logCount <= 8)
         logLine("R132_LATE_CAPTURE=REJECTED acquisitionId=%llu "
@@ -4894,26 +5547,54 @@ static void r133ExecuteActions(R133ActionList *actions, BOOL testSink) {
     if (!actions) return;
     for (NSUInteger i = 0; i < actions->count; ++i) {
         R133Action *action = &actions->items[i];
+        pthread_mutex_lock(&r127RuntimeLock);
+        // Gap resets and frame enqueues share runtime serialization with the
+        // loss transaction. This keeps a deferred old reset from landing after
+        // the new-epoch reset or after new-epoch work has already been queued.
         if (action->gapReset) r132QueueHistoryGapReset();
-        if (!action->dispatch) continue;
+        if (!action->dispatch) {
+            pthread_mutex_unlock(&r127RuntimeLock);
+            continue;
+        }
         const R132EstimatorStageEntry snapshot = action->snapshot;
         const R127SourceOwner owner = action->owner;
         const BOOL generationSlotHeld = action->generationSlotHeld;
+        const BOOL epochCurrent = snapshot.captureEpoch ==
+            r127RuntimeEpochSnapshot();
+        pthread_mutex_lock(&r127SourceOwnershipLock);
+        const BOOL sourceLost = R127SourceOwnershipRead(
+            &r127SourceOwnership, snapshot.sequence) == R127SourceOwnerLost;
+        pthread_mutex_unlock(&r127SourceOwnershipLock);
+        if (!epochCurrent || sourceLost) {
+            pthread_mutex_unlock(&r127RuntimeLock);
+            ++r127StaleCallbackRejections;
+            r132ReleaseStage(snapshot.sequence, snapshot.sourcePresentOrdinal);
+            if (generationSlotHeld) r122ReleaseGenerationSlot();
+            logLine("R133_ESTIMATOR_ACTION=REJECTED sequence=%llu ordinal=%llu "
+                    "captureEpoch=%llu currentEpoch=%llu sourceLost=%d "
+                    "action=release-stage-no-history-publication",
+                (unsigned long long)snapshot.sequence,
+                (unsigned long long)snapshot.sourcePresentOrdinal,
+                (unsigned long long)snapshot.captureEpoch,
+                (unsigned long long)r127RuntimeEpochSnapshot(),
+                sourceLost ? 1 : 0);
+            continue;
+        }
         if (testSink) {
+            // Keep test ingestion serialized with terminalization as well. The
+            // nested lock order is runtime -> estimator, matching capture/loss.
             r132RecordTestIngestion(snapshot.sequence,
                 snapshot.sourcePresentOrdinal, owner, snapshot.texture);
             r132ReleaseStage(snapshot.sequence, snapshot.sourcePresentOrdinal);
             if (generationSlotHeld) r122ReleaseGenerationSlot();
+            pthread_mutex_unlock(&r127RuntimeLock);
             continue;
         }
         const double r119Dispatch = fgmetalMediaNow();
-        if (r115ContinuousEnabled()) {
-            pthread_mutex_lock(&stateLock);
-            const BOOL r119IsPairB = r115Timing.pairB == snapshot.sequence;
-            if (r119IsPairB) r115Timing.mediaDispatch = r119Dispatch;
-            pthread_mutex_unlock(&stateLock);
-            if (r119IsPairB) r121Mark(R121SlotTaskEnqueue);
-        }
+        // Enqueue while runtime serialization is still held. Terminalization
+        // queues its history reset under this same lock, so an accepted action
+        // is ordered before that reset; otherwise validation sees the new
+        // epoch/owner and rejects it.
         dispatch_async(captureProcessingQueue, ^{
             @autoreleasepool {
                 processCapturedFrame(snapshot.sequence, snapshot.drawableID,
@@ -4925,13 +5606,25 @@ static void r133ExecuteActions(R133ActionList *actions, BOOL testSink) {
                 if (r122OverlapEnabled()) r122MaybeEmitSummary();
             }
         });
+        pthread_mutex_unlock(&r127RuntimeLock);
+        if (r115ContinuousEnabled()) {
+            pthread_mutex_lock(&stateLock);
+            const BOOL r119IsPairB = r115Timing.pairB == snapshot.sequence;
+            if (r119IsPairB) r115Timing.mediaDispatch = r119Dispatch;
+            pthread_mutex_unlock(&stateLock);
+            if (r119IsPairB) r121Mark(R121SlotTaskEnqueue);
+        }
     }
 }
 
 static void r132PublishPresentation(uint64_t sequence,
                                     uint64_t sourcePresentOrdinal,
-                                    R127SourceOwner owner) {
-    if (!sourcePresentOrdinal) return;
+                                    R127SourceOwner owner,
+                                    R133ActionList *outActions,
+                                    BOOL *outTestSink) {
+    if (outActions) *outActions = (R133ActionList){0};
+    if (outTestSink) *outTestSink = NO;
+    if (!sourcePresentOrdinal || !outActions || !outTestSink) return;
     R133ActionList actions = {0};
     BOOL testSink = NO;
     BOOL orderGap = NO;
@@ -4941,6 +5634,7 @@ static void r132PublishPresentation(uint64_t sequence,
     const uint64_t presentNs = r105NowNs();
     pthread_mutex_lock(&r132EstimatorLock);
     testSink = r132EstimatorTestSinkEnabled;
+    *outTestSink = testSink;
     if (sourcePresentOrdinal < r132NextEstimatorOrdinal) {
         ++r132EstimatorOrderViolations;
         pthread_mutex_unlock(&r132EstimatorLock);
@@ -5089,15 +5783,15 @@ static void r132PublishPresentation(uint64_t sequence,
     }
     pthread_mutex_unlock(&r132EstimatorLock);
 
+    *outActions = actions;
+
     r137TracePoint(R137EventPresentationStage, sequence, sequence, sequence,
                    sourcePresentOrdinal, stageFlags, presentNs, stageCopyNs);
 
     if (!ready) {
         if (generationSlotHeld) r122ReleaseGenerationSlot();
-        r133ExecuteActions(&actions, testSink);
         return;
     }
-    r133ExecuteActions(&actions, testSink);
 }
 
 static BOOL r132HasTerminalForSequence(uint64_t sequence) {
@@ -5178,6 +5872,13 @@ static void r133NoteCaptureAvailability(uint64_t sequence, int committed,
     pthread_mutex_lock(&r133CaptureRecordLock);
     R133CaptureRecord *record = &r133CaptureRecords[
         sequence % kR133CaptureRecordCapacity];
+    if (record->sequence > sequence) {
+        // A delayed callback from a modulo-reused sequence may not displace
+        // the newer SOURCE's availability facts.
+        ++r133CaptureRecordMismatches;
+        pthread_mutex_unlock(&r133CaptureRecordLock);
+        return;
+    }
     if (record->sequence != sequence) {
         memset(record, 0, sizeof(*record));
         record->sequence = sequence;
@@ -5314,6 +6015,54 @@ static BOOL r133CaptureCommittedForSequence(uint64_t sequence) {
     return committed;
 }
 
+static BOOL r133CaptureReadyForFGForSequence(uint64_t sequence) {
+    if (!sequence || !r135SyncEnabled()) return NO;
+    BOOL ready = NO;
+    pthread_mutex_lock(&r133CaptureRecordLock);
+    const R133CaptureRecord *record = &r133CaptureRecords[
+        sequence % kR133CaptureRecordCapacity];
+    if (record->sequence == sequence)
+        ready = record->committed && !record->failed &&
+            record->syncSignalEncoded;
+    pthread_mutex_unlock(&r133CaptureRecordLock);
+    return ready;
+}
+
+static BOOL r133ProducerCopySucceededForSequence(uint64_t sequence) {
+    if (!sequence) return NO;
+    pthread_mutex_lock(&r127RuntimeLock);
+    const R151ProducerCompletionRecord *record =
+        &r151ProducerCompletionHistory[
+            sequence % kR151ProducerCompletionHistoryCapacity];
+    const BOOL succeeded = record->sequence == sequence &&
+        record->resourceToken != 0 &&
+        record->leaseIdentityValidated &&
+        record->disposition == R151ProducerCompletionSucceeded;
+    if (record->sequence != 0 && record->sequence != sequence)
+        ++r151ProducerStatusMismatches;
+    pthread_mutex_unlock(&r127RuntimeLock);
+    return succeeded;
+}
+
+static void r133NoteCaptureSyncSignal(uint64_t sequence, BOOL encoded) {
+    if (!sequence) return;
+    pthread_mutex_lock(&r133CaptureRecordLock);
+    R133CaptureRecord *record = &r133CaptureRecords[
+        sequence % kR133CaptureRecordCapacity];
+    if (record->sequence > sequence) {
+        ++r133CaptureRecordMismatches;
+        pthread_mutex_unlock(&r133CaptureRecordLock);
+        return;
+    }
+    if (record->sequence != sequence) {
+        memset(record, 0, sizeof(*record));
+        record->sequence = sequence;
+    }
+    record->syncSignalEncoded = encoded;
+    ++r133CaptureRecordWrites;
+    pthread_mutex_unlock(&r133CaptureRecordLock);
+}
+
 // True when a committed capture for this sequence is known even if the
 // estimator never got a stage slot for it. Used only for diagnostics.
 static BOOL r133CaptureKnownForSequence(uint64_t sequence) {
@@ -5330,23 +6079,98 @@ static BOOL r133CaptureKnownForSequence(uint64_t sequence) {
     return known;
 }
 
-static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
-                                   BOOL success, uint64_t completionNs) {
+static void r133CaptureDidCompleteWithTerminalFlag(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, BOOL terminalSourceLost) {
     if (!sequence) return;
+    R133ActionList actions = {0};
+    BOOL testSink = NO;
+    pthread_mutex_lock(&r127RuntimeLock);
+    (void)r133CaptureDidCompleteStateLocked(sequence, commandBuffer, success,
+        completionNs, terminalSourceLost, &actions, &testSink);
+    pthread_mutex_unlock(&r127RuntimeLock);
+    r133ExecuteActions(&actions, testSink);
+}
+
+// The resource marker and estimator terminal are serialized by the runtime
+// lock. A producer callback either publishes completion before a loss batch
+// (which then tombstones it), or observes SOURCE_LOST and cannot republish
+// availability or drain a post-loss action. Actions are executed only after
+// releasing the runtime lock.
+static void r133CaptureDidCompleteForGpuResource(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, uint64_t resourceToken) {
+    if (!sequence || !resourceToken) return;
+    R133ActionList actions = {0};
+    BOOL testSink = NO;
+    pthread_mutex_lock(&r127RuntimeLock);
+    BOOL activeProducerIdentityMatches = NO;
+    const BOOL terminalSourceLost = r151GpuResourceIsTerminal(
+        YES, sequence, resourceToken, &activeProducerIdentityMatches);
+    const BOOL statusRecorded = r151RecordProducerCompletionLocked(
+        sequence, resourceToken, success, activeProducerIdentityMatches);
+    if (activeProducerIdentityMatches) {
+        (void)r133CaptureDidCompleteStateLocked(sequence, commandBuffer,
+            success, completionNs, terminalSourceLost, &actions, &testSink);
+    } else {
+        // A stale/mismatched token may not publish capture availability or
+        // estimator work. Count it as a rejected late callback.
+        pthread_mutex_lock(&r132EstimatorLock);
+        ++r132EstimatorLateCaptureCount;
+        pthread_mutex_unlock(&r132EstimatorLock);
+        ++r133LateExpiredCaptures;
+    }
+    (void)statusRecorded;
+    (void)r151CompleteGpuResourceLocked(YES, sequence, resourceToken);
+    pthread_mutex_unlock(&r127RuntimeLock);
+    r133ExecuteActions(&actions, testSink);
+}
+
+// Caller holds r127RuntimeLock. The only nested state lock is the estimator
+// lock (with the GPU resource marker observed before entry when this is an
+// actual producer callback). No action is executed here.
+static BOOL r133CaptureDidCompleteStateLocked(
+    uint64_t sequence, uintptr_t commandBuffer, BOOL success,
+    uint64_t completionNs, BOOL terminalSourceLost,
+    R133ActionList *actions, BOOL *outTestSink) {
+    if (!sequence || !actions || !outTestSink) return NO;
+    if (!success) ++r151ProducerFailures;
     // R134: capture-ready instant for the pair timeline. Recorded before any
     // policy runs so the interval is a measurement, not a consequence.
     if (success) r134NoteCaptureComplete(sequence, completionNs);
     r137TracePoint(R137EventCaptureComplete, sequence, 0, sequence, 0,
                    success ? 1u : 0u, completionNs, commandBuffer);
-    R133ActionList actions = {0};
     BOOL testSink = NO;
     pthread_mutex_lock(&r132EstimatorLock);
     testSink = r132EstimatorTestSinkEnabled;
+    *outTestSink = testSink;
     const R132EstimatorTerminalEntry *terminal = &r132EstimatorTerminals[
         sequence % R127_SOURCE_OWNERSHIP_CAPACITY];
     const BOOL alreadyFinalized = terminal->sequence == sequence &&
         terminal->disposition != 0;
     R132EstimatorStageEntry *entry = r132FindStageLocked(sequence);
+    const BOOL sourceWasLost = terminalSourceLost ||
+        (terminal->sequence == sequence && terminal->disposition == 3);
+    if (sourceWasLost) {
+        ++r132EstimatorLateCaptureCount;
+        ++r133LateExpiredCaptures;
+        if (success) ++r133CaptureCompleteCount;
+        else ++r133CaptureFailedCount;
+        const uint64_t lostOrdinal = terminal->sequence == sequence
+            ? terminal->sourcePresentOrdinal : 0;
+        if (entry && !entry->inFlight) r132ClearStageEntryLocked(entry);
+        const uint64_t lateCount = r133LateExpiredCaptures;
+        pthread_mutex_unlock(&r132EstimatorLock);
+        r133ClearCaptureAvailability(sequence);
+        if (lateCount <= 8)
+            logLine("R133_LATE_CAPTURE=REJECTED acquisitionId=%llu "
+                    "ordinal=%llu disposition=SOURCE_LOST "
+                    "action=release-private-copy count=%llu",
+                (unsigned long long)sequence,
+                (unsigned long long)lostOrdinal,
+                (unsigned long long)lateCount);
+        return NO;
+    }
     if (alreadyFinalized) {
         // R132's immutability rule is preserved: a capture that arrives after
         // its ordinal was finalized is rejected, releases its private copy and
@@ -5358,7 +6182,8 @@ static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
                     "ordinal=%llu disposition=%s action=release-private-copy "
                     "count=%llu", (unsigned long long)sequence,
                 (unsigned long long)terminal->sourcePresentOrdinal,
-                terminal->disposition == 1 ? "CAPTURE_READY" : "NO_CAPTURE",
+                terminal->disposition == 1 ? "CAPTURE_READY" :
+                    (terminal->disposition == 2 ? "NO_CAPTURE" : "UNKNOWN"),
                 (unsigned long long)r133LateExpiredCaptures);
         }
         if (entry && !entry->inFlight) r132ClearStageEntryLocked(entry);
@@ -5393,7 +6218,7 @@ static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
             r133Pending[i].captureCompleteNs = completionNs;
         }
     }
-    r133DrainPendingLocked(&actions, NO, 0);
+    r133DrainPendingLocked(actions, NO, 0);
     pthread_mutex_unlock(&r132EstimatorLock);
     // Completion updates the capture-availability record for every live
     // sequence, including one whose copy was never staged into the estimator
@@ -5404,7 +6229,13 @@ static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
     else
         r133NoteCaptureAvailability(sequence, -1, success ? 1 : 0,
                                     success ? 0 : 1, completionNs);
-    r133ExecuteActions(&actions, testSink);
+    return !alreadyFinalized;
+}
+
+static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
+                                   BOOL success, uint64_t completionNs) {
+    r133CaptureDidCompleteWithTerminalFlag(sequence, commandBuffer, success,
+                                            completionNs, NO);
 }
 
 // Encodes the private SOURCE copy inside the title's own producer command
@@ -5448,6 +6279,20 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
         return;
     }
 
+    uint64_t producerResourceToken = 0;
+    if (!r151ReserveGpuResource(YES, sequence, &producerResourceToken)) {
+        ++r133CapturePreflightFailures;
+        r133NoteCaptureAvailability(sequence, 0, 0, 1, r105NowNs());
+        r133NoteCaptureSyncSignal(sequence, NO);
+        logLine("R133_CAPTURE_COMMIT=SKIPPED acquisitionId=%llu "
+                "reason=bounded-producer-resource-or-status-capacity "
+                "resourceCapacity=%u statusCapacity=%u "
+                "action=title-direct",
+            (unsigned long long)sequence, kR151MaxProducerCaptureResources,
+            kR151ProducerCompletionHistoryCapacity);
+        return;
+    }
+
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:source.pixelFormat
         width:width height:height mipmapped:NO];
@@ -5455,6 +6300,9 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
     descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> captureTexture = [device newTextureWithDescriptor:descriptor];
     if (!captureTexture) {
+        r151ReleaseUncommittedGpuResource(YES, producerResourceToken);
+        r133NoteCaptureAvailability(sequence, 0, 0, 1, r105NowNs());
+        r133NoteCaptureSyncSignal(sequence, NO);
         ++r133CaptureAllocationFailures;
         logLine("R133_CAPTURE_COMMIT=FAILED acquisitionId=%llu reason=allocation "
                 "size=%lux%lu pixelFormat=%lu",
@@ -5464,6 +6312,9 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
     }
     id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
     if (!blit) {
+        r151ReleaseUncommittedGpuResource(YES, producerResourceToken);
+        r133NoteCaptureAvailability(sequence, 0, 0, 1, r105NowNs());
+        r133NoteCaptureSyncSignal(sequence, NO);
         ++r133CapturePreflightFailures;
         logLine("R133_CAPTURE_COMMIT=FAILED acquisitionId=%llu reason=blit-encoder "
                 "producerCommandBuffer=%p", (unsigned long long)sequence,
@@ -5479,7 +6330,8 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
     // R135: the capture copy now owns a cross-queue edge. The pump's
     // presentation command buffer waits on this signal before sampling the
     // private copy, so ordering no longer depends on callback timing.
-    r135SyncArmForSequence(sequence, device, commandBuffer);
+    const BOOL syncSignalEncoded =
+        r135SyncArmForSequence(sequence, device, commandBuffer);
     const uint64_t committedNs = r105NowNs();
     const BOOL generationOnly = r122OverlapEnabled() || r127RuntimeCanGenerate();
     NSString *condition = r108CurrentCaptureCondition();
@@ -5490,6 +6342,7 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
         source.pixelFormat, captureTexture, device, condition, captureEpoch,
         generationOnly, (uintptr_t)(__bridge void *)commandBuffer, committedNs,
         &stageReason);
+    r133NoteCaptureSyncSignal(sequence, syncSignalEncoded);
     if (staged && sequence >= r127CachedSourceSequence) {
         r127CachedSourceTexture = captureTexture;
         r127CachedSourceSequence = sequence;
@@ -5497,6 +6350,17 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
         r124NoteCapture(sequence, captureTexture);
     }
     pthread_mutex_unlock(&r127RuntimeLock);
+    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        const BOOL ok = completed.status == MTLCommandBufferStatusCompleted &&
+            completed.error == nil;
+        // Keep both Metal textures alive until the command buffer's actual
+        // completion callback, even if the estimator stage was terminalized.
+        (void)source;
+        (void)captureTexture;
+        r133CaptureDidCompleteForGpuResource(sequence,
+            (uintptr_t)(__bridge void *)completed, ok, r105NowNs(),
+            producerResourceToken);
+    }];
     if (!staged) {
         r137TracePoint(R137EventSourceCaptureCommitted, sequence, 0, sequence,
                        0, (uint32_t)(0x100u | (stageReason & 0xff)),
@@ -5525,12 +6389,6 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
         (__bridge void *)captureTexture, (unsigned long)width,
         (unsigned long)height, (unsigned long)source.pixelFormat,
         (unsigned long long)captureEpoch);
-    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        const BOOL ok = completed.status == MTLCommandBufferStatusCompleted &&
-            completed.error == nil;
-        r133CaptureDidComplete(sequence,
-            (uintptr_t)(__bridge void *)completed, ok, r105NowNs());
-    }];
 }
 
 // ---------------------------------------------------------------------------
@@ -5555,9 +6413,6 @@ static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer
 #define kR135SyncEventRing 64
 static id<MTLSharedEvent> r135SyncEvents[kR135SyncEventRing];
 static pthread_mutex_t r135SyncLock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t r135SyncSignalsEncoded;
-static uint64_t r135SyncWaitsEncoded;
-static uint64_t r135SyncWaitSkips;
 
 // The edge is the release posture and is enabled by default. Setting
 // FGMETAL_R135_CAPTURE_SYNC=0 arms nothing and encodes no waits, which is how
@@ -5573,11 +6428,11 @@ static BOOL r135SyncEnabled(void) {
 
 // Producer side: signal this capture's slot after its copy. Called on the
 // title's producer thread while the blit is already encoded.
-static void r135SyncArmForSequence(uint64_t sequence,
+static BOOL r135SyncArmForSequence(uint64_t sequence,
                                    id<MTLDevice> device,
                                    id<MTLCommandBuffer> commandBuffer) {
-    if (!sequence || !device || !commandBuffer) return;
-    if (!r135SyncEnabled()) return;
+    if (!sequence || !device || !commandBuffer) return NO;
+    if (!r135SyncEnabled()) return NO;
     const NSUInteger slot = (NSUInteger)(sequence % kR135SyncEventRing);
     const uint64_t generation = sequence / kR135SyncEventRing + 1;
     pthread_mutex_lock(&r135SyncLock);
@@ -5586,48 +6441,57 @@ static void r135SyncArmForSequence(uint64_t sequence,
         event = [device newSharedEvent];
         if (!event) {
             pthread_mutex_unlock(&r135SyncLock);
-            ++r135SyncWaitSkips;
-            return;
+            __atomic_add_fetch(&r135SyncWaitSkips, 1, __ATOMIC_RELAXED);
+            return NO;
         }
         r135SyncEvents[slot] = event;
     }
     pthread_mutex_unlock(&r135SyncLock);
     [commandBuffer encodeSignalEvent:event value:generation];
-    ++r135SyncSignalsEncoded;
-    if (r135SyncSignalsEncoded <= 4)
+    const uint64_t encodedCount = __atomic_add_fetch(
+        &r135SyncSignalsEncoded, 1, __ATOMIC_RELAXED);
+    if (encodedCount <= 4)
         logLine("R135_CAPTURE_SYNC=SIGNAL sequence=%llu slot=%lu generation=%llu "
                 "commandBuffer=%p position=after-capture-blit",
             (unsigned long long)sequence, (unsigned long)slot,
             (unsigned long long)generation, (__bridge void *)commandBuffer);
+    return YES;
 }
 
 // Pump side: wait for this SOURCE's capture copy before sampling it. Called on
 // the pump thread before the presentation encoder is created.
-static void r135SyncEncodeWaitForSequence(uint64_t sequence,
-                                          id<MTLCommandBuffer> commandBuffer) {
-    if (!sequence || !commandBuffer) return;
-    if (!r135SyncEnabled()) return;
+static id<MTLSharedEvent> r135SyncEncodeWaitForSequence(
+    uint64_t sequence, id<MTLCommandBuffer> commandBuffer,
+    BOOL *outEncoded, uint64_t *outExpectedGeneration) {
+    if (outEncoded) *outEncoded = NO;
+    if (outExpectedGeneration) *outExpectedGeneration = 0;
+    if (!sequence || !r135SyncEnabled()) return nil;
     const NSUInteger slot = (NSUInteger)(sequence % kR135SyncEventRing);
     const uint64_t generation = sequence / kR135SyncEventRing + 1;
+    if (outExpectedGeneration) *outExpectedGeneration = generation;
+    if (!commandBuffer) return nil;
     pthread_mutex_lock(&r135SyncLock);
     id<MTLSharedEvent> event = r135SyncEvents[slot];
     pthread_mutex_unlock(&r135SyncLock);
     if (!event) {
-        ++r135SyncWaitSkips;
+        __atomic_add_fetch(&r135SyncWaitSkips, 1, __ATOMIC_RELAXED);
         r137TracePoint(R137EventSharedEventWait, sequence, 0, sequence,
                        0, 1u, generation, slot);
-        return;
+        return nil;
     }
     [commandBuffer encodeWaitForEvent:event value:generation];
-    ++r135SyncWaitsEncoded;
+    const uint64_t waitCount = __atomic_add_fetch(
+        &r135SyncWaitsEncoded, 1, __ATOMIC_RELAXED);
+    if (outEncoded) *outEncoded = YES;
     r137TracePoint(R137EventSharedEventWait, sequence, 0, sequence,
                    0, 0u, generation,
                    (uint64_t)(uintptr_t)(__bridge void *)event);
-    if (r135SyncWaitsEncoded <= 4)
+    if (waitCount <= 4)
         logLine("R135_CAPTURE_SYNC=WAIT sequence=%llu slot=%lu generation=%llu "
                 "commandBuffer=%p position=before-presentation-encoder",
             (unsigned long long)sequence, (unsigned long)slot,
             (unsigned long long)generation, (__bridge void *)commandBuffer);
+    return event;
 }
 
 static int r133CompareU64(const void *left, const void *right) {
@@ -6109,9 +6973,12 @@ static void r134EmitTimeline(const char *reason) {
         (unsigned long long)pumpUseSamples,
         (unsigned long long)pumpUseViolations,
         (unsigned long long)pumpUseMinMargin,
-        (unsigned long long)r135SyncSignalsEncoded,
-        (unsigned long long)r135SyncWaitsEncoded,
-        (unsigned long long)r135SyncWaitSkips);
+        (unsigned long long)__atomic_load_n(&r135SyncSignalsEncoded,
+                                             __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r135SyncWaitsEncoded,
+                                             __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r135SyncWaitSkips,
+                                             __ATOMIC_RELAXED));
 
     if (!count) { free(sample); return; }
 
@@ -6524,6 +7391,7 @@ static const char *r137DirectReason(uint32_t flags) {
     if (flags & R137DirectTicketUnavailable) return "ownership-ticket-unavailable";
     if (flags & R137DirectImageUnavailable) return "capture-image-unavailable";
     if (flags & R137DirectCaptureUncommitted) return "capture-copy-uncommitted";
+    if (flags & R137DirectSyncUnavailable) return "exact-capture-sync-unavailable";
     if (flags & R137DirectRuntimeNotGenerating) return "runtime-not-generating";
     if (flags & R137DirectWorkerUnavailable) return "pump-worker-unavailable";
     if (flags & R137DirectPumpUnavailable) return "pump-unavailable";
@@ -8322,6 +9190,10 @@ static R123RuntimeEpochResult r127AdvanceRuntimeEpochLocked(uint32_t newMode) {
 
     if (r127PumpItemInFlight && r123Pump) {
         R123DisplayItem *item = r127PumpItemInFlight;
+        if (item.sourceTerminalLost) {
+            r127PumpItemInFlight = nil;
+            return result;
+        }
         BOOL retained = newMode == R127RuntimeModeSourceOnlyDrain &&
             item.kind == R123ItemKindSource &&
             [r123Pump requeueUndispatchedSource:item forEpoch:epoch];
@@ -8820,6 +9692,8 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
     uint64_t committedPresentOrdinal = 0;
     uint64_t pendingBeforeDecision = 0;
     uint32_t directReasonFlags = 0;
+    R133ActionList presentationActions = {0};
+    BOOL presentationTestSink = NO;
     const uint64_t now = r105NowNs();
     pthread_mutex_lock(&r127RuntimeLock);
     const uint64_t epoch = r127RuntimeEpochSnapshot();
@@ -8845,6 +9719,8 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
         // so its completion is implied by the producer's completion and does
         // not depend on the present call being issued.
         const BOOL captureCommitted = r133CaptureCommittedForSequence(sequence);
+        const BOOL captureSyncReady =
+            r133CaptureReadyForFGForSequence(sequence);
         const BOOL testModeAllowed = r124TestMode() == R124TestNone;
         const BOOL runtimeGenerating = mode == R127RuntimeModeGenerating;
         const BOOL workerReady = __atomic_load_n(&r123WorkerReady, __ATOMIC_ACQUIRE);
@@ -8856,6 +9732,7 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
         }
         if (!imageReady) directReasonFlags |= R137DirectImageUnavailable;
         if (!captureCommitted) directReasonFlags |= R137DirectCaptureUncommitted;
+        if (!captureSyncReady) directReasonFlags |= R137DirectSyncUnavailable;
         if (!runtimeGenerating) directReasonFlags |= R137DirectRuntimeNotGenerating;
         if (!workerReady) directReasonFlags |= R137DirectWorkerUnavailable;
         if (!pumpAvailable) directReasonFlags |= R137DirectPumpUnavailable;
@@ -8863,7 +9740,8 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
         if (captureCommitted) ++r133CommitPrerequisiteSatisfied;
         else ++r133CommitPrerequisiteAbsent;
         const BOOL canCommit = testModeAllowed && ticketAvailable && imageReady &&
-            captureCommitted && runtimeGenerating && workerReady && pumpAvailable;
+            captureCommitted && captureSyncReady && runtimeGenerating &&
+            workerReady && pumpAvailable;
         R123DisplayItem *reservation = canCommit ?
             [r123Pump reserveSource:sequence appFrameId:sequence
                             payload:r127CachedSourceTexture atNs:now runtimeEpoch:epoch] : nil;
@@ -8904,7 +9782,8 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
             pthread_mutex_unlock(&r127SourceOwnershipLock);
             if (committed)
                 r132PublishPresentation(sequence, committedPresentOrdinal,
-                                        R127SourceOwnerSuppressed);
+                    R127SourceOwnerSuppressed, &presentationActions,
+                    &presentationTestSink);
             [r110WsiDispatchLock unlock];
         }
         if (!committed)
@@ -8922,6 +9801,7 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
         r130CachedSourceEpoch = 0;
     }
     pthread_mutex_unlock(&r127RuntimeLock);
+    r133ExecuteActions(&presentationActions, presentationTestSink);
     if (directDecision) {
         r137ThreadDirectSequence = sequence;
         r137ThreadDirectEpoch = epoch;
@@ -12685,6 +13565,8 @@ static void hookDrawablePresent(id self, SEL selector) {
     uint64_t r130Epoch = 0, r130BoundaryRequest = 0;
     if (r123PumpEnabled())
         r130SnapshotTitleBoundary(r130Sequence, &r130Epoch, &r130BoundaryRequest);
+    R133ActionList titlePresentationActions = {0};
+    BOOL titlePresentationTestSink = NO;
     IMP original = originalFor(self, selector);
     if (original) {
         if (r110PresentationEnabled() || r123PumpEnabled()) {
@@ -12699,7 +13581,8 @@ static void hookDrawablePresent(id self, SEL selector) {
                 r130BoundaryRequest);
             if (r130UsesSourceOrdinal)
                 r132PublishPresentation(r130Sequence, sourcePresentOrdinal,
-                                        R127SourceOwnerDirect);
+                    R127SourceOwnerDirect, &titlePresentationActions,
+                    &titlePresentationTestSink);
             NSDictionary *record = trackedRecordForDrawable((id<CAMetalDrawable>)self);
             if (r110PresentationEnabled() && sourceWsiPresentId)
                 (void)r110RecordWsiDispatch("SOURCE",
@@ -12715,6 +13598,7 @@ static void hookDrawablePresent(id self, SEL selector) {
             ((void (*)(id, SEL))original)(self, selector);
         }
     }
+    r133ExecuteActions(&titlePresentationActions, titlePresentationTestSink);
     if (r130UsesSourceOrdinal) r132ClearCachedSource(r130Sequence);
     r130FinishTitleAcquisition((id<CAMetalDrawable>)self);
     if (callId) r110LogSourcePresent(self, selector, "RETURN", callId, r105NowNs(), 0.0);
@@ -12763,6 +13647,8 @@ static void hookDrawablePresentAtTime(id self, SEL selector, CFTimeInterval when
     uint64_t r130Epoch = 0, r130BoundaryRequest = 0;
     if (r123PumpEnabled())
         r130SnapshotTitleBoundary(r130Sequence, &r130Epoch, &r130BoundaryRequest);
+    R133ActionList titlePresentationActions = {0};
+    BOOL titlePresentationTestSink = NO;
     IMP original = originalFor(self, selector);
     if (original) {
         if (r110PresentationEnabled() || r123PumpEnabled()) {
@@ -12777,7 +13663,8 @@ static void hookDrawablePresentAtTime(id self, SEL selector, CFTimeInterval when
                 r130BoundaryRequest);
             if (r130UsesSourceOrdinal)
                 r132PublishPresentation(r130Sequence, sourcePresentOrdinal,
-                                        R127SourceOwnerDirect);
+                    R127SourceOwnerDirect, &titlePresentationActions,
+                    &titlePresentationTestSink);
             NSDictionary *record = trackedRecordForDrawable((id<CAMetalDrawable>)self);
             if (r110PresentationEnabled() && sourceWsiPresentId)
                 (void)r110RecordWsiDispatch("SOURCE",
@@ -12793,6 +13680,7 @@ static void hookDrawablePresentAtTime(id self, SEL selector, CFTimeInterval when
             ((void (*)(id, SEL, CFTimeInterval))original)(self, selector, when);
         }
     }
+    r133ExecuteActions(&titlePresentationActions, titlePresentationTestSink);
     if (r130UsesSourceOrdinal) r132ClearCachedSource(r130Sequence);
     r130FinishTitleAcquisition((id<CAMetalDrawable>)self);
     if (callId) r110LogSourcePresent(self, selector, "RETURN", callId, r105NowNs(), when);
@@ -12841,6 +13729,8 @@ static void hookDrawablePresentDuration(id self, SEL selector, CFTimeInterval du
     uint64_t r130Epoch = 0, r130BoundaryRequest = 0;
     if (r123PumpEnabled())
         r130SnapshotTitleBoundary(r130Sequence, &r130Epoch, &r130BoundaryRequest);
+    R133ActionList titlePresentationActions = {0};
+    BOOL titlePresentationTestSink = NO;
     IMP original = originalFor(self, selector);
     if (original) {
         if (r110PresentationEnabled() || r123PumpEnabled()) {
@@ -12855,7 +13745,8 @@ static void hookDrawablePresentDuration(id self, SEL selector, CFTimeInterval du
                 r130BoundaryRequest);
             if (r130UsesSourceOrdinal)
                 r132PublishPresentation(r130Sequence, sourcePresentOrdinal,
-                                        R127SourceOwnerDirect);
+                    R127SourceOwnerDirect, &titlePresentationActions,
+                    &titlePresentationTestSink);
             NSDictionary *record = trackedRecordForDrawable((id<CAMetalDrawable>)self);
             if (r110PresentationEnabled() && sourceWsiPresentId)
                 (void)r110RecordWsiDispatch("SOURCE",
@@ -12871,6 +13762,7 @@ static void hookDrawablePresentDuration(id self, SEL selector, CFTimeInterval du
             ((void (*)(id, SEL, CFTimeInterval))original)(self, selector, duration);
         }
     }
+    r133ExecuteActions(&titlePresentationActions, titlePresentationTestSink);
     if (r130UsesSourceOrdinal) r132ClearCachedSource(r130Sequence);
     r130FinishTitleAcquisition((id<CAMetalDrawable>)self);
     if (callId) r110LogSourcePresent(self, selector, "RETURN", callId, r105NowNs(), duration);

@@ -131,6 +131,9 @@ BOOL R123OrderTrackerObserve(R123OrderTracker *tracker, uint64_t position);
 @property (nonatomic) uint64_t enqueueNs;
 @property (nonatomic) uint64_t readyNs;
 @property (nonatomic) BOOL ready;
+/// Set only by the bounded terminal failure batch. A lost item can never be
+/// requeued or accepted at the WSI dispatch frontier.
+@property (nonatomic, readonly) BOOL sourceTerminalLost;
 /// Runtime epoch that accepted this item. The real presenter checks it again
 /// immediately before WSI dispatch so work claimed by an old epoch cannot leak
 /// across an enable/disable boundary.
@@ -163,7 +166,16 @@ typedef struct {
     BOOL ready;
     BOOL sourceReservationCommitted;
     BOOL sourceDispatched;
+    BOOL sourceTerminalLost;
 } R123DisplayItemSnapshot;
+
+/// Scalar identity returned for one committed SOURCE retired by a failure
+/// batch. Records are returned in sourcePresentOrdinal order.
+typedef struct {
+    uint64_t sequence;
+    uint64_t sourcePresentOrdinal;
+    BOOL wasClaimed;
+} R123SourceTerminalLossRecord;
 
 /// One-lock, read-only diagnostic copy of current pump state. SOURCE age is
 /// measured from enqueue/capture time to the caller-supplied monotonic `nowNs`;
@@ -198,6 +210,7 @@ typedef struct {
     uint64_t presentedSource;
     uint64_t presentedInternal;
     uint64_t sourceDropped;
+    uint64_t sourceTerminalLosses;
     uint64_t internalDropped;
     uint64_t internalDroppedUnresolved;
     uint64_t deadlineMisses;
@@ -241,6 +254,32 @@ typedef struct {
 /// It rejects duplicate, unclaimed, uncommitted, and out-of-order dispatches.
 - (BOOL)markItemDispatched:(R123DisplayItem *)item
                 wsiIdentity:(uint64_t)wsiIdentity;
+
+/// Atomically terminalizes every currently committed, undispatched SOURCE
+/// (claimed and queued), drops queued/claimed INTERNAL work, and releases each
+/// SOURCE reservation exactly once. Returns NO without mutation if a
+/// provisional SOURCE exists, reservation accounting is inconsistent, or the
+/// output buffer is too small. A repeated call after successful retirement
+/// succeeds with `outCount == 0`.
+- (BOOL)terminalizeAllCommittedSourcesForFailure:
+    (R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount;
+/// Read-only preflight for the same bounded batch. It fails closed on
+/// provisional SOURCEs or reservation-count disagreement and returns identities
+/// in ordinal order without changing pump state.
+- (BOOL)copyPendingCommittedSourceRecords:
+    (R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount;
+/// Commit form for observer transactions: under the pump lock it revalidates
+/// the exact preflight identity/order/claim set before mutating anything.
+- (BOOL)terminalizeCommittedSourcesForFailureMatching:
+    (const R123SourceTerminalLossRecord * _Nullable)expectedRecords
+    expectedCount:(NSUInteger)expectedCount
+    records:(R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount;
 
 /// Discards INTERNAL work rejected before dispatch. If passed a committed
 /// SOURCE, it retries that same item at the head and retains its reservation.
@@ -320,6 +359,7 @@ typedef struct {
 @property (atomic, readonly) uint64_t deadlineMisses;
 @property (atomic, readonly) uint64_t droppedInternal;
 @property (atomic, readonly) uint64_t droppedSource;
+@property (atomic, readonly) uint64_t sourceTerminalLosses;
 @property (atomic, readonly) uint64_t sourceReturnedToTitle;
 @property (atomic, readonly) uint64_t presentedSource;
 /// Bounded SOURCE responsibilities, including provisional, queued, and

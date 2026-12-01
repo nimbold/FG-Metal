@@ -1305,7 +1305,140 @@ int main(void) {
                   dropRequeueSnapshot, NULL);
         }
 
-        printf("\nSELFTEST=%s cases=19\n", failures == 0 ? "PASS" : "FAIL");
+        // --- Case R151: terminal loss retires committed SOURCE work -----
+        // This drives the production queue terminalization API directly. It
+        // includes a claimed SOURCE, two queued SOURCEs, one resolved and one
+        // unresolved INTERNAL, then repeats terminalization to check idempotence.
+        printf("\nCase R151  failure terminalizes committed SOURCE batch\n");
+        {
+            R123DisplayPump *lossPump = [[R123DisplayPump alloc]
+                initWithMaxDepth:8 halfPeriodNs:kHalfPeriodNs];
+            (void)[lossPump setRuntimeEnabled:YES epoch:1];
+            const BOOL source40 = [lossPump enqueueSource:40 appFrameId:40
+                payload:@(40) atNs:100 * kMs];
+            const BOOL source41 = [lossPump enqueueSource:41 appFrameId:41
+                payload:@(41) atNs:134 * kMs];
+            const BOOL internal40 = [lossPump resolveInternalForA:40 b:41
+                internalPresentId:41000 payload:@(41) atNs:140 * kMs];
+            const BOOL source42 = [lossPump enqueueSource:42 appFrameId:42
+                payload:@(42) atNs:168 * kMs];
+            [lossPump primeAtNs:100 * kMs];
+            R123DisplayItem *claimedSource = nil;
+            R123DisplayItem *missedInternal = nil;
+            (void)[lossPump takeForSlotAtNs:100 * kMs + kHalfPeriodNs
+                outItem:&claimedSource outMissed:&missedInternal];
+
+            R123SourceTerminalLossRecord lossRecords[8] = {0};
+            NSUInteger insufficientCount = NSUIntegerMax;
+            const R123DiagnosticSnapshot beforeInsufficientCapacity =
+                [lossPump diagnosticSnapshotAtNs:199 * kMs];
+            const BOOL capacityRejected =
+                ![lossPump terminalizeAllCommittedSourcesForFailure:lossRecords
+                    capacity:2 outCount:&insufficientCount];
+            const R123DiagnosticSnapshot afterInsufficientCapacity =
+                [lossPump diagnosticSnapshotAtNs:199 * kMs];
+            const BOOL capacityFailureIsAtomic = capacityRejected &&
+                insufficientCount == 0 &&
+                afterInsufficientCapacity.depth == beforeInsufficientCapacity.depth &&
+                afterInsufficientCapacity.activeSourceReservations ==
+                    beforeInsufficientCapacity.activeSourceReservations &&
+                afterInsufficientCapacity.sourceTerminalLosses == 0 &&
+                afterInsufficientCapacity.sourceDropped == 0;
+            NSUInteger lossCount = 0;
+            const BOOL terminalized =
+                [lossPump terminalizeAllCommittedSourcesForFailure:lossRecords
+                    capacity:8 outCount:&lossCount];
+            const R123DiagnosticSnapshot afterLoss =
+                [lossPump diagnosticSnapshotAtNs:200 * kMs];
+            const BOOL exactLossLedger = terminalized && lossCount == 3 &&
+                lossRecords[0].sequence == 40 &&
+                lossRecords[0].sourcePresentOrdinal == 1 &&
+                lossRecords[0].wasClaimed &&
+                lossRecords[1].sequence == 41 &&
+                lossRecords[1].sourcePresentOrdinal == 2 &&
+                !lossRecords[1].wasClaimed &&
+                lossRecords[2].sequence == 42 &&
+                lossRecords[2].sourcePresentOrdinal == 3 &&
+                !lossRecords[2].wasClaimed;
+            const BOOL lossAccounting = source40 && source41 && source42 &&
+                internal40 && claimedSource && !missedInternal &&
+                afterLoss.depth == 0 && !afterLoss.claimed.present &&
+                afterLoss.activeSourceReservations == 0 &&
+                afterLoss.sourceDispatched == 0 &&
+                afterLoss.presentedSource == 0 &&
+                afterLoss.sourceDropped == 3 &&
+                afterLoss.sourceTerminalLosses == 3 &&
+                afterLoss.internalDropped == 2 &&
+                afterLoss.internalDroppedUnresolved == 1;
+            const BOOL dispatchRejected =
+                ![lossPump markItemDispatched:claimedSource wsiIdentity:9901] &&
+                lossPump.sourceDispatched == 0 && lossPump.presentedSource == 0;
+
+            R123SourceTerminalLossRecord duplicateRecords[8] = {0};
+            NSUInteger duplicateCount = NSUIntegerMax;
+            (void)[lossPump terminalizeAllCommittedSourcesForFailure:duplicateRecords
+                capacity:8 outCount:&duplicateCount];
+            const R123DiagnosticSnapshot afterDuplicateLoss =
+                [lossPump diagnosticSnapshotAtNs:201 * kMs];
+            const BOOL duplicateSafe = duplicateCount == 0 &&
+                afterDuplicateLoss.depth == 0 &&
+                afterDuplicateLoss.activeSourceReservations == 0 &&
+                afterDuplicateLoss.sourceDispatched == 0 &&
+                afterDuplicateLoss.presentedSource == 0 &&
+                afterDuplicateLoss.sourceTerminalLosses == 3 &&
+                afterDuplicateLoss.internalDropped == afterLoss.internalDropped;
+
+            R123DisplayPump *provisionalPump = [[R123DisplayPump alloc]
+                initWithMaxDepth:8 halfPeriodNs:kHalfPeriodNs];
+            (void)[provisionalPump setRuntimeEnabled:YES epoch:1];
+            const BOOL pending60 = [provisionalPump enqueueSource:60 appFrameId:60
+                payload:@(60) atNs:100 * kMs];
+            R123DisplayItem *provisional61 = [provisionalPump reserveSource:61
+                appFrameId:61 payload:@(61) atNs:134 * kMs runtimeEpoch:1];
+            R123SourceTerminalLossRecord provisionalRecords[8] = {0};
+            NSUInteger provisionalCount = NSUIntegerMax;
+            const BOOL partialBatchRejected =
+                ![provisionalPump terminalizeAllCommittedSourcesForFailure:
+                    provisionalRecords capacity:8 outCount:&provisionalCount];
+            const R123DiagnosticSnapshot beforeCancel =
+                [provisionalPump diagnosticSnapshotAtNs:140 * kMs];
+            const BOOL unchangedOnRejectedBatch = partialBatchRejected &&
+                provisionalCount == 0 && pending60 && provisional61 &&
+                beforeCancel.depth == 2 &&
+                beforeCancel.activeSourceReservations == 2 &&
+                beforeCancel.committedQueuedSourceCount == 1 &&
+                beforeCancel.sourceDropped == 0 &&
+                beforeCancel.sourceTerminalLosses == 0;
+            const BOOL provisionalCancelled =
+                [provisionalPump cancelSourceReservation:provisional61];
+            NSUInteger committedLossCount = 0;
+            const BOOL committedBatchRetired =
+                [provisionalPump terminalizeAllCommittedSourcesForFailure:
+                    provisionalRecords capacity:8 outCount:&committedLossCount];
+            const R123DiagnosticSnapshot afterProvisionalCancel =
+                [provisionalPump diagnosticSnapshotAtNs:141 * kMs];
+            const BOOL provisionalBoundary = unchangedOnRejectedBatch &&
+                provisionalCancelled && committedBatchRetired &&
+                committedLossCount == 1 && provisionalRecords[0].sequence == 60 &&
+                afterProvisionalCancel.activeSourceReservations == 0 &&
+                afterProvisionalCancel.sourceTerminalLosses == 1 &&
+                afterProvisionalCancel.presentedSource == 0;
+
+            check("terminal-loss batch returns claimed and queued SOURCE ordinals in order",
+                  exactLossLedger, NULL);
+            check("insufficient loss-record capacity fails without partial mutation",
+                  capacityFailureIsAtomic, NULL);
+            check("terminal loss retires reservations and INTERNAL work without WSI accounting",
+                  lossAccounting, NULL);
+            check("a terminally lost claim cannot be dispatched",
+                  dispatchRejected, NULL);
+            check("repeated terminalization is idempotent and underflow-safe",
+                  duplicateSafe, NULL);
+            check("terminalization rejects provisional ownership without partial mutation",
+                  provisionalBoundary, NULL);
+        }
+
+        printf("\nSELFTEST=%s cases=20\n", failures == 0 ? "PASS" : "FAIL");
         return failures == 0 ? 0 : 1;
     }
 }

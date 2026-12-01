@@ -14,6 +14,7 @@ typedef enum {
     R127SourceOwnerSuppressed = 2,
     R127SourceOwnerDispatched = 3,
     R127SourceOwnerTitleDispatched = 4,
+    R127SourceOwnerLost = 5,
 } R127SourceOwner;
 
 typedef struct {
@@ -76,6 +77,22 @@ static inline int R127SourceOwnershipMarkDispatched(
     if (entry->sequence != sequence ||
         entry->disposition != R127SourceOwnerSuppressed) return 0;
     entry->disposition = R127SourceOwnerDispatched;
+    return 1;
+}
+
+// A committed SOURCE that was suppressed from title WSI may be terminally
+// retired after verified GPU/consumer failure. This is an exact, one-way
+// transition; it never acknowledges physical display.
+static inline int R127SourceOwnershipMarkLost(
+    R127SourceOwnershipTable *table, uint64_t sequence,
+    uint64_t sourcePresentOrdinal) {
+    if (!table || !sequence || !sourcePresentOrdinal) return 0;
+    R127SourceOwnershipEntry *entry =
+        &table->entries[sequence % R127_SOURCE_OWNERSHIP_CAPACITY];
+    if (entry->sequence != sequence ||
+        entry->sourcePresentOrdinal != sourcePresentOrdinal ||
+        entry->disposition != R127SourceOwnerSuppressed) return 0;
+    entry->disposition = R127SourceOwnerLost;
     return 1;
 }
 

@@ -28,6 +28,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
 endif()
 add_test(NAME framegen-pacing-host COMMAND framegen-pacing-host)
 
+# Deterministic model of the live runtime's R133/R135/R137 ownership and
+# cross-queue failure interactions. This does not compile or execute Metal.
+add_executable(framegen-r135-failure-model
+    r135_failure_model.cpp
+)
+target_compile_features(framegen-r135-failure-model PRIVATE cxx_std_23)
+if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+    target_compile_options(framegen-r135-failure-model PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME framegen-r135-failure-model COMMAND framegen-r135-failure-model)
+
 add_executable(framegen-c-api-tests
     c_api_tests.cpp
 )

@@ -6,6 +6,7 @@
 @property (nonatomic) BOOL sourceReservationHeld;
 @property (nonatomic) BOOL sourceReservationCommitted;
 @property (nonatomic) BOOL sourceDispatched;
+@property (nonatomic, readwrite) BOOL sourceTerminalLost;
 @property (nonatomic) BOOL hasWsiIdentity;
 @property (nonatomic) uint64_t wsiIdentity;
 @property (nonatomic) uint64_t priorSourceSequence;
@@ -68,6 +69,7 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     uint64_t _deadlineMisses;
     uint64_t _droppedInternal;
     uint64_t _droppedSource;
+    uint64_t _sourceTerminalLosses;
     uint64_t _sourceReturnedToTitle;
     uint64_t _presentedSource;
     uint64_t _sourceDispatched;
@@ -161,7 +163,7 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
 - (BOOL)requeueClaimedSourceLocked:(R123DisplayItem *)item {
     if (_claimedItem != item || item.kind != R123ItemKindSource ||
         !item.sourceReservationHeld || !item.sourceReservationCommitted ||
-        item.sourceDispatched) return NO;
+        item.sourceDispatched || item.sourceTerminalLost) return NO;
     item.next = _head;
     _head = item;
     if (!_tail) _tail = item;
@@ -513,6 +515,7 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     pthread_mutex_lock(&_lock);
     const BOOL source = item.kind == R123ItemKindSource;
     if (_claimedItem != item || item.sourceDispatched ||
+        item.sourceTerminalLost ||
         (source && (!item.sourceReservationHeld ||
                     !item.sourceReservationCommitted)) ||
         (!source && item.kind != R123ItemKindInternal) ||
@@ -542,6 +545,213 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     }
     _claimedItem = nil;
     _claimedAtNs = 0;
+    pthread_mutex_unlock(&_lock);
+    return YES;
+}
+
+- (BOOL)terminalizeAllCommittedSourcesForFailure:
+    (R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount {
+    return [self terminalizeCommittedSourcesForFailureMatching:NULL
+        expectedCount:0 records:records capacity:capacity outCount:outCount];
+}
+
+- (BOOL)terminalizeCommittedSourcesForFailureMatching:
+    (const R123SourceTerminalLossRecord * _Nullable)expectedRecords
+    expectedCount:(NSUInteger)expectedCount
+    records:(R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount {
+    if (outCount) *outCount = 0;
+    pthread_mutex_lock(&_lock);
+
+    NSUInteger sourceCount = 0;
+    BOOL valid = YES;
+    R123DisplayItem *items[2] = { _head, _claimedItem };
+    for (NSUInteger group = 0; group < 2 && valid; ++group) {
+        for (R123DisplayItem *item = items[group]; item;
+             item = group == 0 ? item.next : nil) {
+            if (item.kind == R123ItemKindSource) {
+                if (!item.sourceReservationHeld ||
+                    !item.sourceReservationCommitted || item.sourceDispatched ||
+                    item.sourceTerminalLost || !item.seqB ||
+                    !item.sourcePresentOrdinal) {
+                    valid = NO;
+                    break;
+                }
+                ++sourceCount;
+            } else if (item.kind != R123ItemKindInternal) {
+                valid = NO;
+                break;
+            }
+        }
+    }
+    if (_activeSourceReservations != sourceCount ||
+        (expectedRecords && expectedCount != sourceCount) ||
+        (!expectedRecords && expectedCount != 0) ||
+        (sourceCount && (!records || capacity < sourceCount))) valid = NO;
+    if (!valid) {
+        pthread_mutex_unlock(&_lock);
+        return NO;
+    }
+
+    NSUInteger recordCount = 0;
+    if (_claimedItem && _claimedItem.kind == R123ItemKindSource) {
+        records[recordCount++] = (R123SourceTerminalLossRecord){
+            .sequence = _claimedItem.seqB,
+            .sourcePresentOrdinal = _claimedItem.sourcePresentOrdinal,
+            .wasClaimed = YES,
+        };
+    }
+    for (R123DisplayItem *item = _head; item; item = item.next) {
+        if (item.kind != R123ItemKindSource) continue;
+        records[recordCount++] = (R123SourceTerminalLossRecord){
+            .sequence = item.seqB,
+            .sourcePresentOrdinal = item.sourcePresentOrdinal,
+            .wasClaimed = NO,
+        };
+    }
+    for (NSUInteger i = 1; i < recordCount; ++i) {
+        R123SourceTerminalLossRecord key = records[i];
+        NSUInteger j = i;
+        while (j > 0 && records[j - 1].sourcePresentOrdinal >
+                            key.sourcePresentOrdinal) {
+            records[j] = records[j - 1];
+            --j;
+        }
+        records[j] = key;
+    }
+    for (NSUInteger i = 0; i < recordCount; ++i) {
+        for (NSUInteger j = i + 1; j < recordCount; ++j) {
+            if (records[i].sequence == records[j].sequence ||
+                records[i].sourcePresentOrdinal ==
+                    records[j].sourcePresentOrdinal) {
+                pthread_mutex_unlock(&_lock);
+                return NO;
+            }
+        }
+    }
+    if (expectedRecords) {
+        for (NSUInteger i = 0; i < recordCount; ++i) {
+            if (expectedRecords[i].sequence != records[i].sequence ||
+                expectedRecords[i].sourcePresentOrdinal !=
+                    records[i].sourcePresentOrdinal ||
+                expectedRecords[i].wasClaimed != records[i].wasClaimed) {
+                pthread_mutex_unlock(&_lock);
+                return NO;
+            }
+        }
+    }
+
+    R123DisplayItem *cursor = _head;
+    while (cursor) {
+        R123DisplayItem *next = cursor.next;
+        if (cursor.kind == R123ItemKindSource) {
+            cursor.sourceTerminalLost = YES;
+            cursor.sourceReservationHeld = NO;
+            ++_droppedSource;
+            ++_sourceTerminalLosses;
+        } else {
+            ++_droppedInternal;
+            if (!cursor.ready) ++_internalDroppedUnresolved;
+        }
+        cursor.next = nil;
+        cursor = next;
+    }
+    if (_claimedItem) {
+        if (_claimedItem.kind == R123ItemKindSource) {
+            _claimedItem.sourceTerminalLost = YES;
+            _claimedItem.sourceReservationHeld = NO;
+            ++_droppedSource;
+            ++_sourceTerminalLosses;
+        } else {
+            ++_droppedInternal;
+            if (!_claimedItem.ready) ++_internalDroppedUnresolved;
+        }
+        _claimedItem.next = nil;
+    }
+    _head = nil;
+    _tail = nil;
+    _claimedItem = nil;
+    _claimedAtNs = 0;
+    _depth = 0;
+    _activeSourceReservations = 0;
+    if (outCount) *outCount = recordCount;
+    pthread_mutex_unlock(&_lock);
+    return YES;
+}
+
+- (BOOL)copyPendingCommittedSourceRecords:
+    (R123SourceTerminalLossRecord *)records
+    capacity:(NSUInteger)capacity
+    outCount:(NSUInteger *)outCount {
+    if (outCount) *outCount = 0;
+    pthread_mutex_lock(&_lock);
+    NSUInteger sourceCount = 0;
+    BOOL valid = YES;
+    R123DisplayItem *items[2] = { _head, _claimedItem };
+    for (NSUInteger group = 0; group < 2 && valid; ++group) {
+        for (R123DisplayItem *item = items[group]; item;
+             item = group == 0 ? item.next : nil) {
+            if (item.kind == R123ItemKindSource) {
+                if (!item.sourceReservationHeld ||
+                    !item.sourceReservationCommitted || item.sourceDispatched ||
+                    item.sourceTerminalLost || !item.seqB ||
+                    !item.sourcePresentOrdinal) {
+                    valid = NO;
+                    break;
+                }
+                ++sourceCount;
+            } else if (item.kind != R123ItemKindInternal) {
+                valid = NO;
+                break;
+            }
+        }
+    }
+    if (_activeSourceReservations != sourceCount ||
+        (sourceCount && (!records || capacity < sourceCount))) valid = NO;
+    if (!valid) {
+        pthread_mutex_unlock(&_lock);
+        return NO;
+    }
+    NSUInteger recordCount = 0;
+    if (_claimedItem && _claimedItem.kind == R123ItemKindSource) {
+        records[recordCount++] = (R123SourceTerminalLossRecord){
+            .sequence = _claimedItem.seqB,
+            .sourcePresentOrdinal = _claimedItem.sourcePresentOrdinal,
+            .wasClaimed = YES,
+        };
+    }
+    for (R123DisplayItem *item = _head; item; item = item.next) {
+        if (item.kind != R123ItemKindSource) continue;
+        records[recordCount++] = (R123SourceTerminalLossRecord){
+            .sequence = item.seqB,
+            .sourcePresentOrdinal = item.sourcePresentOrdinal,
+            .wasClaimed = NO,
+        };
+    }
+    for (NSUInteger i = 1; i < recordCount; ++i) {
+        R123SourceTerminalLossRecord key = records[i];
+        NSUInteger j = i;
+        while (j > 0 && records[j - 1].sourcePresentOrdinal >
+                            key.sourcePresentOrdinal) {
+            records[j] = records[j - 1];
+            --j;
+        }
+        records[j] = key;
+    }
+    for (NSUInteger i = 0; i < recordCount; ++i) {
+        for (NSUInteger j = i + 1; j < recordCount; ++j) {
+            if (records[i].sequence == records[j].sequence ||
+                records[i].sourcePresentOrdinal ==
+                    records[j].sourcePresentOrdinal) {
+                pthread_mutex_unlock(&_lock);
+                return NO;
+            }
+        }
+    }
+    if (outCount) *outCount = recordCount;
     pthread_mutex_unlock(&_lock);
     return YES;
 }
@@ -817,6 +1027,7 @@ static R123DisplayItemSnapshot r123SnapshotItem(R123DisplayItem *item) {
     snapshot.ready = item.ready;
     snapshot.sourceReservationCommitted = item.sourceReservationCommitted;
     snapshot.sourceDispatched = item.sourceDispatched;
+    snapshot.sourceTerminalLost = item.sourceTerminalLost;
     return snapshot;
 }
 
@@ -875,6 +1086,7 @@ static uint64_t r123AgeAt(uint64_t nowNs, uint64_t thenNs) {
     snapshot.presentedSource = _presentedSource;
     snapshot.presentedInternal = _presentedInternal;
     snapshot.sourceDropped = _droppedSource;
+    snapshot.sourceTerminalLosses = _sourceTerminalLosses;
     snapshot.internalDropped = _droppedInternal;
     snapshot.internalDroppedUnresolved = _internalDroppedUnresolved;
     snapshot.deadlineMisses = _deadlineMisses;
@@ -889,6 +1101,7 @@ static uint64_t r123AgeAt(uint64_t nowNs, uint64_t thenNs) {
 - (uint64_t)deadlineMisses { pthread_mutex_lock(&_lock); uint64_t v = _deadlineMisses; pthread_mutex_unlock(&_lock); return v; }
 - (uint64_t)droppedInternal { pthread_mutex_lock(&_lock); uint64_t v = _droppedInternal; pthread_mutex_unlock(&_lock); return v; }
 - (uint64_t)droppedSource { pthread_mutex_lock(&_lock); uint64_t v = _droppedSource; pthread_mutex_unlock(&_lock); return v; }
+- (uint64_t)sourceTerminalLosses { pthread_mutex_lock(&_lock); uint64_t v = _sourceTerminalLosses; pthread_mutex_unlock(&_lock); return v; }
 - (uint64_t)sourceReturnedToTitle { pthread_mutex_lock(&_lock); uint64_t v = _sourceReturnedToTitle; pthread_mutex_unlock(&_lock); return v; }
 - (uint64_t)presentedSource { pthread_mutex_lock(&_lock); uint64_t v = _presentedSource; pthread_mutex_unlock(&_lock); return v; }
 - (NSUInteger)activeSourceReservations { pthread_mutex_lock(&_lock); NSUInteger v = _activeSourceReservations; pthread_mutex_unlock(&_lock); return v; }

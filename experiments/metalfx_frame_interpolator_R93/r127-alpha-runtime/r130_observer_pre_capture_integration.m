@@ -49,6 +49,7 @@
 @property(nonatomic) NSUInteger drawableID;
 @property(nonatomic) NSUInteger titleDispatches;
 @property(nonatomic) BOOL isFGDrawable;
+@property(nonatomic) BOOL isInternalDrawable;
 @property(nonatomic) uint64_t sourceSequence;
 @end
 
@@ -57,9 +58,11 @@
 
 @interface R130FakeCaptureDevice : NSObject
 @property(nonatomic) BOOL failAllocation;
+@property(nonatomic) BOOL failSharedEvent;
 @property(nonatomic) uint64_t registryID;
 @property(nonatomic) NSUInteger allocationAttempts;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
+- (id<MTLSharedEvent>)newSharedEvent;
 @end
 
 @interface R130FakeCommandBuffer : NSObject
@@ -70,8 +73,14 @@
 @property(nonatomic) BOOL failCopy;
 @property(nonatomic) BOOL usesBlit;
 @property(nonatomic, copy) MTLCommandBufferHandler completionHandler;
+@property(nonatomic, strong) id<MTLSharedEvent> armedEvent;
+@property(nonatomic) uint64_t armedValue;
+@property(nonatomic, strong) id<MTLSharedEvent> waitEvent;
+@property(nonatomic) uint64_t waitValue;
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor;
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
+- (void)encodeSignalEvent:(id<MTLSharedEvent>)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value;
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler;
 - (void)commit;
 @end
@@ -84,7 +93,11 @@
 static R130FakeDrawable *r130NextFGDrawable;
 static BOOL r130FailNextDrawableAcquire;
 static BOOL r130FailNextCopy;
+// Historical R130 fixtures model a completed producer by advancing the fake
+// event to the exact generation. R151 turns this off for unsignaled-wait tests.
+static BOOL r130AutoSignalFakeCaptureEvent = YES;
 static NSUInteger r130FGWsiDispatches;
+static NSUInteger r130InternalWsiDispatches;
 static NSUInteger r130PumpDrawableAcquires;
 static NSUInteger r130CaptureBlitCommits;
 static uint64_t r130WsiDispatchesBeforeCase;
@@ -96,6 +109,40 @@ static NSUInteger r130DispatchOrderCount;
 
 static id r130FakeNextDrawable(id layer, SEL selector);
 static void r130RunPumpPresentation(uint64_t nowNs);
+
+// Direct estimator fixtures use the production presentation classifier, then
+// execute its detached actions after this call has returned. This matches the
+// lock boundary used by the title/pump callers after R151's epoch and ownership
+// revalidation was added to r133ExecuteActions.
+static void r130PublishPresentationForTest(uint64_t sequence,
+                                           uint64_t sourcePresentOrdinal,
+                                           R127SourceOwner owner) {
+    R133ActionList actions = {0};
+    BOOL testSink = NO;
+    r132PublishPresentation(sequence, sourcePresentOrdinal, owner,
+                            &actions, &testSink);
+    r133ExecuteActions(&actions, testSink);
+}
+
+@interface R130FakeSharedEvent : NSObject
+@property(nonatomic) uint64_t signaledValue;
+@end
+
+@implementation R130FakeSharedEvent
+@end
+
+// Several older fixtures use a plain NSObject as an abstract fake MTLDevice.
+// Giving that test-only object a shared-event constructor keeps their device
+// identity stable while supplying the R135 platform boundary.
+@interface NSObject (R130FakeSharedEventDevice)
+- (id<MTLSharedEvent>)newSharedEvent;
+@end
+
+@implementation NSObject (R130FakeSharedEventDevice)
+- (id<MTLSharedEvent>)newSharedEvent {
+    return (id<MTLSharedEvent>)[R130FakeSharedEvent new];
+}
+@end
 
 @implementation R130FakeTexture
 - (BOOL)isFramebufferOnly { return self.framebufferOnly; }
@@ -133,6 +180,11 @@ static void r130RunPumpPresentation(uint64_t nowNs);
     texture.device = self;
     return (id<MTLTexture>)texture;
 }
+
+- (id<MTLSharedEvent>)newSharedEvent {
+    if (self.failSharedEvent) return nil;
+    return (id<MTLSharedEvent>)[R130FakeSharedEvent new];
+}
 @end
 
 @implementation R130FakeLayer
@@ -145,7 +197,9 @@ static void r130RunPumpPresentation(uint64_t nowNs);
 
 - (void)present {
     const uint64_t sequence = self.sourceSequence;
-    if (sequence < R130TestSequenceCapacity) {
+    if (self.isInternalDrawable) {
+        ++r130InternalWsiDispatches;
+    } else if (sequence < R130TestSequenceCapacity) {
         if (self.isFGDrawable) ++r130FGDispatchCount[sequence];
         else ++r130TitleDispatchCount[sequence];
     }
@@ -191,6 +245,16 @@ static void r130RunPumpPresentation(uint64_t nowNs);
     return (id<MTLBlitCommandEncoder>)[R130FakeEncoder new];
 }
 
+- (void)encodeSignalEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
+    self.armedEvent = event;
+    self.armedValue = value;
+}
+
+- (void)encodeWaitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
+    self.waitEvent = event;
+    self.waitValue = value;
+}
+
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler {
     self.completionHandler = handler;
 }
@@ -199,9 +263,11 @@ static void r130RunPumpPresentation(uint64_t nowNs);
     if (self.usesBlit) ++r130CaptureBlitCommits;
     self.GPUStartTime = CACurrentMediaTime();
     self.GPUEndTime = self.GPUStartTime + 0.0001;
-    if (self.failCopy) {
+    if (self.failCopy || (self.waitEvent &&
+                          self.waitEvent.signaledValue < self.waitValue)) {
         self.status = MTLCommandBufferStatusError;
-        self.error = [NSError errorWithDomain:@"r130.fake-copy" code:1 userInfo:nil];
+        self.error = [NSError errorWithDomain:@"r130.fake-copy" code:
+            (self.failCopy ? 1 : 2) userInfo:nil];
     } else {
         self.status = MTLCommandBufferStatusCompleted;
         self.error = nil;
@@ -283,32 +349,44 @@ enum {
     R130FaultPreWsiAbort = 3,
 };
 
-static BOOL r130RunFGDispatchWithRetry(uint64_t sequence, int faultStage,
-                                       uint64_t *outWsiDelta) {
+static BOOL r130RunFGDispatchRecovery(uint64_t sequence, int faultStage,
+                                      uint64_t *outWsiDelta) {
     r130WsiDispatchesBeforeCase = nextWsiPresentId;
     uint64_t tickNs = r105NowNs() + 1000000000ULL;
     BOOL retryPreserved = YES;
+    if (faultStage == R130FaultPresentationCopy ||
+        faultStage == R130FaultPreWsiAbort) {
+        const uint64_t lossesBefore = r151TerminalLosses;
+        if (faultStage == R130FaultPresentationCopy) {
+            r130FailNextCopy = YES;
+            r130RunPumpPresentation(tickNs);
+        } else {
+            const size_t originalHookCount = hookCount;
+            hookCount = 0;
+            r130RunPumpPresentation(tickNs);
+            hookCount = originalHookCount;
+        }
+        if (outWsiDelta)
+            *outWsiDelta = nextWsiPresentId - r130WsiDispatchesBeforeCase;
+        // R151 terminalizes a SOURCE when the consumer command fails or its
+        // required present IMP is unavailable. These are safe terminal-loss
+        // outcomes, not retryable drawable-acquisition failures.
+        return r127SourceOwnerForSequence(sequence) == R127SourceOwnerLost &&
+            [r123Pump sourceTerminalLosses] == 1 &&
+            [r123Pump droppedSource] == 1 &&
+            [r123Pump activeSourceReservations] == 0 && [r123Pump depth] == 0 &&
+            [r123Pump presentedSource] == 0 &&
+            r130PendingFGDispatches == 0 && r127PumpItemInFlight == nil &&
+            r130ResolvedSourcePresentOrdinal == 1 &&
+            r130LastSourcePresentOrdinalDispatched == 0 &&
+            r130FGDispatchCount[sequence] == 0 &&
+            r130TitleDispatchCount[sequence] == 0 &&
+            nextWsiPresentId == r130WsiDispatchesBeforeCase &&
+            r151TerminalLosses == lossesBefore + 1;
+    }
     if (faultStage == R130FaultDrawableAcquire) {
         r130FailNextDrawableAcquire = YES;
         r130RunPumpPresentation(tickNs);
-        retryPreserved = r127SourceOwnerForSequence(sequence) == R127SourceOwnerSuppressed &&
-            [r123Pump activeSourceReservations] == 1 && [r123Pump depth] == 1 &&
-            r127PumpItemInFlight == nil && r130FGWsiDispatches == 0 &&
-            nextWsiPresentId == r130WsiDispatchesBeforeCase;
-        tickNs += 100000000ULL;
-    } else if (faultStage == R130FaultPresentationCopy) {
-        r130FailNextCopy = YES;
-        r130RunPumpPresentation(tickNs);
-        retryPreserved = r127SourceOwnerForSequence(sequence) == R127SourceOwnerSuppressed &&
-            [r123Pump activeSourceReservations] == 1 && [r123Pump depth] == 1 &&
-            r127PumpItemInFlight == nil && r130FGWsiDispatches == 0 &&
-            nextWsiPresentId == r130WsiDispatchesBeforeCase;
-        tickNs += 100000000ULL;
-    } else if (faultStage == R130FaultPreWsiAbort) {
-        const size_t originalHookCount = hookCount;
-        hookCount = 0;
-        r130RunPumpPresentation(tickNs);
-        hookCount = originalHookCount;
         retryPreserved = r127SourceOwnerForSequence(sequence) == R127SourceOwnerSuppressed &&
             [r123Pump activeSourceReservations] == 1 && [r123Pump depth] == 1 &&
             r127PumpItemInFlight == nil && r130FGWsiDispatches == 0 &&
@@ -386,6 +464,7 @@ static void r130ConfigureEpoch(uint32_t mode, uint64_t epoch,
     r130TitleAcquisitionsOutstanding = 0;
     r130PendingFGDispatches = 0;
     r130NextSourcePresentOrdinal = 1;
+    r130ResolvedSourcePresentOrdinal = 0;
     r130LastSourcePresentOrdinalDispatched = 0;
     r130SourcePresentOrderViolations = 0;
     r130AcquireAccountingAmbiguous = NO;
@@ -393,6 +472,7 @@ static void r130ConfigureEpoch(uint32_t mode, uint64_t epoch,
     r130FailNextDrawableAcquire = NO;
     r130FailNextCopy = NO;
     r130FGWsiDispatches = 0;
+    r130InternalWsiDispatches = 0;
     r130PumpDrawableAcquires = 0;
     memset(r130TitleDispatchCount, 0, sizeof(r130TitleDispatchCount));
     memset(r130FGDispatchCount, 0, sizeof(r130FGDispatchCount));
@@ -413,6 +493,44 @@ static void r130ConfigureEpoch(uint32_t mode, uint64_t epoch,
                                            halfPeriodNs:r123HalfPeriodNs()];
     (void)[r123Pump setRuntimeEnabled:mode != R127RuntimeModeOff epoch:epoch];
 }
+
+static BOOL r130ArmFakeCaptureEvent(uint64_t sequence, id<MTLDevice> device) {
+    R130FakeCommandBuffer *producer = [R130FakeCommandBuffer new];
+    const BOOL encoded = r135SyncArmForSequence(sequence, device,
+                                                (id<MTLCommandBuffer>)producer);
+    r133NoteCaptureSyncSignal(sequence, encoded);
+    if (encoded && r130AutoSignalFakeCaptureEvent) {
+        R130FakeSharedEvent *event = (R130FakeSharedEvent *)producer.armedEvent;
+        if (event) event.signaledValue = producer.armedValue;
+    }
+    return encoded;
+}
+
+static void r130EnqueueSourceForTest(uint64_t sequence, uint64_t appFrameId,
+                                    id<MTLTexture> texture,
+                                    uint64_t captureEpoch) {
+    (void)r130ArmFakeCaptureEvent(sequence, texture.device);
+    r123EnqueueSource(sequence, appFrameId, texture, captureEpoch);
+}
+
+// A focused fake producer completion for ring-collision coverage. It records
+// the exact lease identity required when a later event generation advances the
+// shared slot before this SOURCE is consumed.
+static BOOL r130RecordFakeProducerSuccessForTest(uint64_t sequence) {
+    R130FakeCommandBuffer *producer = [R130FakeCommandBuffer new];
+    producer.status = MTLCommandBufferStatusCompleted;
+    producer.error = nil;
+    uint64_t resourceToken = 0;
+    if (!r151ReserveGpuResource(YES, sequence, &resourceToken)) return NO;
+    r133CaptureDidCompleteForGpuResource(sequence,
+        (uintptr_t)(__bridge void *)producer, YES, r105NowNs(), resourceToken);
+    return r133ProducerCopySucceededForSequence(sequence);
+}
+
+// Route legacy integration fixtures through a simulated producer event. R151
+// tests can disable auto-signaling to exercise the actual timeout path.
+#define r123EnqueueSource(sequence, appFrameId, texture, captureEpoch) \
+    r130EnqueueSourceForTest(sequence, appFrameId, texture, captureEpoch)
 
 static void r130InstallOriginalIMP(R130FakeDrawable *drawable) {
     if (hookCount != 0) return;
@@ -455,16 +573,16 @@ static BOOL r130RunCase(const char *name, uint32_t mode, uint64_t sequence,
                           (id<MTLTexture>)drawable.texture, 1);
 
     BOOL fgDispatchPassed = YES;
-    BOOL retryPreserved = YES;
+    BOOL recoveryPassed = YES;
     const BOOL retryChecked = postCommitFaultStage != R130FaultNone;
     uint64_t fgWsiIdDelta = 0;
     BOOL pumpDispatchStepRan = NO;
     if (captureBeforePresent && !expectsDirectTitleDispatch) {
         r130InstallFakePresenter(drawable);
         pumpDispatchStepRan = YES;
-        fgDispatchPassed = r130RunFGDispatchWithRetry(sequence,
+        fgDispatchPassed = r130RunFGDispatchRecovery(sequence,
             postCommitFaultStage, &fgWsiIdDelta);
-        retryPreserved = fgDispatchPassed;
+        recoveryPassed = fgDispatchPassed;
     }
 
     BOOL lateFgCaptureRejected = YES;
@@ -487,12 +605,27 @@ static BOOL r130RunCase(const char *name, uint32_t mode, uint64_t sequence,
     const uint64_t totalObservedDispatches = titleDispatches + fgPumpDispatches;
     const BOOL expectedTitle = expectsDirectTitleDispatch;
     const BOOL cachedAfterLateCapture = r127CachedSourceSequence == sequence;
+    const BOOL expectsR151TerminalLoss = !expectedTitle &&
+        (postCommitFaultStage == R130FaultPresentationCopy ||
+         postCommitFaultStage == R130FaultPreWsiAbort);
     const BOOL passed = expectedTitle
         ? owner == R127SourceOwnerTitleDispatched && titleDispatches == 1 &&
             totalObservedDispatches == 1 && fgQueueAccepts == 0 &&
             fgReservations == 0 && !cachedAfterLateCapture &&
             r130TitleDispatchCount[sequence] == 1 &&
             r130FGDispatchCount[sequence] == 0
+        : expectsR151TerminalLoss
+        ? owner == R127SourceOwnerLost && titleDispatches == 0 &&
+            fgQueueAccepts == 1 && fgReservations == 0 &&
+            fgPumpDispatches == 0 && r130FGWsiDispatches == 0 &&
+            fgWsiIdDelta == 0 && r130PendingFGDispatches == 0 &&
+            r127PumpItemInFlight == nil &&
+            [r123Pump sourceTerminalLosses] == 1 &&
+            [r123Pump droppedSource] == 1 &&
+            r130ResolvedSourcePresentOrdinal == 1 &&
+            r130LastSourcePresentOrdinalDispatched == 0 &&
+            r130TitleDispatchCount[sequence] == 0 &&
+            r130FGDispatchCount[sequence] == 0 && recoveryPassed
         : owner == R127SourceOwnerDispatched && titleDispatches == 0 &&
             fgQueueAccepts == 1 && fgReservations == 0 &&
             fgPumpDispatches == 1 && r130FGWsiDispatches == 1 &&
@@ -504,7 +637,7 @@ static BOOL r130RunCase(const char *name, uint32_t mode, uint64_t sequence,
     printf("R130_ACTUAL_OBSERVER_CASE=%s %s owner=%u titleWSI=%lu "
            "fgReservations=%lu fgQueued=%llu fgPumpDispatches=%llu "
            "fgWsi=%lu fgWsiIdDelta=%llu totalObserved=%llu "
-           "dispatchStep=%s retry=%s lateFgCapture=%s offWithoutDisplayAck=%s "
+           "dispatchStep=%s recovery=%s lateFgCapture=%s offWithoutDisplayAck=%s "
            "duplicateHook=%d prePresentLookup=%u\n",
         name, passed ? "PASS" : "FAIL", (unsigned)owner,
         (unsigned long)titleDispatches,
@@ -515,7 +648,7 @@ static BOOL r130RunCase(const char *name, uint32_t mode, uint64_t sequence,
         (unsigned long long)fgWsiIdDelta,
         (unsigned long long)totalObservedDispatches,
         pumpDispatchStepRan ? "REAL-PUMP+R123-PRESENT-ITEM" : "NOT_RUN",
-        !retryChecked ? "NOT_RUN" : (retryPreserved ? "PASS" : "FAIL"),
+        !retryChecked ? "NOT_RUN" : (recoveryPassed ? "PASS" : "FAIL"),
         !lateCaptureAfterFgTerminal ? "NOT_RUN" : (lateFgCaptureRejected ? "PASS" : "FAIL"),
         !offAfterDispatch ? "NOT_RUN" : (offAfterDispatchPassed ? "PASS" : "FAIL"),
         duplicateHook ? 1 : 0, (unsigned)prePresentLookup);
@@ -668,14 +801,14 @@ static BOOL r132RunGapDispositionTest(void) {
     R130FakeTexture *sourceD = r132MakeTestTexture(device);
     const BOOL stagedA = r132StageCapture(100, 100, MTLPixelFormatBGRA8Unorm,
         (id<MTLTexture>)sourceA, (id<MTLDevice>)device, @"gap-A", 1, NO);
-    r132PublishPresentation(100, 1, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(100, 1, R127SourceOwnerDirect);
     const BOOL stagedC = r132StageCapture(102, 102, MTLPixelFormatBGRA8Unorm,
         (id<MTLTexture>)sourceC, (id<MTLDevice>)device, @"gap-C", 1, NO);
-    r132PublishPresentation(101, 2, R127SourceOwnerDirect); // explicit NO_CAPTURE
-    r132PublishPresentation(102, 3, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(101, 2, R127SourceOwnerDirect); // explicit NO_CAPTURE
+    r130PublishPresentationForTest(102, 3, R127SourceOwnerDirect);
     const BOOL stagedD = r132StageCapture(103, 103, MTLPixelFormatBGRA8Unorm,
         (id<MTLTexture>)sourceD, (id<MTLDevice>)device, @"gap-D", 1, NO);
-    r132PublishPresentation(103, 4, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(103, 4, R127SourceOwnerDirect);
 
     const BOOL passed = stagedA && stagedC && stagedD &&
         r132TestNoCaptureCount == 1 && r132TestIngestCount == 3 &&
@@ -891,8 +1024,8 @@ static BOOL r132RunFrontierReclaimTest(void) {
     // Advance the presentation frontier past a full staging window. These
     // acquisitions were never captured, so each publishes NO_CAPTURE.
     for (uint64_t index = 0; index < orphanCount; ++index)
-        r132PublishPresentation(idBase + 50 + index, index + 1,
-                                R127SourceOwnerDirect);
+        r130PublishPresentationForTest(idBase + 50 + index, index + 1,
+                                       R127SourceOwnerDirect);
 
     const uint64_t reclaimedBefore = r132EstimatorStageReclaimCount;
     const uint64_t liveSequence = idBase + 80;
@@ -1013,14 +1146,25 @@ static BOOL r132RunMixedOwnershipTest(void) {
 static BOOL r133StageCommittedForTest(uint64_t sequence, id<MTLTexture> texture,
                                       id<MTLDevice> device,
                                       uintptr_t commandBuffer) {
+    const uint64_t captureEpoch = r127RuntimeEpochSnapshot();
+    R130FakeCommandBuffer *producer = [R130FakeCommandBuffer new];
+    const BOOL signalEncoded = r135SyncArmForSequence(sequence, device,
+        (id<MTLCommandBuffer>)producer);
     const BOOL staged = r133StageCommittedCapture(sequence, sequence,
-        MTLPixelFormatBGRA8Unorm, texture, device, @"r133-test", 1, NO,
+        MTLPixelFormatBGRA8Unorm, texture, device, @"r133-test", captureEpoch, NO,
         commandBuffer, r105NowNs(), NULL);
+    // Match the production ordering: stage the committed private copy, then
+    // publish whether its producer command buffer contains the exact signal.
+    r133NoteCaptureSyncSignal(sequence, signalEncoded);
+    if (signalEncoded && r130AutoSignalFakeCaptureEvent) {
+        R130FakeSharedEvent *event = (R130FakeSharedEvent *)producer.armedEvent;
+        if (event) event.signaledValue = producer.armedValue;
+    }
     if (staged) {
         pthread_mutex_lock(&r127RuntimeLock);
         r127CachedSourceTexture = texture;
         r127CachedSourceSequence = sequence;
-        r130CachedSourceEpoch = 1;
+        r130CachedSourceEpoch = captureEpoch;
         pthread_mutex_unlock(&r127RuntimeLock);
     }
     return staged;
@@ -1085,10 +1229,10 @@ static BOOL r133RunPendingExpiryAndLateRejection(void) {
     R130FakeTexture *textureA = r132MakeTestTexture(device);
     const BOOL staged = r133StageCommittedForTest(461, (id<MTLTexture>)textureA,
                                                   (id<MTLDevice>)device, 0x461);
-    r132PublishPresentation(461, 1, R127SourceOwnerSuppressed);
+    r130PublishPresentationForTest(461, 1, R127SourceOwnerSuppressed);
     const BOOL pending = r133PendingCount == 1 && r132TestIngestCount == 0;
     // Publishing ordinal 2 closes ordinal 1's one-ordinal window.
-    r132PublishPresentation(462, 2, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(462, 2, R127SourceOwnerDirect);
     const BOOL expired = r133PendingCount == 0 && r133PendingExpired == 1 &&
         r132EstimatorNoCaptureCount == 2 && r132TestNoCaptureCount == 2 &&
         r132TestIngestCount == 0 && r133LastResolvedOrdinal == 2 &&
@@ -1122,18 +1266,18 @@ static BOOL r133RunExpiredGapIsNotAdjacent(void) {
     R130FakeTexture *textureD = r132MakeTestTexture(device);
     const BOOL stagedA = r133StageCommittedForTest(470, (id<MTLTexture>)textureA,
                                                    (id<MTLDevice>)device, 0x470);
-    r132PublishPresentation(470, 1, R127SourceOwnerSuppressed);
+    r130PublishPresentationForTest(470, 1, R127SourceOwnerSuppressed);
     // 471 has no image: publishing it expires 470 and is itself NO_CAPTURE.
-    r132PublishPresentation(471, 2, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(471, 2, R127SourceOwnerDirect);
     const BOOL bothGaps = r133PendingExpired == 1 &&
         r132EstimatorNoCaptureCount == 2;
     const BOOL stagedC = r133StageCommittedForTest(472, (id<MTLTexture>)textureC,
                                                    (id<MTLDevice>)device, 0x472);
-    r132PublishPresentation(472, 3, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(472, 3, R127SourceOwnerDirect);
     r133CaptureDidComplete(472, 0x472, YES, r105NowNs());
     const BOOL stagedD = r133StageCommittedForTest(473, (id<MTLTexture>)textureD,
                                                    (id<MTLDevice>)device, 0x473);
-    r132PublishPresentation(473, 4, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(473, 4, R127SourceOwnerDirect);
     r133CaptureDidComplete(473, 0x473, YES, r105NowNs());
 
     const BOOL passed = stagedA && bothGaps && stagedC && stagedD &&
@@ -1166,9 +1310,9 @@ static BOOL r133RunMultiplePendingBounded(void) {
         staged = staged && r133StageCommittedForTest(480 + i,
             (id<MTLTexture>)textures[i], (id<MTLDevice>)device, 0x480 + i);
     }
-    r132PublishPresentation(480, 1, R127SourceOwnerDirect);
-    r132PublishPresentation(481, 2, R127SourceOwnerDirect);
-    r132PublishPresentation(482, 3, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(480, 1, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(481, 2, R127SourceOwnerDirect);
+    r130PublishPresentationForTest(482, 3, R127SourceOwnerDirect);
     const BOOL bounded = r133PendingCount == 3 && r133PendingPeak == 3 &&
         r132TestIngestCount == 0 && r132EstimatorOrderViolations == 0;
 
@@ -1564,6 +1708,8 @@ static BOOL r130RunUnresolvedOwnershipCollision(void) {
     const BOOL oldCommitted =
         r127SourceOwnerForSequence(oldSequence) == R127SourceOwnerSuppressed &&
         [r123Pump activeSourceReservations] == 1;
+    const BOOL oldProducerSucceeded =
+        r130RecordFakeProducerSuccessForTest(oldSequence);
 
     R130FakeDrawable *newSource = r130MakeDrawable(newSequence);
     r130BeginTitleAcquisition();
@@ -1593,7 +1739,8 @@ static BOOL r130RunUnresolvedOwnershipCollision(void) {
                       (id<MTLTexture>)oldSource.texture, 1);
     const BOOL staleRejected = r127CachedSourceSequence != oldSequence &&
         r127StaleCallbackRejections == staleBefore + 1;
-    const BOOL passed = oldCommitted && newCaptureReady && fgRefusedAndSourceProtected &&
+    const BOOL passed = oldCommitted && oldProducerSucceeded && newCaptureReady &&
+        fgRefusedAndSourceProtected &&
         r127SourceOwnerForSequence(oldSequence) == R127SourceOwnerUnknown &&
         r127SourceOwnerForSequence(newSequence) == R127SourceOwnerTitleDispatched &&
         r130FGDispatchCount[oldSequence] == 1 &&
@@ -1604,11 +1751,13 @@ static BOOL r130RunUnresolvedOwnershipCollision(void) {
         [r123Pump droppedSource] == 0 && r130SourcePresentOrderViolations == 0 &&
         r127SourceOwnership.overwriteNonTerminal == 0;
     printf("R131_UNRESOLVED_LEDGER_COLLISION %s oldAcquisition=%llu newAcquisition=%llu "
+           "exactProducerSuccess=%d "
            "fgRefusedBeforeSuppression=%d oldSourceRetained=%d oldFgWsi=%u "
            "newTitleWsi=%u staleCallbackRejected=%d slotRefusals=%llu "
            "overwriteNonTerminal=%llu orderViolations=%llu\n",
         passed ? "PASS" : "FAIL", (unsigned long long)oldSequence,
-        (unsigned long long)newSequence, fgRefusedAndSourceProtected ? 1 : 0,
+        (unsigned long long)newSequence, oldProducerSucceeded ? 1 : 0,
+        fgRefusedAndSourceProtected ? 1 : 0,
         oldCommitted ? 1 : 0, r130FGDispatchCount[oldSequence],
         r130TitleDispatchCount[newSequence], staleRejected ? 1 : 0,
         (unsigned long long)r130OwnershipSlotRefusals(),
@@ -2100,9 +2249,9 @@ static int r130RunPresentBeforeCapture(void) {
         R127RuntimeModeGenerating, 4, NO, YES, YES, R130FaultNone, YES, NO, NO);
     const BOOL acquireRetry = r130RunCase("drawable-acquire-failure-retry",
         R127RuntimeModeGenerating, 5, YES, NO, NO, R130FaultDrawableAcquire, YES, NO, NO);
-    const BOOL copyRetry = r130RunCase("presentation-copy-failure-retry",
+    const BOOL copyRetry = r130RunCase("presentation-copy-failure-terminal-loss",
         R127RuntimeModeGenerating, 6, YES, NO, NO, R130FaultPresentationCopy, YES, NO, NO);
-    const BOOL preWsiRetry = r130RunCase("pre-wsi-abort-retry",
+    const BOOL preWsiRetry = r130RunCase("missing-present-IMP-terminal-loss",
         R127RuntimeModeGenerating, 7, YES, NO, NO, R130FaultPreWsiAbort, YES, NO, NO);
     const BOOL terminalCapture = r130RunCase("late-capture-after-fg-terminal",
         R127RuntimeModeGenerating, 8, YES, NO, NO, R130FaultNone, YES, YES, NO);
@@ -2855,6 +3004,297 @@ static BOOL r138RunProviderSeedWarmupProducesFrame(void) {
     }
 }
 
+static id<MTLTexture> r156MakeColorInput(id<MTLDevice> device,
+                                        uint16_t red, uint16_t green,
+                                        uint16_t blue) {
+    const NSUInteger width = 64, height = 64;
+    MTLTextureDescriptor *descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                           width:width height:height mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+    if (!texture) return nil;
+    uint16_t *pixels = calloc(width * height * 4, sizeof(uint16_t));
+    if (!pixels) return nil;
+    for (NSUInteger i = 0; i < width * height; ++i) {
+        pixels[i * 4 + 0] = red;
+        pixels[i * 4 + 1] = green;
+        pixels[i * 4 + 2] = blue;
+        pixels[i * 4 + 3] = 0x3c00;
+    }
+    [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+                 withBytes:pixels bytesPerRow:width * 8];
+    free(pixels);
+    return texture;
+}
+
+static BOOL r156RunTerminalLossHistoryReentry(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device || ![MetalFXFrameInterpolationProvider supportsDevice:device]) {
+            printf("R156_TEMPORAL_HISTORY SKIP reason=metalfx-device-unavailable\n");
+            return YES;
+        }
+        NSError *error = nil;
+        MetalFXFrameInterpolationProvider *provider =
+            [[MetalFXFrameInterpolationProvider alloc] initWithDevice:device
+                                                                width:64 height:64 error:&error];
+        id<MTLTexture> a = r156MakeColorInput(device, 0x3c00, 0, 0);
+        id<MTLTexture> b = r156MakeColorInput(device, 0, 0x3c00, 0);
+        id<MTLTexture> c = r156MakeColorInput(device, 0, 0, 0x3c00);
+        id<MTLTexture> d = r156MakeColorInput(device, 0x3800, 0x3800, 0);
+        MTLTextureDescriptor *depthDescriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                               width:64 height:64 mipmapped:NO];
+        depthDescriptor.storageMode = MTLStorageModeShared;
+        depthDescriptor.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> depth = [device newTextureWithDescriptor:depthDescriptor];
+        MTLTextureDescriptor *motionDescriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                               width:64 height:64 mipmapped:NO];
+        motionDescriptor.storageMode = MTLStorageModeShared;
+        motionDescriptor.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> motion = [device newTextureWithDescriptor:motionDescriptor];
+        float *depthPixels = calloc(64 * 64, sizeof(float));
+        uint16_t *motionPixels = calloc(64 * 64 * 2, sizeof(uint16_t));
+        if (!provider || !a || !b || !c || !d || !depth || !motion ||
+            !depthPixels || !motionPixels) {
+            printf("R156_TEMPORAL_HISTORY FAIL reason=fixture-allocation error=%s\n",
+                   error.localizedDescription.UTF8String ?: "none");
+            free(depthPixels); free(motionPixels);
+            return NO;
+        }
+        for (NSUInteger i = 0; i < 64 * 64; ++i) depthPixels[i] = 0.5f;
+        [depth replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0
+                   withBytes:depthPixels bytesPerRow:64 * sizeof(float)];
+        [motion replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0
+                    withBytes:motionPixels bytesPerRow:64 * sizeof(uint16_t) * 2];
+        free(depthPixels); free(motionPixels);
+
+        r130ConfigureEpoch(R127RuntimeModeGenerating, 1, 489);
+        r127GenerationEpochProcessed = 1;
+        const dispatch_queue_t oldQueue = captureProcessingQueue;
+        captureProcessingQueue = dispatch_queue_create(
+            "fgmetal.r156.temporal-history", DISPATCH_QUEUE_SERIAL);
+        realFrameProvider = provider;
+        previousCaptureColor = a;
+        previousCaptureDepth = depth;
+        previousCaptureMotion = motion;
+        previousCaptureSource = a;
+        previousCaptureSequence = 489;
+        previousCapturePresentOrdinal = 1;
+
+        BOOL preInvoked = NO;
+        FGMetalInternalFrame *preLossFrame = r132InterpolateAdjacentPair(
+            provider, a, b, depth, motion, 488, 1, 489, 2,
+            1.0f / 30.0f, nil, &error, &preInvoked);
+        if (!preLossFrame || !preInvoked || error || ![provider historyValid]) {
+            printf("R156_TEMPORAL_HISTORY FAIL reason=normal-continuity "
+                   "frame=%d invoked=%d history=%d error=%s\n",
+                preLossFrame != nil, preInvoked, [provider historyValid],
+                error.localizedDescription.UTF8String ?: "none");
+            captureProcessingQueue = oldQueue;
+            realFrameProvider = nil;
+            return NO;
+        }
+
+        // SOURCE A is physically title-dispatched; SOURCE B is committed to FG
+        // ownership. The provider call for A->B starts on the serial history
+        // queue and pauses after MetalFX encoding but before command-buffer commit.
+        R130FakeDrawable *sourceA = r130MakeDrawable(489);
+        r130InstallOriginalIMP(sourceA);
+        r130BeginTitleAcquisition();
+        r130RegisterTitleAcquisition(489, (id<CAMetalDrawable>)sourceA);
+        hookDrawablePresent(sourceA, @selector(present));
+
+        R130FakeDrawable *sourceB = r130MakeDrawable(490);
+        r130BeginTitleAcquisition();
+        r130RegisterTitleAcquisition(490, (id<CAMetalDrawable>)sourceB);
+        r123EnqueueSource(490, 490, (id<MTLTexture>)sourceB.texture, 1);
+        hookDrawablePresent(sourceB, @selector(present));
+        const BOOL sourcePairReserved =
+            r127SourceOwnerForSequence(489) == R127SourceOwnerTitleDispatched &&
+            r130TitleDispatchCount[489] == 1 &&
+            r127SourceOwnerForSequence(490) == R127SourceOwnerSuppressed &&
+            R127SourceOwnershipPresentOrdinal(&r127SourceOwnership, 490) == 2 &&
+            [r123Pump activeSourceReservations] == 1;
+
+        R130FakeCommandBuffer *lateProducer = [R130FakeCommandBuffer new];
+        uint64_t producerToken = 0;
+        const BOOL producerLease = r151ReserveGpuResource(YES, 490, &producerToken);
+        dispatch_semaphore_t enteredEncoding = dispatch_semaphore_create(0);
+        dispatch_semaphore_t releaseEncoding = dispatch_semaphore_create(0);
+        __block FGMetalInternalFrame *delayedOldFrame = nil;
+        __block NSError *delayedError = nil;
+        __block BOOL delayedProviderInvoked = NO;
+        __block BOOL encodingWaitTimedOut = NO;
+        dispatch_async(captureProcessingQueue, ^{
+            delayedOldFrame = r132InterpolateAdjacentPair(provider, b, c,
+                depth, motion, 489, 1, 490, 2, 1.0f / 30.0f,
+                ^(id<MTLCommandBuffer> commandBuffer, id<MTLTexture> output) {
+                    (void)commandBuffer; (void)output;
+                    dispatch_semaphore_signal(enteredEncoding);
+                    if (dispatch_semaphore_wait(releaseEncoding,
+                        dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
+                        encodingWaitTimedOut = YES;
+                }, &delayedError, &delayedProviderInvoked);
+        });
+        const BOOL entered = dispatch_semaphore_wait(enteredEncoding,
+            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+        if (!entered) dispatch_semaphore_signal(releaseEncoding);
+
+        if (sourcePairReserved && producerLease && entered) {
+            pthread_mutex_lock(&r132EstimatorLock);
+            r132EstimatorTestSinkEnabled = NO;
+            pthread_mutex_unlock(&r132EstimatorLock);
+            r130InstallFakePresenter(sourceB);
+            r130FailNextCopy = YES;
+            r130RunPumpPresentation(r105NowNs() + 1000000000ULL);
+        }
+        const BOOL lossCommitted = sourcePairReserved && producerLease && entered &&
+            r127SourceOwnerForSequence(490) == R127SourceOwnerLost &&
+            r130ResolvedSourcePresentOrdinal == 2 &&
+            r130TitleDispatchCount[489] == 1 &&
+            r130TitleDispatchCount[490] == 0 && r130FGDispatchCount[490] == 0 &&
+            [r123Pump sourceTerminalLosses] == 1 &&
+            [r123Pump droppedSource] == 1 &&
+            r130PendingFGDispatches == 0 && r127PumpItemInFlight == nil &&
+            r127RuntimeModeSnapshot() == R127RuntimeModeOff;
+        pthread_mutex_lock(&r132EstimatorLock);
+        const BOOL resetQueued = r132GapResetQueued;
+        const BOOL sourceLostTerminal = r132EstimatorTerminals[
+            490 % R127_SOURCE_OWNERSHIP_CAPACITY].sequence == 490 &&
+            r132EstimatorTerminals[490 % R127_SOURCE_OWNERSHIP_CAPACITY].disposition == 3;
+        const NSUInteger ingestedBeforeLateCallback = r132TestIngestCount;
+        pthread_mutex_unlock(&r132EstimatorLock);
+
+        if (entered && producerLease && lossCommitted) {
+            r133CaptureDidCompleteForGpuResource(490,
+                (uintptr_t)(__bridge void *)lateProducer, YES, r105NowNs(),
+                producerToken);
+        }
+        pthread_mutex_lock(&r132EstimatorLock);
+        const BOOL lateCallbackDidNotChangeTerminal =
+            r132EstimatorTerminals[490 % R127_SOURCE_OWNERSHIP_CAPACITY].disposition == 3 &&
+            r132TestIngestCount == ingestedBeforeLateCallback;
+        pthread_mutex_unlock(&r132EstimatorLock);
+
+        if (entered) dispatch_semaphore_signal(releaseEncoding);
+        dispatch_sync(captureProcessingQueue, ^{});
+        pthread_mutex_lock(&r132EstimatorLock);
+        const BOOL terminalResetCleared = !r132GapResetQueued;
+        pthread_mutex_unlock(&r132EstimatorLock);
+        const BOOL resetExecutedBeforeReentry = resetQueued && sourceLostTerminal &&
+            delayedOldFrame && delayedProviderInvoked && !delayedError &&
+            !encodingWaitTimedOut && ![provider historyValid] &&
+            previousCaptureColor == nil && previousCaptureDepth == nil &&
+            previousCaptureMotion == nil && previousCaptureSource == nil &&
+            previousCaptureSequence == 0 && previousCapturePresentOrdinal == 0 &&
+            terminalResetCleared;
+
+        const uint64_t oldEpoch = 1;
+        const uint64_t internalEnqueuedBeforeStale = [r123Pump internalEnqueued];
+        const uint64_t staleBefore = r127StaleCallbackRejections;
+        r123ResolveInternal(489, 490, delayedOldFrame.texture,
+                            delayedOldFrame.internalPresentId, oldEpoch);
+        const BOOL staleOldOutputRejected =
+            [r123Pump internalEnqueued] == internalEnqueuedBeforeStale &&
+            r127StaleCallbackRejections > staleBefore;
+
+        pthread_mutex_lock(&r127RuntimeLock);
+        const uint64_t offEpoch = r127RuntimeEpochSnapshot();
+        (void)r127AdvanceRuntimeEpochLocked(R127RuntimeModeGenerating);
+        const uint64_t onEpoch = r127RuntimeEpochSnapshot();
+        r127MinimumSourceSequence = 491;
+        pthread_mutex_unlock(&r127RuntimeLock);
+        const BOOL offOnEpochAdvanced = offEpoch == 2 && onEpoch == 3 &&
+            r127RuntimeModeSnapshot() == R127RuntimeModeGenerating;
+
+        // The first callback in the new epoch must discard the old provider and
+        // clear endpoint textures before considering a new SOURCE. Nil is a safe
+        // invalid fake input here: the epoch transition is the behavior under test.
+        r108FrameWidth = 64;
+        r108FrameHeight = 64;
+        processCapturedFrame(491, 0, MTLPixelFormatBGRA8Unorm, nil, device,
+            @"R156_EPOCH_BOUNDARY", YES, onEpoch, 3);
+        const BOOL epochInvalidatedProvider = r127GenerationEpochProcessed == onEpoch &&
+            realFrameProvider == nil && previousCaptureColor == nil &&
+            previousCaptureSequence == 0 && ![provider historyValid];
+
+        NSError *newProviderError = nil;
+        realFrameProvider = [[MetalFXFrameInterpolationProvider alloc]
+            initWithDevice:device width:64 height:64 error:&newProviderError];
+        BOOL reentryInvoked = NO;
+        FGMetalInternalFrame *reentryM = r132InterpolateAdjacentPair(
+            realFrameProvider, c, d, depth, motion, 491, 3, 492, 4,
+            1.0f / 30.0f, nil, &newProviderError, &reentryInvoked);
+        BOOL continuationInvoked = NO;
+        FGMetalInternalFrame *continuationM = r132InterpolateAdjacentPair(
+            realFrameProvider, d, a, depth, motion, 492, 4, 493, 5,
+            1.0f / 30.0f, nil, &newProviderError, &continuationInvoked);
+        BOOL gapInvoked = YES;
+        FGMetalInternalFrame *gapFrame = r132InterpolateAdjacentPair(
+            realFrameProvider, a, b, depth, motion, 493, 5, 495, 7,
+            1.0f / 30.0f, nil, &newProviderError, &gapInvoked);
+        const BOOL gapSuppressed = !gapFrame && !gapInvoked &&
+            [realFrameProvider historyValid];
+        r132QueueHistoryGapReset();
+        pthread_mutex_lock(&r132EstimatorLock);
+        const BOOL gapResetQueued = r132GapResetQueued;
+        pthread_mutex_unlock(&r132EstimatorLock);
+        dispatch_sync(captureProcessingQueue, ^{});
+        pthread_mutex_lock(&r132EstimatorLock);
+        const BOOL gapResetCleared = !r132GapResetQueued;
+        pthread_mutex_unlock(&r132EstimatorLock);
+        const BOOL gapResetExecuted = gapResetQueued &&
+            ![realFrameProvider historyValid] && gapResetCleared;
+
+        BOOL gapReentryInvoked = NO;
+        FGMetalInternalFrame *gapReentryM = r132InterpolateAdjacentPair(
+            realFrameProvider, a, b, depth, motion, 496, 8, 497, 9,
+            1.0f / 30.0f, nil, &newProviderError, &gapReentryInvoked);
+        const BOOL validReentryOrder = reentryM && reentryInvoked &&
+            continuationM && continuationInvoked && gapReentryM &&
+            gapReentryInvoked && continuationM.internalPresentId ==
+                reentryM.internalPresentId + 1 && gapReentryM.internalPresentId ==
+                continuationM.internalPresentId + 1 &&
+            [realFrameProvider historyValid];
+        const BOOL passed = lossCommitted && lateCallbackDidNotChangeTerminal &&
+            resetExecutedBeforeReentry && staleOldOutputRejected &&
+            offOnEpochAdvanced && epochInvalidatedProvider && gapSuppressed &&
+            gapResetExecuted && validReentryOrder;
+        printf("R156_TEMPORAL_HISTORY %s normalPair=%s terminalLoss=%s "
+               "resetRequested=%d resetExecutedBeforeReentry=%d lateCallbackFenced=%d "
+               "staleInternalRejected=%d offEpoch=%llu onEpoch=%llu "
+               "epochProviderReset=%d gapSuppressed=%d gapResetExecuted=%d "
+               "reentryIds=%llu->%llu->%llu sourceExactlyOnce=%s\n",
+            passed ? "PASS" : "FAIL", preLossFrame ? "PASS" : "FAIL",
+            lossCommitted ? "PASS" : "FAIL", resetQueued ? 1 : 0,
+            resetExecutedBeforeReentry ? 1 : 0,
+            lateCallbackDidNotChangeTerminal ? 1 : 0,
+            staleOldOutputRejected ? 1 : 0,
+            (unsigned long long)offEpoch, (unsigned long long)onEpoch,
+            epochInvalidatedProvider ? 1 : 0, gapSuppressed ? 1 : 0,
+            gapResetExecuted ? 1 : 0,
+            (unsigned long long)(reentryM ? reentryM.internalPresentId : 0),
+            (unsigned long long)(continuationM ? continuationM.internalPresentId : 0),
+            (unsigned long long)(gapReentryM ? gapReentryM.internalPresentId : 0),
+            (r130TitleDispatchCount[489] == 1 &&
+             r127SourceOwnerForSequence(490) == R127SourceOwnerLost &&
+             [r123Pump droppedSource] == 1) ? "PASS" : "FAIL");
+
+        // Leave the harness free of test-created asynchronous work/resources.
+        captureProcessingQueue = oldQueue;
+        realFrameProvider = nil;
+        outputReadbackQueue = nil;
+        realProviderInitialized = NO;
+        r108FrameWidth = 0;
+        r108FrameHeight = 0;
+        return passed;
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         const int ownership = r130RunPresentBeforeCapture();
@@ -2887,6 +3327,7 @@ int main(void) {
         const BOOL ledgerLifetime = r130RunOwnershipLedgerLifetime();
         const BOOL r137TraceSelection = r137RunTraceSelectionSelfTest();
         const BOOL r138SeedWarmup = r138RunProviderSeedWarmupProducesFrame();
+        const BOOL r156TemporalHistory = r156RunTerminalLossHistoryReentry();
         return ownership == 0 && estimatorGap && estimatorLateCapture &&
             estimatorStageCapacity && estimatorStageReclamation &&
             estimatorFrontierReclaim &&
@@ -2895,6 +3336,6 @@ int main(void) {
             runtimeControl && staleEpoch && transitions && capacity && evictedCorrelation &&
             capturePreflight && captureAllocation && captureCopy && onUnresolved && offQueued && offClaimed &&
             overload && backlog && lookupRace && ledgerCollision && ledgerLifetime &&
-            r137TraceSelection && r138SeedWarmup ? 0 : 1;
+            r137TraceSelection && r138SeedWarmup && r156TemporalHistory ? 0 : 1;
     }
 }
