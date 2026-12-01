@@ -9,8 +9,9 @@
 # that produced it and is deliberately not tracked. It runs to tens of
 # gigabytes against a few megabytes of source, which made the repository
 # unreadable and slow to clone without making any claim more verifiable: the
-# reports that cite that evidence state what was measured, and the evidence is
-# retained locally with the run that produced it.
+# reports that cite that evidence state what was measured. Selected evidence
+# remains local; older bulk captures and traces may be pruned, so exact
+# historical observations are not necessarily available for reanalysis.
 #
 # Rules below apply to untracked files only. A file already tracked keeps
 # working normally. To publish an excluded artefact deliberately, use
@@ -76,9 +77,9 @@ observer.*.log
 *.metallib
 
 # ── Experiment evidence trees ────────────────────────────────────────────────
-# Every investigation keeps its report and its harness source in Git, and its
-# evidence directory on disk. Evidence is reproducible from the harness and
-# the run parameters recorded in the report.
+# Investigation reports and harnesses are published where applicable. Local
+# evidence may be retained selectively; rerunning a harness cannot guarantee
+# reproduction of the exact historical observations.
 /experiments/*/evidence/
 /experiments/*/runs/
 
