@@ -154,6 +154,8 @@ public:
 
     [[nodiscard]] PresentationDecision on_display_opportunity(
         const DisplayOpportunity& opportunity);
+    // Report a decision from this scheduler while it is among the latest
+    // diagnostics_capacity opportunities. The first terminal report wins.
     void note_actual_presentation(const PresentationDecision& decision,
                                   std::int64_t actual_timestamp_ns);
     void note_dropped_drawable(const PresentationDecision& decision,
@@ -236,7 +238,7 @@ private:
     std::int64_t last_actual_presentation_ns_{std::numeric_limits<std::int64_t>::min()};
     std::deque<FrameTrace> traces_;
     std::deque<std::int64_t> added_latencies_;
-    std::deque<std::uint64_t> terminal_decisions_;
+    std::vector<std::uint64_t> terminal_decisions_;
 };
 
 } // namespace framegen::pacing

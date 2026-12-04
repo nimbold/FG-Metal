@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -359,6 +361,67 @@ def _enable_critical_roi(result: dict, roi_label: str) -> None:
 
 
 class BenchmarkMetricTests(unittest.TestCase):
+    def test_edge_location_agrees_with_pairwise_chamfer_oracle(self) -> None:
+        rng = random.Random(189)
+        for width, height in ((1, 1), (1, 15), (13, 1), (4, 8), (13, 17)):
+            for case in range(80):
+                size = width * height
+                left, right = sorted(rng.choices(range(width), k=2))
+                top, bottom = sorted(rng.choices(range(height), k=2))
+                mask = bytes(rng.choice((0, 1, 128, 255))
+                             if left <= i % width <= right and top <= i // width <= bottom
+                             else 0 for i in range(size))
+                threshold = bench.EDGE_THRESHOLD
+                ref = [rng.choice((0, threshold - 1, threshold, 255)) for _ in mask]
+                cand = [rng.choice((0, threshold - 1, threshold, 255)) for _ in mask]
+                cap = bench.EDGE_CHAMFER_CAP_PX
+                ref_points, cand_points = (
+                    [(i % width, i // width) for i, value in enumerate(plane)
+                     if mask[i] and value >= threshold] for plane in (ref, cand))
+
+                def directed(source, target):
+                    distances = []
+                    for x, y in source:
+                        best = cap
+                        for u, v in target:
+                            dx, dy = abs(x - u), abs(y - v)
+                            best = min(best, abs(dx - dy) + min(dx, dy) * math.sqrt(2))
+                        distances.append(best)
+                    return ((math.fsum(distances) / len(source),
+                             sum(value <= 1.0 for value in distances) / len(source))
+                            if source else (0.0, 1.0))
+
+                mean_ref, recall = directed(ref_points, cand_points)
+                mean_cand, precision = directed(cand_points, ref_points)
+                chamfer = ((mean_ref + mean_cand) / 2 if ref_points and cand_points
+                           else cap if ref_points or cand_points else 0.0)
+                with self.subTest(width=width, height=height, case=case):
+                    metrics = bench.edge_similarity(ref, cand, mask, width, height)
+                    self.assertAlmostEqual(metrics["symmetric_chamfer_px"], chamfer)
+                    self.assertAlmostEqual(metrics["symmetric_chamfer_norm"], chamfer / cap)
+                    self.assertEqual(metrics["precision_at_1px"], precision)
+                    self.assertEqual(metrics["recall_at_1px"], recall)
+                    self.assertEqual(metrics["reference_edge_pixels"], len(ref_points))
+                    self.assertEqual(metrics["candidate_edge_pixels"], len(cand_points))
+
+    def test_distribution_retains_percentile_and_bound_properties(self) -> None:
+        rng = random.Random(127)
+        for length in range(1, 129):
+            values = [rng.randint(-10_000, 10_000) / 13 for _ in range(length)]
+            result = bench.distribution(values)
+            ordered = sorted(values)
+            for percentile in (50, 95, 99):
+                # Linear interpolation at the fractional zero-based rank.
+                rank, remainder = divmod((length - 1) * percentile, 100)
+                lower, upper = ordered[rank], ordered[min(rank + 1, length - 1)]
+                self.assertAlmostEqual(result[f"p{percentile}"],
+                                       lower + (upper - lower) * remainder / 100)
+            for lower, upper in zip(("min", "p50", "p95", "p99"),
+                                    ("p50", "p95", "p99", "max")):
+                self.assertLessEqual(result[lower], result[upper])
+            rng.shuffle(values)
+            self.assertEqual(bench.distribution(values), result)
+
     def _fake_backend_paths(self, directory: Path, source: str) -> tuple[Path, Path, Path, Path]:
         backend = directory / "fake-backend"
         backend.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")

@@ -78,6 +78,7 @@ PresentationScheduler::PresentationScheduler(SchedulerConfig config)
         1, config_.recovery_cooldown_ns);
     config_.diagnostics_capacity = std::clamp<std::size_t>(
         config_.diagnostics_capacity, 1, 4096);
+    terminal_decisions_.resize(config_.diagnostics_capacity);
 }
 
 Result<std::optional<GenerationRequest>> PresentationScheduler::submit_source_frame(
@@ -118,12 +119,7 @@ Result<std::optional<GenerationRequest>> PresentationScheduler::submit_source_fr
     }
 
     const auto& previous = sources_[sources_.size() - 2].stamp;
-    const auto source_period_delta = positive_difference(frame.timestamp_ns,
-                                                        previous.timestamp_ns);
-    if (!source_period_delta) {
-        return std::unexpected(invalid("source timestamp interval is not representable"));
-    }
-    const auto pair_period = *source_period_delta;
+    const auto pair_period = source_period_ns_;
     const auto sample = interpolate_timestamp(
         previous.timestamp_ns, frame.timestamp_ns,
         config_.interpolation_fraction);
@@ -339,7 +335,7 @@ PresentationDecision PresentationScheduler::on_display_opportunity(
     };
 
     PresentationDecision decision{
-        .decision_id = next_decision_id_++,
+        .decision_id = next_decision_id_ == UINT64_MAX ? 0 : next_decision_id_++,
         .retired_generation_request_ids = std::move(retired_request_ids),
         .target_presentation_ns = opportunity.target_presentation_ns,
         .render_submit_deadline_ns = opportunity.render_deadline_ns,
@@ -361,7 +357,6 @@ PresentationDecision PresentationScheduler::on_display_opportunity(
         mark_missed_locked(*active_, true, opportunity.callback_timestamp_ns);
     }
 
-    bool generated_opportunity = false;
     if (ready_ && matches_target(ready_->request) &&
         ready_->request.timing_generation == opportunity.timing_generation &&
         ready_->ready_ns <= ready_->request.generation_deadline_ns &&
@@ -376,9 +371,7 @@ PresentationDecision PresentationScheduler::on_display_opportunity(
         trace = trace_for_generation_locked(*ready_, decision);
         trace.queue_depth = queue_depth_locked();
         ready_.reset();
-        generated_opportunity = true;
     } else if (latest_opportunity_ && matches_target(*latest_opportunity_)) {
-        generated_opportunity = true;
         bool trace_copied = false;
         if (active_ && active_->request.request_id == latest_opportunity_->request_id) {
             mark_missed_locked(*active_, true, opportunity.callback_timestamp_ns);
@@ -434,10 +427,6 @@ PresentationDecision PresentationScheduler::on_display_opportunity(
         }
     }
 
-    if (decision.disposition == PresentationDisposition::real_frame_fallback &&
-        !generated_opportunity) {
-        ++real_frame_fallbacks_;
-    }
     if (decision.disposition == PresentationDisposition::no_frame) {
         trace.disposition = decision.disposition;
         trace.queue_depth = queue_depth_locked();
@@ -653,15 +642,15 @@ void PresentationScheduler::note_unscheduled_miss_locked(
 
 bool PresentationScheduler::remember_terminal_decision_locked(
     std::uint64_t decision_id) {
-    if (decision_id == 0 || std::find(terminal_decisions_.begin(),
-                                     terminal_decisions_.end(), decision_id) !=
-                                terminal_decisions_.end()) {
+    if (decision_id == 0 || decision_id >= next_decision_id_ ||
+        next_decision_id_ - decision_id > terminal_decisions_.size()) {
         return false;
     }
-    terminal_decisions_.push_back(decision_id);
-    while (terminal_decisions_.size() > config_.diagnostics_capacity) {
-        terminal_decisions_.pop_front();
+    auto& terminal_id = terminal_decisions_[decision_id % terminal_decisions_.size()];
+    if (terminal_id == decision_id) {
+        return false;
     }
+    terminal_id = decision_id;
     return true;
 }
 

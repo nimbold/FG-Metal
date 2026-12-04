@@ -3650,11 +3650,6 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
                 (__bridge void *)sourceWaitEvent);
     }
 
-    // R136: the payload is verified and the slot will present. Record the
-    // present into the miss-boundary evidence (cheap when disarmed) before
-    // the WSI call; the async blit runs on the capture queue, not here.
-    r136OnPresented(item, source, slotNs);
-
     const char *origin = item.kind == R123ItemKindInternal ? "INTERNAL" : "SOURCE";
     const uint64_t appFrameId = item.appFrameId;
     const uint64_t internalPresentId = item.internalPresentId;
@@ -3797,6 +3792,8 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
             (unsigned long long)itemEpoch, (unsigned long long)liveEpoch, liveMode);
         return;
     }
+    // Capture only verified payloads that reached the WSI dispatch boundary.
+    r136OnPresented(item, source, slotNs);
     if (boundary) {
         logLine("R127_RUNTIME_BOUNDARY_DISPATCH requestId=%llu epoch=%llu kind=SOURCE "
                 "sequence=%llu appFrameId=%llu internalPresentId=NONE "
@@ -8266,12 +8263,36 @@ static void r137FinalizeWindow(const char *reason) {
     r137EmitSummary(reason);
 }
 
+// R146: per-copy completion evidence. A ring slot, a claimed image and a
+// late-discard claim each own one of these. The copy's completion handler
+// records the command-buffer outcome here, and the writer consults it before
+// reading the shared destination: a wait that timed out, or a blit that
+// failed, is not proof the copy landed, so the CPU readback is skipped rather
+// than guessed. `retainedTexture` keeps the destination alive until the
+// handler runs even when the event is released first, so a timed-out wait
+// cannot free memory a blit may still be writing.
+typedef NS_ENUM(uint8_t, R136CopyState) {
+    R136CopyStatePending = 0,
+    R136CopyStateCompleted = 1,
+    R136CopyStateFailed = 2,
+};
+
+@interface R136CopyStatus : NSObject
+@property (atomic) R136CopyState state;
+@property (atomic) MTLCommandBufferStatus commandBufferStatus;
+@property (atomic, copy) NSString *errorDescription;
+@property (atomic, strong) id<MTLTexture> retainedTexture;
+@end
+@implementation R136CopyStatus
+@end
+
 // One shared-memory copy slot. The blit destination is recreated when the
 // payload shape changes; `inflight` guards the copy in flight. Never memset:
 // the object pointers are strong.
 typedef struct {
     id<MTLTexture> tex;
     dispatch_group_t inflight;
+    R136CopyStatus *status;
     uint64_t seq;
     uint64_t pairA;
     uint64_t presentNs;
@@ -8288,7 +8309,7 @@ typedef struct {
 @property (nonatomic) uint32_t pixelFormat;
 @property (nonatomic, strong) id<MTLTexture> tex;
 @property (nonatomic, strong) dispatch_group_t inflight;
-@property (nonatomic, copy) NSData *bytes;
+@property (nonatomic, strong) R136CopyStatus *status;
 @end
 @implementation R136MissImage
 @end
@@ -8316,6 +8337,7 @@ typedef struct {
 @property (nonatomic) uint32_t depth;
 @property (nonatomic) uint32_t prevOutcome;
 @property (nonatomic) BOOL recoveryInternalPresented;
+@property (nonatomic) BOOL lateDiscardCaptured;
 @property (nonatomic) uint64_t lastSourceSeq;
 @property (nonatomic) NSMutableArray<R136MissImage *> *images;
 @end
@@ -8340,11 +8362,13 @@ static uint64_t r136EventsCaptured, r136ImagesWritten, r136BytesWritten;
 // Capture budgets are per process (the brief bounds visual evidence per run).
 static int64_t r136NaturalBudget = -1;
 static int64_t r136InjectBudget = -1;
-static BOOL r136CaptureStateResolved;
+static pthread_once_t r136CaptureStateOnce = PTHREAD_ONCE_INIT;
+// Readback wait budget for the writer. A variable only so the focused R146
+// readback test can shorten it; production never assigns it, so the live
+// behaviour stays the 4 s event timeout.
+static int64_t r136ReadbackWaitNs = (int64_t)kR136EventTimeoutNs;
 
-static void r136CaptureStateInit(void) {
-    if (r136CaptureStateResolved) return;
-    r136CaptureStateResolved = YES;
+static void r136ResolveCaptureState(void) {
     const char *value = getenv("FGMETAL_R136_MISS_CAPTURE");
     const BOOL wanted = value && strcmp(value, "1") == 0;
     const char *limit = getenv("FGMETAL_R136_MISS_CAPTURE_LIMIT");
@@ -8383,28 +8407,38 @@ static void r136CaptureStateInit(void) {
         directory, r136NaturalBudget, r136InjectBudget);
 }
 
+static void r136CaptureStateInit(void) {
+    pthread_once(&r136CaptureStateOnce, r136ResolveCaptureState);
+}
+
 static BOOL r136CaptureArmedLocked(void) {
     return (r136NaturalBudget > 0 || r136InjectBudget > 0 || r136OpenEvent != nil);
 }
 
-static dispatch_group_t r136SlotGroupLocked(R136RingSlot *slot) {
-    if (!slot->inflight) slot->inflight = dispatch_group_create();
-    return slot->inflight;
+// Enter before publishing the reservation to any event or ring reader.
+static dispatch_group_t r136BeginCopy(void) {
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_enter(group);
+    return group;
 }
 
-// Caller holds r136Lock. Ensures the slot holds a shared texture shaped like
-// the payload; returns NO when allocation fails (the write is then skipped).
-static BOOL r136SlotEnsureLocked(R136RingSlot *slot, id<MTLTexture> payload) {
-    if (slot->tex && slot->tex.width == payload.width &&
-        slot->tex.height == payload.height &&
-        slot->tex.pixelFormat == payload.pixelFormat)
-        return YES;
+static id<MTLTexture> r136NewCopyDestination(id<MTLTexture> payload) {
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:payload.pixelFormat
         width:payload.width height:payload.height mipmapped:NO];
     descriptor.storageMode = MTLStorageModeShared;
     descriptor.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> texture = [payload.device newTextureWithDescriptor:descriptor];
+    return [payload.device newTextureWithDescriptor:descriptor];
+}
+
+// Caller holds r136Lock. Ensures the slot holds a shared texture shaped like
+// the payload; returns NO when allocation fails (the write is then skipped).
+static BOOL r136SlotEnsureLocked(R136RingSlot *slot, id<MTLTexture> payload) {
+    if (slot->tex && slot->tex.device == payload.device && slot->tex.width == payload.width &&
+        slot->tex.height == payload.height &&
+        slot->tex.pixelFormat == payload.pixelFormat)
+        return YES;
+    id<MTLTexture> texture = r136NewCopyDestination(payload);
     if (!texture) return NO;
     slot->tex = texture;
     slot->valid = NO;
@@ -8413,11 +8447,14 @@ static BOOL r136SlotEnsureLocked(R136RingSlot *slot, id<MTLTexture> payload) {
 
 // Enqueue one payload copy. Called with no lock held; the command buffer
 // retains the payload until completion, so the pump may release its queue
-// item while the copy is in flight. `group` is entered here and left in the
-// completion handler.
+// item while the copy is in flight. `group` is already entered and left in the
+// completion handler. R146: `status` records the blit outcome and retains the
+// destination until that handler runs.
 static void r136EncodeCopy(id<MTLTexture> payload, id<MTLTexture> destination,
-                           dispatch_group_t group) {
-    if (!payload || !destination || !group) return;
+                           dispatch_group_t group, R136CopyStatus *status) {
+    // The extra reference exists so a writer that gives up waiting cannot drop
+    // the last owner of a texture a blit may still be writing.
+    status.retainedTexture = destination;
     // Final-review F5: the lazy queue init is reached from both the pump
     // thread (ring writes) and the estimator thread (late-discard claims);
     // create it under the leaf lock so the strong pointer cannot race.
@@ -8427,22 +8464,31 @@ static void r136EncodeCopy(id<MTLTexture> payload, id<MTLTexture> destination,
     }
     id<MTLCommandQueue> queue = r136CaptureQueue;
     pthread_mutex_unlock(&r136Lock);
-    (void)queue;
-    dispatch_group_enter(group);
     id<MTLCommandBuffer> commandBuffer = queue ? [queue commandBuffer] : nil;
     id<MTLBlitCommandEncoder> encoder =
         commandBuffer ? [commandBuffer blitCommandEncoder] : nil;
     if (!commandBuffer || !encoder) {
+        status.errorDescription = @"encoder-unavailable";
+        status.state = R136CopyStateFailed;
+        status.retainedTexture = nil;
         dispatch_group_leave(group);
         static uint64_t r136CopyFailures;
-        if (++r136CopyFailures <= 8)
+        if (__atomic_add_fetch(&r136CopyFailures, 1, __ATOMIC_RELAXED) <= 8)
             logLine("R136_CAPTURE_COPY=FAILED reason=encoder-unavailable");
         return;
     }
     [encoder copyFromTexture:payload toTexture:destination];
     [encoder endEncoding];
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        (void)completed;
+        // R146: the command-buffer outcome is the only proof the shared
+        // destination holds the copied frame. Record it before waking the
+        // writer, then drop the retention the wait timeout needed.
+        const MTLCommandBufferStatus outcome = completed.status;
+        status.commandBufferStatus = outcome;
+        status.errorDescription = completed.error.localizedDescription;
+        status.state = outcome == MTLCommandBufferStatusCompleted
+            ? R136CopyStateCompleted : R136CopyStateFailed;
+        status.retainedTexture = nil;
         dispatch_group_leave(group);
     }];
     [commandBuffer commit];
@@ -8457,16 +8503,17 @@ static R136MissImage *r136EventImageForPresentLocked(R136MissEvent *event,
     // estimator thread's late-discard claim cannot race the count; and each
     // claimed SOURCE gets its own role suffix (B, B2, B3...) so consecutive
     // pre-recovery SOURCEs can no longer collide on one PNG filename.
-    if (event.images.count >= kR136MaxImagesPerEvent) return nil;
     if (item.kind == R123ItemKindInternal) {
         if (event.recoveryInternalPresented) return nil;
         event.recoveryInternalPresented = YES;
+        if (event.images.count >= kR136MaxImagesPerEvent) return nil;
         R136MissImage *image = [R136MissImage new];
         image.role = @"M_next";
         image.seq = item.internalPresentId;
         image.pairA = item.seqA;
         return image;
     }
+    if (event.images.count >= kR136MaxImagesPerEvent) return nil;
     if (event.recoveryInternalPresented) {
         R136MissImage *image = [R136MissImage new];
         image.role = @"C_next";
@@ -8523,6 +8570,22 @@ static float r136HalfToFloat(uint16_t value) {
     return out;
 }
 
+// R146: a skipped readback is an anomaly, not a per-frame stream. Bound each
+// reason at 8 rows so a capture storm cannot flood the log; the sidecar keeps
+// the same reason for every affected image.
+static void r136NoteReadbackSkip(const char *reason, R136MissImage *image) {
+    static const char *const names[3] = {"wait-timeout", "copy-error", "status-pending"};
+    static uint64_t rows[3];
+    size_t index = 0;
+    for (size_t i = 0; i < 3; ++i)
+        if (strcmp(reason, names[i]) == 0) { index = i; break; }
+    if (__atomic_add_fetch(&rows[index], 1, __ATOMIC_RELAXED) > 8) return;
+    logLine("R136_CAPTURE_READBACK=SKIPPED reason=%s image=%s seq=%llu status=%d",
+        reason, image.role.UTF8String ?: "unknown",
+        (unsigned long long)image.seq,
+        (int)image.status.commandBufferStatus);
+}
+
 // Serial encode queue: claims the bytes of every claimed image, writes one
 // lossless PNG per frame and the JSON sidecar, and publishes the counters.
 static void r136WriteEventFiles(R136MissEvent *event) {
@@ -8554,10 +8617,39 @@ static void r136WriteEventFiles(R136MissEvent *event) {
         NSMutableArray *manifest = [NSMutableArray array];
         uint64_t bytes = 0;
         NSUInteger written = 0;
+        const dispatch_time_t readbackDeadline =
+            dispatch_time(DISPATCH_TIME_NOW, r136ReadbackWaitNs);
         for (R136MissImage *image in event.images) {
-            if (image.inflight)
-                dispatch_group_wait(image.inflight,
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)kR136EventTimeoutNs));
+            // R146: read back only when the copy is proven complete. A timed
+            // out wait, a failed command buffer, or a still-pending status all
+            // mean the shared destination may not hold the frame yet, so the
+            // CPU read must be skipped instead of returning stale bytes.
+            const char *skipReason = NULL;
+            if (image.inflight && dispatch_group_wait(image.inflight, readbackDeadline) != 0)
+                skipReason = "wait-timeout";
+            const R136CopyState copyState =
+                image.status ? image.status.state : R136CopyStatePending;
+            if (!skipReason && copyState == R136CopyStateFailed)
+                skipReason = "copy-error";
+            else if (!skipReason && copyState != R136CopyStateCompleted)
+                skipReason = "status-pending";
+            if (skipReason) {
+                r136NoteReadbackSkip(skipReason, image);
+                NSMutableDictionary *entry = [@{
+                    @"role": image.role ?: @"?",
+                    @"seq": @(image.seq), @"pairA": @(image.pairA),
+                    @"presentNs": @(image.presentNs),
+                    @"width": @(image.width), @"height": @(image.height),
+                    @"saved": @NO,
+                    @"skipped": @YES,
+                    @"skipReason": [NSString stringWithUTF8String:skipReason],
+                    @"commandBufferStatus": @(image.status.commandBufferStatus),
+                } mutableCopy];
+                if (image.status.errorDescription)
+                    entry[@"error"] = image.status.errorDescription;
+                [manifest addObject:entry];
+                continue;
+            }
             if (!image.tex) continue;
             // The INTERNAL payloads are MetalFX outputs in RGBA16Float
             // (8 bytes/pixel, linear-light); SOURCE payloads are 8-bit BGRA.
@@ -8628,7 +8720,6 @@ static void r136WriteEventFiles(R136MissEvent *event) {
                     }
                 }
             }
-            image.bytes = raw;
             image.tex = nil;
             char path[768] = {0};
             if (!fgmetalEvidencePath(path, sizeof(path),
@@ -8637,11 +8728,11 @@ static void r136WriteEventFiles(R136MissEvent *event) {
                     image.role.UTF8String ?: "unknown"))
                 continue;
             CFMutableDataRef pngData = CFDataCreateMutable(NULL, 0);
-            CGDataConsumerRef pngConsumer = CGDataConsumerCreateWithCFData(pngData);
+            CGDataConsumerRef pngConsumer = pngData ? CGDataConsumerCreateWithCFData(pngData) : NULL;
             CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-            CGContextRef context = CGBitmapContextCreate(
+            CGContextRef context = space ? CGBitmapContextCreate(
                 (void *)raw.bytes, image.width, image.height, 8, bytesPerRow,
-                space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : NULL;
             BOOL saved = NO;
             if (pngConsumer && context) {
                 CGImageRef cgImage = CGBitmapContextCreateImage(context);
@@ -8667,7 +8758,7 @@ static void r136WriteEventFiles(R136MissEvent *event) {
                 saved = fgmetalWriteEvidenceAbsolute(path, CFDataGetBytePtr(pngData),
                     (size_t)pngLength);
             }
-            CFRelease(pngData);
+            if (pngData) CFRelease(pngData);
             bytes += saved ? (uint64_t)pngLength : 0;
             if (saved) ++written;
             [manifest addObject:@{@"role": image.role ?: @"?",
@@ -8700,8 +8791,9 @@ static void r136WriteEventFiles(R136MissEvent *event) {
 
 static void r136CloseEventLocked(R136MissEvent *event, const char *reason,
                                  uint64_t nowNs) {
-    // Caller holds r136Lock and has already removed the event from the open
-    // slot. Emits the recovery line and hands the files to the encode queue.
+    // Detach under r136Lock before transferring the event to the writer.
+    if (!event || r136OpenEvent != event) return;
+    r136OpenEvent = nil;
     logLine("R136_MISS_RECOVERY idx=%llu reason=%s missRun=%u recoveryInternal=%d "
             "nextSourceSeq=%llu openNs=%llu closedNs=%llu images=%lu",
         (unsigned long long)event.index, reason, event.missRun,
@@ -8716,6 +8808,7 @@ static void r136CloseEventLocked(R136MissEvent *event, const char *reason,
 static void r136OnMiss(const R123DisplayItem *missed,
                        const R123DisplayItem *presentedNext, uint64_t slotNs) {
     if (!missed) return;
+    r136CaptureStateInit();
     const uint64_t nowNs = r105NowNs();
     R134PairRecord recB, recA;
     r134PeekPair(missed.seqB, &recB);
@@ -8778,6 +8871,10 @@ static void r136OnMiss(const R123DisplayItem *missed,
         ? (int64_t)(recB.mfxEndNs - slotNs) : 0;
 
     pthread_mutex_lock(&r136Lock);
+    if (missed.runtimeEpoch != r127RuntimeEpochSnapshot()) {
+        pthread_mutex_unlock(&r136Lock);
+        return;
+    }
     ++r136MissEvents;
     if (cls == 'A') ++r136ClassA; else if (cls == 'B') ++r136ClassB;
     if (hitch) ++r136HitchFlags;
@@ -8798,9 +8895,6 @@ static void r136OnMiss(const R123DisplayItem *missed,
         }
     }
     const BOOL captureArmed = r136CaptureArmedLocked();
-    pthread_mutex_unlock(&r136Lock);
-
-    pthread_mutex_lock(&r136Lock);
     if (openNew) {
         event = [R136MissEvent new];
         event.index = ++r136EventCounter;
@@ -8838,7 +8932,8 @@ static void r136OnMiss(const R123DisplayItem *missed,
         if (!claimed)
             for (int i = 0; i < 2; ++i) {
                 R136RingSlot *slot = &r136SourceRing[i];
-                if (slot->valid) claimed = slot;
+                if (slot->valid && (!claimed || slot->presentNs > claimed->presentNs))
+                    claimed = slot;
             }
         if (claimed) {
             R136MissImage *image = [R136MissImage new];
@@ -8851,8 +8946,11 @@ static void r136OnMiss(const R123DisplayItem *missed,
             image.pixelFormat = claimed->tex.pixelFormat;
             image.tex = claimed->tex;
             image.inflight = claimed->inflight;
+            image.status = claimed->status;
             [event.images addObject:image];
             claimed->tex = nil;
+            claimed->inflight = nil;
+            claimed->status = nil;
             claimed->valid = NO;
         }
     } else if (event) {
@@ -8884,85 +8982,77 @@ static void r136OnMiss(const R123DisplayItem *missed,
         recentAbort ? 1 : 0, loggedMissRun, captureArmed ? 1 : 0);
 }
 
+// The reservation and its destination move together. A busy ring slot is
+// never reused, and a claimed slot no longer owns the image's destination.
+static R136RingSlot r136ReserveRingCopyLocked(const R123DisplayItem *item,
+                                               id<MTLTexture> payload,
+                                               uint64_t nowNs) {
+    const BOOL source = item.kind == R123ItemKindSource;
+    R136RingSlot *slots = source ? r136SourceRing : r136InternalRing;
+    int *index = source ? &r136SourceRingIndex : &r136InternalRingIndex;
+    for (int offset = 1; offset <= 2; ++offset) {
+        const int candidate = (*index + offset) % 2;
+        R136RingSlot *slot = &slots[candidate];
+        if (slot->inflight && dispatch_group_wait(slot->inflight, DISPATCH_TIME_NOW) != 0)
+            continue;
+        if (!r136SlotEnsureLocked(slot, payload)) continue;
+        slot->seq = source ? item.seqB : item.internalPresentId;
+        slot->pairA = item.seqA;
+        slot->presentNs = nowNs;
+        slot->inflight = r136BeginCopy();
+        slot->status = [R136CopyStatus new];
+        slot->valid = YES;
+        *index = candidate;
+        return *slot;
+    }
+    return (R136RingSlot){0};
+}
+
+static BOOL r136ReserveEventImageLocked(R136MissEvent *event, R136MissImage *image,
+                                        id<MTLTexture> payload, uint64_t nowNs) {
+    image.tex = r136NewCopyDestination(payload);
+    if (!image.tex) return NO;
+    image.presentNs = nowNs;
+    image.width = payload.width;
+    image.height = payload.height;
+    image.pixelFormat = payload.pixelFormat;
+    image.inflight = r136BeginCopy();
+    image.status = [R136CopyStatus new];
+    [event.images addObject:image];
+    return YES;
+}
+
 static void r136OnPresented(const R123DisplayItem *item, id<MTLTexture> payload,
                             uint64_t slotNs) {
     if (!item || !payload) return;
     const uint64_t nowNs = r105NowNs();
     r136CaptureStateInit();
     pthread_mutex_lock(&r136Lock);
+    if (item.runtimeEpoch != r127RuntimeEpochSnapshot()) {
+        pthread_mutex_unlock(&r136Lock);
+        return;
+    }
     R136MissEvent *event = r136OpenEvent;
-    if (event && nowNs - event.openNs > kR136EventTimeoutNs) {
-        r136OpenEvent = nil;
+    if (event && nowNs >= event.openNs && nowNs - event.openNs > kR136EventTimeoutNs) {
         r136CloseEventLocked(event, "timeout", nowNs);
         event = nil;
     }
     const BOOL armed = r136CaptureArmedLocked();
-    R136MissImage *wanted = event ? r136EventImageForPresentLocked(event, item) : nil;
-    pthread_mutex_unlock(&r136Lock);
-
-    if (wanted) {
-        // The per-event cap was already enforced under r136Lock inside
-        // r136EventImageForPresentLocked (delta-review R1: do not re-check
-        // the count unlocked here).
-        if (payload.width > 0) {
-            MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:payload.pixelFormat
-                width:payload.width height:payload.height mipmapped:NO];
-            descriptor.storageMode = MTLStorageModeShared;
-            descriptor.usage = MTLTextureUsageShaderRead;
-            id<MTLTexture> destination =
-                [payload.device newTextureWithDescriptor:descriptor];
-            if (destination) {
-                dispatch_group_t group = dispatch_group_create();
-                wanted.seq = item.kind == R123ItemKindInternal
-                    ? item.internalPresentId : item.seqB;
-                wanted.pairA = item.seqA;
-                wanted.presentNs = nowNs;
-                wanted.width = payload.width;
-                wanted.height = payload.height;
-                wanted.pixelFormat = payload.pixelFormat;
-                wanted.tex = destination;
-                wanted.inflight = group;
-                r136EncodeCopy(payload, destination, group);
-                pthread_mutex_lock(&r136Lock);
-                [event.images addObject:wanted];
-                if (item.kind == R123ItemKindSource)
-                    event.lastSourceSeq = item.seqB;
-                pthread_mutex_unlock(&r136Lock);
-            }
-        }
-        pthread_mutex_lock(&r136Lock);
-        if (item.kind == R123ItemKindSource && event.recoveryInternalPresented) {
-            r136OpenEvent = nil;
+    R136MissImage *image = event && nowNs >= event.openNs
+        ? r136EventImageForPresentLocked(event, item) : nil;
+    if (image && !r136ReserveEventImageLocked(event, image, payload, nowNs))
+        image = nil;
+    if (event && nowNs >= event.openNs && item.kind == R123ItemKindSource) {
+        event.lastSourceSeq = item.seqB;
+        if (event.recoveryInternalPresented)
             r136CloseEventLocked(event, "window-complete", nowNs);
-        }
-        pthread_mutex_unlock(&r136Lock);
     }
+    const R136RingSlot ring = armed ? r136ReserveRingCopyLocked(item, payload, nowNs)
+                                   : (R136RingSlot){0};
+    pthread_mutex_unlock(&r136Lock);
 
-    if (!armed) return;
-    // Ring maintenance: one async shared copy of every presented payload so
-    // the frame before a future miss is still inspectable at detection time.
-    pthread_mutex_lock(&r136Lock);
-    R136RingSlot *slots = item.kind == R123ItemKindSource
-        ? r136SourceRing : r136InternalRing;
-    int *index = item.kind == R123ItemKindSource ? &r136SourceRingIndex
-                                                 : &r136InternalRingIndex;
-    R136RingSlot *slot = &slots[(*index + 1) % 2];
-    *index = (*index + 1) % 2;
-    if (!r136SlotEnsureLocked(slot, payload)) {
-        pthread_mutex_unlock(&r136Lock);
-        return;
-    }
-    slot->seq = item.kind == R123ItemKindSource ? item.seqB : item.internalPresentId;
-    slot->pairA = item.seqA;
-    slot->presentNs = nowNs;
-    dispatch_group_t group = r136SlotGroupLocked(slot);
-    id<MTLTexture> destination = slot->tex;
-    pthread_mutex_unlock(&r136Lock);
-    r136EncodeCopy(payload, destination, group);
-    pthread_mutex_lock(&r136Lock);
-    slot->valid = YES;
-    pthread_mutex_unlock(&r136Lock);
+    if (image) r136EncodeCopy(payload, image.tex, image.inflight, image.status);
+    if (ring.valid) r136EncodeCopy(payload, ring.tex, ring.inflight, ring.status);
 }
 
 static void r136OnLateDiscard(uint64_t pairA, uint64_t pairB,
@@ -8973,35 +9063,22 @@ static void r136OnLateDiscard(uint64_t pairA, uint64_t pairB,
     pthread_mutex_lock(&r136Lock);
     ++r136LateDiscardsSeen;
     R136MissEvent *event = r136OpenEvent;
-    if (event && event.firstPairB == pairB &&
+    R136MissImage *image = nil;
+    if (event && nowNs >= event.openNs && event.firstPairB == pairB && !event.lateDiscardCaptured &&
         event.images.count < kR136MaxImagesPerEvent) {
-        R136MissImage *image = [R136MissImage new];
+        image = [R136MissImage new];
         image.role = @"lateM";
         image.seq = pairB;
         image.pairA = pairA;
-        image.presentNs = nowNs;
-        image.width = texture.width;
-        image.height = texture.height;
-        image.pixelFormat = texture.pixelFormat;
-        dispatch_group_t group = dispatch_group_create();
-        image.inflight = group;
-        MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:texture.pixelFormat
-            width:texture.width height:texture.height mipmapped:NO];
-        descriptor.storageMode = MTLStorageModeShared;
-        descriptor.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> destination =
-            [texture.device newTextureWithDescriptor:descriptor];
-        if (destination) {
-            image.tex = destination;
-            [event.images addObject:image];
+        if (r136ReserveEventImageLocked(event, image, texture, nowNs)) {
+            event.lateDiscardCaptured = YES;
             ++r136LateDiscardsCaptured;
-            pthread_mutex_unlock(&r136Lock);
-            r136EncodeCopy(texture, destination, group);
-            return;
+        } else {
+            image = nil;
         }
     }
     pthread_mutex_unlock(&r136Lock);
+    if (image) r136EncodeCopy(texture, image.tex, image.inflight, image.status);
 }
 
 static void r136EmitMissSummary(const char *reason) {
@@ -9032,7 +9109,11 @@ static void r136EmitMissSummary(const char *reason) {
 // lock order above makes taking r136Lock here safe.
 static void r136ResetForRuntimeOn(void) {
     pthread_mutex_lock(&r136Lock);
-    r136OpenEvent = nil; // any open window is abandoned; its images are dropped
+    r136OpenEvent = nil;
+    for (int i = 0; i < 2; ++i) {
+        r136SourceRing[i].valid = NO;
+        r136InternalRing[i].valid = NO;
+    }
     r136MissEvents = 0;
     r136MissNatural = 0;
     r136MissInjected = 0;

@@ -180,9 +180,8 @@ static void FGSetError(NSError **error, FGMetalFXProviderError code, NSString *d
             return nil;
         }
 
-        if (!self.hasValidHistory) {
-            // Seed MetalFX history with A before asking it to interpolate A -> B.
-            self.interpolator.colorTexture = previousColor;
+        void (^configurePass)(id<MTLTexture>, BOOL) = ^(id<MTLTexture> color, BOOL reset) {
+            self.interpolator.colorTexture = color;
             self.interpolator.prevColorTexture = previousColor;
             self.interpolator.depthTexture = depthTexture;
             self.interpolator.motionTexture = motionTexture;
@@ -195,7 +194,12 @@ static void FGSetError(NSError **error, FGMetalFXProviderError code, NSString *d
             self.interpolator.motionVectorScaleX = 1.0f;
             self.interpolator.motionVectorScaleY = 1.0f;
             self.interpolator.depthReversed = NO;
-            self.interpolator.shouldResetHistory = YES;
+            self.interpolator.shouldResetHistory = reset;
+        };
+
+        if (!self.hasValidHistory) {
+            // Seed MetalFX history with A before asking it to interpolate A -> B.
+            configurePass(previousColor, YES);
             id<MTLCommandBuffer> warmupBuffer = [self.commandQueue commandBuffer];
             if (!warmupBuffer) {
                 FGSetError(error, FGMetalFXProviderErrorEncoding, @"Metal command buffer allocation for history priming failed.");
@@ -219,20 +223,7 @@ static void FGSetError(NSError **error, FGMetalFXProviderError code, NSString *d
             self.hasValidHistory = YES;
         }
 
-        self.interpolator.colorTexture = currentColor;
-        self.interpolator.prevColorTexture = previousColor;
-        self.interpolator.depthTexture = depthTexture;
-        self.interpolator.motionTexture = motionTexture;
-        self.interpolator.outputTexture = output;
-        self.interpolator.deltaTime = deltaTime;
-        self.interpolator.nearPlane = 0.1f;
-        self.interpolator.farPlane = 100.0f;
-        self.interpolator.fieldOfView = 60.0f;
-        self.interpolator.aspectRatio = (float)self.width / (float)self.height;
-        self.interpolator.motionVectorScaleX = 1.0f;
-        self.interpolator.motionVectorScaleY = 1.0f;
-        self.interpolator.depthReversed = NO;
-        self.interpolator.shouldResetHistory = NO;
+        configurePass(currentColor, NO);
 
         id<MTLCommandBuffer> commandBuffer = [self.commandQueue commandBuffer];
         if (!commandBuffer) {

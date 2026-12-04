@@ -1107,7 +1107,7 @@ void test_ready_output_misses_deadline_if_not_committed() {
     framegen_context_destroy(context);
 }
 
-void test_late_presentation_timestamp_misses_deadline() {
+void check_late_presentation_timestamp_misses_deadline(std::int64_t report_delay_ns) {
     auto* context = create_context(kColorBackend);
     configure(context, FRAMEGEN_CAP_COLOR_ONLY |
         FRAMEGEN_CAP_ARBITRARY_INTERPOLATION_TIME);
@@ -1131,7 +1131,7 @@ void test_late_presentation_timestamp_misses_deadline() {
         cached.generated_frame.current_source_frame_id;
     late_presentation.ticket_id = cached.generated_frame.ticket_id;
     late_presentation.clock_domain = 9;
-    late_presentation.presentation_timestamp_ns = 1'900'000;
+    late_presentation.presentation_timestamp_ns = request.presentation_deadline_ns + report_delay_ns;
     CHECK(framegen_notify_presentation(context, &late_presentation) ==
           FRAMEGEN_STATUS_INVALID_STATE);
 
@@ -1182,6 +1182,12 @@ void test_late_presentation_timestamp_misses_deadline() {
     CHECK(stats.bypassed_frames == 1);
     CHECK(stats.deadline_misses == 2);
     framegen_context_destroy(context);
+}
+
+void test_late_presentation_timestamp_misses_deadline() {
+    for (const auto delay : {0, 1, 7, 100'000, 1'000'000}) {
+        check_late_presentation_timestamp_misses_deadline(delay);
+    }
 }
 
 void test_retained_ticket_capacity_applies_backpressure() {

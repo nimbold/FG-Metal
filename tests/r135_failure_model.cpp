@@ -7,6 +7,8 @@
 // INTERNAL frame generation, MetalFX scheduling, and midpoint production are
 // outside this model.
 
+#include "../experiments/metalfx_frame_interpolator_R93/r127-alpha-runtime/R127SourceOwnership.h"
+
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -525,6 +527,64 @@ void test_native_source_progress_after_pre_admission_failure() {
     std::cout << "PASS (model check): healthy native SOURCE advances after pre-admission failure\n";
 }
 
+void test_source_ownership_terminal_transitions() {
+    // Cover zero, current, older/newer colliding, and independent sequence
+    // keys. Also exercise keys at the top of the sequence space.
+    constexpr auto stride = R127_SOURCE_OWNERSHIP_CAPACITY;
+    constexpr std::array keys{std::uint64_t{stride + 1}, UINT64_MAX - stride};
+    for (auto key : keys) {
+        for (auto owner : {R127SourceOwnerDirect, R127SourceOwnerSuppressed,
+                           R127SourceOwnerDispatched, R127SourceOwnerTitleDispatched,
+                           R127SourceOwnerLost}) {
+            for (auto ordinal : {std::uint64_t{0}, std::uint64_t{1}, UINT64_MAX}) {
+                R127SourceOwnershipTable initial{};
+                require(R127SourceOwnershipSetIfUnknown(&initial, key, owner) == owner,
+                        "empty ownership slot refused a valid sequence");
+                if (ordinal)
+                    require(R127SourceOwnershipSetPresentOrdinal(&initial, key, ordinal),
+                            "ownership slot refused its first present ordinal");
+                for (auto sequence : {std::uint64_t{0}, key, key - stride, key + stride, key - 1}) {
+                    for (auto reportedOrdinal : {std::uint64_t{0}, std::uint64_t{1}, UINT64_MAX}) {
+                        auto table = initial;
+                        const bool expected = sequence == key && ordinal != 0 &&
+                            reportedOrdinal == ordinal && owner == R127SourceOwnerSuppressed;
+                        require((R127SourceOwnershipMarkLost(&table, sequence, reportedOrdinal) != 0)
+                                    == expected,
+                                "SOURCE loss did not require a matching suppressed sequence and ordinal");
+                        auto finalOwner = expected ? R127SourceOwnerLost : owner;
+                        require(R127SourceOwnershipRead(&table, key) == finalOwner &&
+                                    R127SourceOwnershipPresentOrdinal(&table, key) == ordinal,
+                                "SOURCE loss changed an unrelated owner or ordinal");
+                        require(!R127SourceOwnershipMarkLost(&table, sequence, reportedOrdinal),
+                                "SOURCE loss succeeded twice");
+                        if (expected) {
+                            require(!R127SourceOwnershipMarkDispatched(&table, key) &&
+                                        !R127SourceOwnershipMarkTitleDispatched(&table, key) &&
+                                        !R127SourceOwnershipUndoProvisional(&table, key),
+                                    "lost SOURCE could still dispatch or roll back");
+                        }
+                        const bool outstanding = finalOwner == R127SourceOwnerDirect ||
+                            finalOwner == R127SourceOwnerSuppressed;
+                        require(R127SourceOwnershipSetIfUnknown(
+                                    &table, key - stride, R127SourceOwnerDirect) == R127SourceOwnerUnknown,
+                                "stale sequence took ownership of a newer slot");
+                        require(R127SourceOwnershipSetIfUnknown(
+                                    &table, key, R127SourceOwnerDirect) == finalOwner,
+                                "a second ownership decision replaced the first");
+                        require(R127SourceOwnershipSetIfUnknown(
+                                    &table, key + stride, R127SourceOwnerSuppressed) ==
+                                    (outstanding ? R127SourceOwnerUnknown : R127SourceOwnerSuppressed),
+                                "ledger reuse disagreed with the preceding obligation state");
+                        require(R127SourceOwnershipRead(&table, key) ==
+                                    (outstanding ? finalOwner : R127SourceOwnerUnknown),
+                                "ledger aliased distinct sequences that share a slot");
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -537,6 +597,7 @@ int main() {
         test_late_completion_after_cancel_is_epoch_fenced();
         test_ring_wrap_unblocks_older_wait_and_marks_payload_unsafe();
         test_native_source_progress_after_pre_admission_failure();
+        test_source_ownership_terminal_transitions();
     } catch (const std::exception& error) {
         std::cerr << "FAIL (simulation assertion): " << error.what() << '\n';
         return 1;

@@ -336,6 +336,34 @@ void check_scenario(const SimulationResult& result) {
     }
 }
 
+void test_terminal_feedback_retention() {
+    for (const auto capacity : {1U, 2U, 32U}) {
+        PresentationScheduler scheduler({.diagnostics_capacity = capacity});
+        check(scheduler.submit_source_frame({1, kClockDomain, 100}, 100).has_value(),
+              "feedback property could not seed a real frame");
+        std::vector<PresentationDecision> decisions;
+        for (unsigned i = 0; i <= capacity; ++i) {
+            const auto time = std::int64_t{103} + 10 * i;
+            decisions.push_back(scheduler.on_display_opportunity(
+                {1, time - 2, time - 1, time, 10}));
+            if (i == 0) scheduler.note_actual_presentation(decisions.front(), time);
+        }
+        const auto& oldest = decisions.front();
+        scheduler.note_dropped_drawable(oldest, 500);
+        scheduler.note_actual_presentation(oldest, 500);
+        auto future = decisions.back();
+        ++future.decision_id;
+        scheduler.note_dropped_drawable(future, 500);
+        for (auto it = decisions.rbegin(); it != decisions.rend() - 1; ++it) {
+            scheduler.note_actual_presentation(*it, 501);
+            scheduler.note_dropped_drawable(*it, 502);
+        }
+        const auto stats = scheduler.diagnostics();
+        check(stats.actual_presentations == capacity + 1 && stats.dropped_real_frames == 0,
+              "expired, future, or duplicate feedback changed terminal counts");
+    }
+}
+
 void test_arbitrary_interpolation_fraction() {
     SchedulerConfig config;
     config.interpolation_fraction = 0.25F;
@@ -733,6 +761,7 @@ void test_concurrent_source_and_display_updates() {
 
 int main() {
     try {
+        test_terminal_feedback_retention();
         test_arbitrary_interpolation_fraction();
         test_timestamp_validation_and_pipeline_order();
         test_readiness_without_optional_gpu_timing();

@@ -38,19 +38,31 @@ int main(void) {
         [next replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:c bytesPerRow:width * 8];
         [depth replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:z bytesPerRow:width * 4];
         [motion replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:v bytesPerRow:width * 4];
-        FGMetalInternalFrame *establishment = [provider interpolatePreviousColor:previous currentColor:current depthTexture:depth motionTexture:motion deltaTime:1.0f / 60.0f error:&error];
-        // R138: the first call after provider creation seeds history AND yields
-        // its own A->B INTERNAL frame (the pre-R138 by-design discard of this
-        // frame amplified the measured starvation cascade).
-        if (!establishment || error) {
-            printf("provider_history_establishment=failed frame=%s error=%s\n",
-                   establishment ? "present" : "none", error.localizedDescription.UTF8String ?: "none");
-            return 4;
+        // R138: every valid pair after creation or a history reset yields an
+        // output. Exercise all reset patterns for three successive boundaries.
+        NSArray<id<MTLTexture>> *colors = @[previous, current, next];
+        FGMetalInternalFrame *frame = nil;
+        uint64_t expectedId = 1;
+        for (unsigned pattern = 0; pattern < 8; ++pattern) {
+            if (pattern) [provider invalidateHistory];
+            for (unsigned pair = 0; pair < 4; ++pair) {
+                BOOL reset = pair == 0 || (pattern & (1u << (pair - 1)));
+                if (pair && reset) [provider invalidateHistory];
+                if ([provider historyValid] == reset) return 4;
+                error = nil;
+                frame = [provider interpolatePreviousColor:colors[pair % colors.count]
+                                             currentColor:colors[(pair + 1) % colors.count]
+                                              depthTexture:depth motionTexture:motion
+                                                  deltaTime:1.0f / 60.0f error:&error];
+                if (!frame || error || frame.internalPresentId != expectedId ||
+                    ![provider historyValid] || frame.texture.storageMode != MTLStorageModePrivate) {
+                    fprintf(stderr, "provider_interpolation=failed pattern=%u pair=%u reset=%d error=%s\n",
+                            pattern, pair, reset, error.localizedDescription.UTF8String ?: "none");
+                    return 4;
+                }
+                ++expectedId;
+            }
         }
-        puts("provider_history_establishment=completed eligible_frame=yielded error=none");
-        error = nil;
-        FGMetalInternalFrame *frame = [provider interpolatePreviousColor:current currentColor:next depthTexture:depth motionTexture:motion deltaTime:1.0f / 60.0f error:&error];
-        if (!frame) { printf("provider_interpolation=failed error=%s\n", error.localizedDescription.UTF8String); return 4; }
         MTLTextureDescriptor *readbackDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:width height:height mipmapped:NO];
         readbackDescriptor.storageMode = MTLStorageModeShared;
         readbackDescriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -62,6 +74,7 @@ int main(void) {
         [blit endEncoding];
         [readbackBuffer commit];
         [readbackBuffer waitUntilCompleted];
+        if (readbackBuffer.status != MTLCommandBufferStatusCompleted) return 5;
         uint16_t *pixels = calloc(width * height * 4, sizeof(uint16_t));
         [readback getBytes:pixels bytesPerRow:width * 8 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
         NSUInteger center = ((height / 2) * width + width / 2) * 4;
@@ -71,9 +84,6 @@ int main(void) {
                (unsigned long long)frame.internalPresentId, (unsigned)frame.texture.pixelFormat,
                pixels[center], pixels[center + 1], pixels[center + 2], pixels[center + 3]);
         free(a); free(b); free(c); free(z); free(v); free(pixels);
-        return frame.internalPresentId == establishment.internalPresentId + 1 &&
-               establishment.internalPresentId == 1 &&
-               frame.texture.storageMode == MTLStorageModePrivate &&
-               readbackBuffer.status == MTLCommandBufferStatusCompleted ? 0 : 5;
+        return 0;
     }
 }

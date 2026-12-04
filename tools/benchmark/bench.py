@@ -449,9 +449,10 @@ def _write_ppm(path: Path, width: int, height: int, rgb: bytes) -> None:
 
 
 def percentile(values: list[float], p: float) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
+    return _sorted_percentile(sorted(values), p) if values else None
+
+
+def _sorted_percentile(ordered: list[float], p: float) -> float:
     position = (len(ordered) - 1) * p / 100.0
     low, high = math.floor(position), math.ceil(position)
     return (ordered[low] * (high - position) + ordered[high] * (position - low)
@@ -463,10 +464,11 @@ def distribution(values: list[float]) -> dict[str, Any]:
         return {"count": 0, "mean": None, "p50": None, "p95": None, "p99": None, "max": None}
     if not all(math.isfinite(value) for value in values):
         raise ValueError("metric calculation produced a non-finite value")
+    ordered = sorted(values)
     return {
-        "count": len(values), "mean": statistics.fmean(values), "min": min(values),
-        "p50": percentile(values, 50), "p95": percentile(values, 95),
-        "p99": percentile(values, 99), "max": max(values),
+        "count": len(values), "mean": statistics.fmean(values), "min": ordered[0],
+        "p50": _sorted_percentile(ordered, 50), "p95": _sorted_percentile(ordered, 95),
+        "p99": _sorted_percentile(ordered, 99), "max": ordered[-1],
     }
 
 
@@ -608,12 +610,31 @@ def _edge_distance(edge: list[bool], width: int, height: int) -> list[float]:
 
 def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
                     mask: bytes, width: int, height: int) -> dict[str, float]:
-    ref = [reference_edges[i] >= EDGE_THRESHOLD and bool(mask[i]) for i in range(width * height)]
-    cand = [candidate_edges[i] >= EDGE_THRESHOLD and bool(mask[i]) for i in range(width * height)]
+    # All edge sites and queries lie inside the mask bounds. A shortest
+    # chamfer path between two such points can stay inside their rectangle.
+    first = len(mask) - len(mask.lstrip(b"\0"))
+    last = len(mask.rstrip(b"\0"))
+    top, bottom = first // width, (last + width - 1) // width
+    left, right = width, 0
+    for start in range(top * width, bottom * width, width):
+        row = mask[start:start + width]
+        end = len(row.rstrip(b"\0"))
+        if end:
+            left = min(left, width - len(row.lstrip(b"\0")))
+            right = max(right, end)
+            if left == 0 and right == width:
+                break
+    def sites(edges: list[float]) -> list[bool]:
+        if right - left == width:
+            return [edges[i] >= EDGE_THRESHOLD and bool(mask[i])
+                    for i in range(top * width, bottom * width)]
+        return [bool(mask[i]) and edges[i] >= EDGE_THRESHOLD
+                for start in range(top * width, bottom * width, width)
+                for i in range(start + left, start + right)]
+
+    ref, cand = sites(reference_edges), sites(candidate_edges)
     ref_ids = [i for i, value in enumerate(ref) if value]
     cand_ids = [i for i, value in enumerate(cand) if value]
-    ref_to_cand = _edge_distance(cand, width, height)
-    cand_to_ref = _edge_distance(ref, width, height)
     if not ref_ids and not cand_ids:
         chamfer = 0.0
         precision = recall = 1.0
@@ -622,6 +643,8 @@ def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
         precision = 1.0 if not cand_ids else 0.0
         recall = 1.0 if not ref_ids else 0.0
     else:
+        ref_to_cand = _edge_distance(cand, right - left, bottom - top)
+        cand_to_ref = _edge_distance(ref, right - left, bottom - top)
         mean_candidate = statistics.fmean(min(EDGE_CHAMFER_CAP_PX, cand_to_ref[i]) for i in cand_ids)
         mean_reference = statistics.fmean(min(EDGE_CHAMFER_CAP_PX, ref_to_cand[i]) for i in ref_ids)
         chamfer = (mean_candidate + mean_reference) / 2
@@ -663,24 +686,17 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
     # an exact match from a finite score that reaches the same cap.
     psnr = 120.0 if mse == 0 else min(120.0, 10 * math.log10(255.0 * 255.0 / mse))
     base_mask = [1.0 if value else 0.0 for value in mask]
-    ref_pyr, cand_pyr, masks_pyr = [], [], []
+    level_scores = []
     rw, rh = width, height
     r, c, m = ref_luma, cand_luma, base_mask
     for _ in range(len(MS_SSIM_WEIGHTS)):
-        ref_pyr.append((r, rw, rh))
-        cand_pyr.append((c, rw, rh))
-        masks_pyr.append(m)
+        level_scores.append(_ssim_map_mean(r, c, m, rw, rh))
         if rw == 1 and rh == 1:
             break
         r, rw2, rh2 = _downsample(r, rw, rh)
         c, _, _ = _downsample(c, rw, rh)
         m, _, _ = _downsample(m, rw, rh)
         rw, rh = rw2, rh2
-    level_scores = [
-        _ssim_map_mean(ref_pyr[i][0], cand_pyr[i][0], masks_pyr[i],
-                       ref_pyr[i][1], ref_pyr[i][2])
-        for i in range(len(ref_pyr))
-    ]
     ssim_score = max(0.0, min(1.0, level_scores[0]))
     weights = MS_SSIM_WEIGHTS[:len(level_scores)]
     weight_sum = sum(weights)
@@ -1036,34 +1052,6 @@ def _timestamp_matches_interpolation(source_times: list[int], timestamp: int,
     # metadata exactly.
     tolerance = max(1, math.ceil(2.0 * span * math.ulp(float(interpolation_t)) + 1.0))
     return abs(timestamp - expected) <= tolerance
-
-
-def _read_backend_json(stdout: str) -> dict[str, Any]:
-    for line in reversed(stdout.splitlines()):
-        try:
-            value = json.loads(line, parse_constant=_reject_json_constant)
-            if isinstance(value, dict):
-                return value
-        except json.JSONDecodeError:
-            pass
-    raise ValueError("backend did not write a JSON object to stdout")
-
-
-def _read_backend_json_lines(stdout: str, expected: int) -> list[dict[str, Any]]:
-    results = []
-    for line_number, line in enumerate(stdout.splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"backend server wrote invalid JSON on output line {line_number}") from error
-        if not isinstance(value, dict):
-            raise ValueError(f"backend server output line {line_number} is not a JSON object")
-        results.append(value)
-    if len(results) != expected:
-        raise ValueError(f"backend server returned {len(results)} result rows; expected {expected}")
-    return results
 
 
 def _iter_backend_json_lines(path: Path, expected: int):
