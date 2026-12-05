@@ -5,23 +5,19 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <condition_variable>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,8 +28,7 @@
 namespace framegen::metal::detail {
 namespace {
 
-constexpr std::array<std::uint8_t, 8> kWeightsMagic{
-    'F', 'G', 'R', 'W', 'G', 'T', '1', '\0'};
+constexpr std::array<std::uint8_t, 8> kWeightsMagic{'F', 'G', 'R', 'W', 'G', 'T', '1', '\0'};
 constexpr std::uint64_t kMaxWeightsBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kMaxWeightCount = 4096;
 constexpr std::uint32_t kMaxDimension = 32768;
@@ -43,48 +38,32 @@ constexpr std::size_t kMaxCachedPlans = 4;
 constexpr std::size_t kMaxCachedScratchSets = 3;
 constexpr std::size_t kMaxScratchSetBytes = 1'280ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaxCachedScratchBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-// RGB endpoints (6), endpoint features (8), initial/recurrent packs (39),
-// ping-pong network state (26), and the final RGB estimate (3).
-constexpr std::size_t kScratchScalarsPerPixel = 3 + 3 + 4 + 4 + 15 + 24 +
-    2 * kModelChannels + 3;
+// RGB endpoints (6), features (8), shared initial/recurrent pack (24), ping-pong state (26).
+constexpr std::size_t kScratchScalarsPerPixel = 3 + 3 + 4 + 4 + 24 + 2 * kModelChannels;
+
+static_assert(kPadMultiple % 64 == 0, "RIFE padding must be a multiple of 64 for 16x4x2x2 reshape");
+static_assert(kMaxScratchSetBytes <= kMaxCachedScratchBytes);
 
 struct PreprocessParameters final {
-    std::uint32_t input_width;
-    std::uint32_t input_height;
-    std::uint32_t model_width;
-    std::uint32_t model_height;
-    std::uint32_t valid_model_width;
-    std::uint32_t valid_model_height;
-    std::uint32_t input_is_linear;
+    std::uint32_t input_width, input_height, model_width, model_height;
+    std::uint32_t valid_model_width, valid_model_height, input_is_linear;
 };
-
 struct PackParameters final {
-    std::uint32_t width;
-    std::uint32_t height;
+    std::uint32_t width, height;
     float interpolation;
 };
-
 struct FinishParameters final {
-    std::uint32_t output_width;
-    std::uint32_t output_height;
-    std::uint32_t model_width;
-    std::uint32_t model_height;
-    std::uint32_t valid_model_width;
-    std::uint32_t valid_model_height;
+    std::uint32_t output_width, output_height, model_width, model_height;
     float interpolation;
     std::uint32_t output_is_linear;
 };
 
 enum class Precision : std::uint8_t { f32, f16 };
-
-MPSDataType mps_type(Precision precision) {
-    return precision == Precision::f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
-}
+MPSDataType mps_type(Precision p) { return p == Precision::f16 ? MPSDataTypeFloat16 : MPSDataTypeFloat32; }
 
 std::string metal_error(NSError* error, const char* fallback) {
-    if (error == nil || error.localizedDescription == nil) return fallback;
-    const char* description = error.localizedDescription.UTF8String;
-    return description == nullptr ? fallback : description;
+    const char* desc = error && error.localizedDescription ? error.localizedDescription.UTF8String : nullptr;
+    return desc ? desc : fallback;
 }
 
 std::size_t checked_product(const std::vector<std::uint32_t>& dims) {
@@ -98,44 +77,41 @@ std::size_t checked_product(const std::vector<std::uint32_t>& dims) {
     return elements;
 }
 
+MPSShape* mps_shape(const std::vector<std::uint32_t>& dims) {
+    NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:dims.size()];
+    for (std::uint32_t d : dims) [shape addObject:@(d)];
+    return shape;
+}
+
 class BinaryReader final {
 public:
     explicit BinaryReader(const std::filesystem::path& path) : stream_(path, std::ios::binary) {
         if (!stream_) throw std::runtime_error("cannot open converted RIFE weights file");
         stream_.seekg(0, std::ios::end);
-        const auto length = stream_.tellg();
-        if (length < 0 || static_cast<std::uint64_t>(length) > kMaxWeightsBytes) {
+        const auto len = stream_.tellg();
+        if (len < 0 || static_cast<std::uint64_t>(len) > kMaxWeightsBytes) {
             throw std::runtime_error("converted RIFE weights file has an invalid size");
         }
-        size_ = static_cast<std::uint64_t>(length);
+        size_ = static_cast<std::uint64_t>(len);
         stream_.seekg(0, std::ios::beg);
     }
-
     std::uint8_t u8() { return read<std::uint8_t>(); }
     std::uint16_t u16() { return read<std::uint16_t>(); }
     std::uint32_t u32() { return read<std::uint32_t>(); }
-
-    void bytes(void* output, std::size_t length) {
-        if (length > size_ - offset_) throw std::runtime_error("truncated RIFE weights file");
-        stream_.read(static_cast<char*>(output), static_cast<std::streamsize>(length));
+    void bytes(void* out, std::size_t len) {
+        if (len > size_ - offset_) throw std::runtime_error("truncated RIFE weights file");
+        stream_.read(static_cast<char*>(out), static_cast<std::streamsize>(len));
         if (!stream_) throw std::runtime_error("cannot read converted RIFE weights file");
-        offset_ += length;
+        offset_ += len;
     }
-
     [[nodiscard]] std::uint64_t remaining() const noexcept { return size_ - offset_; }
-
 private:
     template <typename T>
     T read() {
-        std::array<std::uint8_t, sizeof(T)> bytes{};
-        this->bytes(bytes.data(), bytes.size());
-        T result = 0;
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            result |= static_cast<T>(bytes[i]) << (8U * i);
-        }
-        return result;
+        T value{};
+        bytes(&value, sizeof(T));
+        return value;
     }
-
     std::ifstream stream_;
     std::uint64_t size_{};
     std::uint64_t offset_{};
@@ -146,45 +122,33 @@ struct WeightTensor final {
     std::vector<float> values;
     __strong id<MTLBuffer> buffer_f32;
     __strong id<MTLBuffer> buffer_f16;
-    __strong NSMutableDictionary<NSNumber*, MPSGraphTensorData*>* tensor_data;
+    std::map<std::pair<Precision, std::vector<std::uint32_t>>, __strong MPSGraphTensorData*> tensor_data;
 
     id<MTLBuffer> buffer(id<MTLDevice> device, Precision precision) {
+        auto& buf = precision == Precision::f16 ? buffer_f16 : buffer_f32;
+        if (buf != nil) return buf;
         if (precision == Precision::f32) {
-            if (buffer_f32 == nil) {
-                const auto bytes = values.size() * sizeof(float);
-                buffer_f32 = [device newBufferWithBytes:values.data()
-                                                 length:bytes
-                                                options:MTLResourceStorageModeShared];
-                if (buffer_f32 == nil) throw std::runtime_error("Metal failed to allocate RIFE f32 weights");
-            }
-            return buffer_f32;
-        }
-        if (buffer_f16 == nil) {
+            buf = [device newBufferWithBytes:values.data() length:values.size() * sizeof(float)
+                                     options:MTLResourceStorageModeShared];
+        } else {
             std::vector<__fp16> packed(values.size());
             std::transform(values.begin(), values.end(), packed.begin(),
-                           [] (float value) { return static_cast<__fp16>(value); });
-            const auto bytes = packed.size() * sizeof(__fp16);
-            buffer_f16 = [device newBufferWithBytes:packed.data()
-                                              length:bytes
-                                             options:MTLResourceStorageModeShared];
-            if (buffer_f16 == nil) throw std::runtime_error("Metal failed to allocate RIFE f16 weights");
+                           [](float v) { return static_cast<__fp16>(v); });
+            buf = [device newBufferWithBytes:packed.data() length:packed.size() * sizeof(__fp16)
+                                     options:MTLResourceStorageModeShared];
         }
-        return buffer_f16;
+        if (buf == nil) throw std::runtime_error("Metal failed to allocate RIFE weights");
+        return buf;
     }
 
     MPSGraphTensorData* graph_data(id<MTLDevice> device, Precision precision,
-                                  const std::vector<std::uint32_t>& graph_dims) {
-        if (tensor_data == nil) tensor_data = [NSMutableDictionary new];
-        const MPSDataType type = mps_type(precision);
-        NSNumber* key = @(type);
-        MPSGraphTensorData* cached = tensor_data[key];
-        if (cached != nil) return cached;
-        NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:graph_dims.size()];
-        for (std::uint32_t dim : graph_dims) [shape addObject:@(dim)];
+                                   const std::vector<std::uint32_t>& graph_dims) {
+        const auto key = std::make_pair(precision, graph_dims);
+        if (auto it = tensor_data.find(key); it != tensor_data.end()) return it->second;
         MPSGraphTensorData* data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:buffer(device, precision) shape:shape dataType:type];
+            initWithMTLBuffer:buffer(device, precision) shape:mps_shape(graph_dims) dataType:mps_type(precision)];
         if (data == nil) throw std::runtime_error("MPSGraph could not wrap a RIFE weight buffer");
-        tensor_data[key] = data;
+        tensor_data.emplace(key, data);
         return data;
     }
 };
@@ -213,23 +177,17 @@ WeightMap read_weights(const std::filesystem::path& path) {
         tensor.dims.reserve(rank);
         for (std::uint8_t axis = 0; axis < rank; ++axis) {
             const std::uint32_t dim = reader.u32();
-            if (dim == 0 || dim > kMaxDimension) {
-                throw std::runtime_error("RIFE weights file contains an invalid tensor dimension");
-            }
+            if (dim == 0 || dim > kMaxDimension) throw std::runtime_error("RIFE weights file contains an invalid tensor dimension");
             tensor.dims.push_back(dim);
         }
         std::string name(name_length, '\0');
         reader.bytes(name.data(), name.size());
         const std::size_t elements = checked_product(tensor.dims);
-        if (elements > reader.remaining() / sizeof(std::uint32_t)) {
-            throw std::runtime_error("RIFE weights file contains a truncated tensor");
-        }
+        if (elements > reader.remaining() / sizeof(float)) throw std::runtime_error("RIFE weights file contains a truncated tensor");
         tensor.values.resize(elements);
-        for (std::size_t element = 0; element < elements; ++element) {
-            tensor.values[element] = std::bit_cast<float>(reader.u32());
-            if (!std::isfinite(tensor.values[element])) {
-                throw std::runtime_error("RIFE weights file contains a non-finite weight");
-            }
+        reader.bytes(tensor.values.data(), elements * sizeof(float));
+        if (std::any_of(tensor.values.begin(), tensor.values.end(), [](float v) { return !std::isfinite(v); })) {
+            throw std::runtime_error("RIFE weights file contains a non-finite weight");
         }
         if (!result.emplace(std::move(name), std::move(tensor)).second) {
             throw std::runtime_error("RIFE weights file contains a duplicate tensor name");
@@ -239,10 +197,13 @@ WeightMap read_weights(const std::filesystem::path& path) {
     return result;
 }
 
-MPSShape* mps_shape(const std::vector<std::uint32_t>& dims) {
-    NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:dims.size()];
-    for (std::uint32_t dim : dims) [shape addObject:@(dim)];
-    return shape;
+MPSGraphConvolution2DOpDescriptor* conv_desc(std::uint32_t stride, std::uint32_t padding) {
+    return [MPSGraphConvolution2DOpDescriptor
+        descriptorWithStrideInX:stride strideInY:stride dilationRateInX:1 dilationRateInY:1 groups:1
+        paddingLeft:padding paddingRight:padding paddingTop:padding paddingBottom:padding
+        paddingStyle:MPSGraphPaddingStyleExplicit
+        dataLayout:MPSGraphTensorNamedDataLayoutNHWC
+        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
 }
 
 struct GraphProgram final {
@@ -253,186 +214,90 @@ struct GraphProgram final {
     __strong MPSGraphTensor* output;
     __strong NSMutableDictionary<MPSGraphTensor*, MPSGraphTensorData*>* static_feeds;
     __strong NSMutableDictionary<MPSGraphTensor*, MPSGraphShapedType*>* compile_feeds;
+    std::vector<__strong MPSGraphTensorData*> feed_template;
+    std::size_t input_slot{std::numeric_limits<std::size_t>::max()};
+    std::size_t flow_slot{std::numeric_limits<std::size_t>::max()};
     std::vector<std::string>* required_weight_names{};
-    Precision precision{Precision::f32};
-    std::uint32_t width{};
-    std::uint32_t height{};
-    std::uint32_t input_channels{};
-    bool has_flow{};
-
-    MPSGraphTensor* add_weight(const std::string& name,
-                               const std::vector<std::uint32_t>& expected_source_dims,
-                               const std::vector<std::uint32_t>& graph_dims,
-                               WeightMap& weights, id<MTLDevice> device) {
-        auto found = weights.find(name);
-        if (found == weights.end()) throw std::runtime_error("missing RIFE weight: " + name);
-        if (found->second.dims != expected_source_dims) {
-            throw std::runtime_error("RIFE weight has unexpected dimensions: " + name);
-        }
-        auto data = found->second.graph_data(device, precision, graph_dims);
-        MPSGraphTensor* tensor = [graph placeholderWithShape:mps_shape(graph_dims)
-                                                     dataType:mps_type(precision)
-                                                         name:[NSString stringWithUTF8String:name.c_str()]];
-        static_feeds[tensor] = data;
-        compile_feeds[tensor] = [[MPSGraphShapedType alloc]
-            initWithShape:mps_shape(graph_dims) dataType:mps_type(precision)];
-        required_weight_names->push_back(name);
-        return tensor;
-    }
-
-    MPSGraphTensor* conv2d(MPSGraphTensor* source, const std::string& prefix,
-                           std::uint32_t input_channels, std::uint32_t output_channels,
-                           std::uint32_t kernel, std::uint32_t stride,
-                           std::uint32_t dilation = 1) {
-        const std::vector<std::uint32_t> weight_shape{
-            output_channels, input_channels, kernel, kernel};
-        MPSGraphTensor* weights_tensor = add_weight(
-            prefix + ".weight", weight_shape, weight_shape, *weight_map, device);
-        MPSGraphTensor* bias_tensor = add_weight(
-            prefix + ".bias", {output_channels}, {output_channels}, *weight_map, device);
-        MPSGraphConvolution2DOpDescriptor* descriptor =
-            [MPSGraphConvolution2DOpDescriptor
-                descriptorWithStrideInX:stride strideInY:stride
-                dilationRateInX:dilation dilationRateInY:dilation groups:1
-                paddingLeft:dilation paddingRight:dilation
-                paddingTop:dilation paddingBottom:dilation
-                paddingStyle:MPSGraphPaddingStyleExplicit
-                dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-                weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-        MPSGraphTensor* result = [graph convolution2DWithSourceTensor:source
-                                                       weightsTensor:weights_tensor
-                                                          descriptor:descriptor
-                                                                name:nil];
-        result = [graph additionWithPrimaryTensor:result secondaryTensor:bias_tensor name:nil];
-        return [graph leakyReLUWithTensor:result alpha:0.2 name:nil];
-    }
-
-    MPSGraphTensor* conv_transpose(MPSGraphTensor* source, const std::string& prefix,
-                                   std::uint32_t input_channels,
-                                   std::uint32_t output_channels,
-                                   std::uint32_t input_height,
-                                   std::uint32_t input_width) {
-        const std::vector<std::uint32_t> weight_shape{
-            input_channels, output_channels, 4, 4};
-        MPSGraphTensor* weights_tensor = add_weight(
-            prefix + ".weight", weight_shape, weight_shape, *weight_map, device);
-        MPSGraphTensor* bias_tensor = add_weight(
-            prefix + ".bias", {output_channels}, {output_channels}, *weight_map, device);
-        MPSGraphConvolution2DOpDescriptor* descriptor =
-            [MPSGraphConvolution2DOpDescriptor
-                descriptorWithStrideInX:2 strideInY:2
-                dilationRateInX:1 dilationRateInY:1 groups:1
-                paddingLeft:1 paddingRight:1 paddingTop:1 paddingBottom:1
-                paddingStyle:MPSGraphPaddingStyleExplicit
-                dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-                weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-        MPSGraphTensor* result = [graph convolutionTranspose2DWithSourceTensor:source
-                                                                 weightsTensor:weights_tensor
-                                                                   outputShape:@[@1, @(input_height * 2), @(input_width * 2), @(output_channels)]
-                                                                    descriptor:descriptor name:nil];
-        return [graph additionWithPrimaryTensor:result secondaryTensor:bias_tensor name:nil];
-    }
-
-    MPSGraphTensor* resize(MPSGraphTensor* source, std::uint32_t height,
-                           std::uint32_t width, const char* name = nullptr) {
-        return [graph resizeTensor:source size:@[@(height), @(width)]
-                              mode:MPSGraphResizeBilinear centerResult:YES
-                      alignCorners:NO layout:MPSGraphTensorNamedDataLayoutNHWC
-                              name:name == nullptr ? nil : [NSString stringWithUTF8String:name]];
-    }
-
-    // Set by the builder for compact access from conv helpers.
     WeightMap* weight_map{};
     id<MTLDevice> device;
+    Precision precision{Precision::f32};
+
+    MPSGraphTensor* add_placeholder(MPSShape* shape, NSString* name) {
+        MPSGraphTensor* t = [graph placeholderWithShape:shape dataType:mps_type(precision) name:name];
+        compile_feeds[t] = [[MPSGraphShapedType alloc] initWithShape:shape dataType:mps_type(precision)];
+        return t;
+    }
+
+    MPSGraphTensor* add_weight(const std::string& name, const std::vector<std::uint32_t>& src_dims,
+                               const std::vector<std::uint32_t>& graph_dims) {
+        auto found = weight_map->find(name);
+        if (found == weight_map->end()) throw std::runtime_error("missing RIFE weight: " + name);
+        if (found->second.dims != src_dims) throw std::runtime_error("RIFE weight has unexpected dimensions: " + name);
+        MPSGraphTensor* t = add_placeholder(mps_shape(graph_dims), [NSString stringWithUTF8String:name.c_str()]);
+        static_feeds[t] = found->second.graph_data(device, precision, graph_dims);
+        required_weight_names->push_back(name);
+        return t;
+    }
+
+    MPSGraphTensor* conv2d(MPSGraphTensor* src, const std::string& prefix,
+                           std::uint32_t in_ch, std::uint32_t out_ch, std::uint32_t stride) {
+        auto* w = add_weight(prefix + ".weight", {out_ch, in_ch, 3, 3}, {out_ch, in_ch, 3, 3});
+        auto* b = add_weight(prefix + ".bias", {out_ch}, {out_ch});
+        auto* r = [graph convolution2DWithSourceTensor:src weightsTensor:w descriptor:conv_desc(stride, 1) name:nil];
+        return [graph leakyReLUWithTensor:[graph additionWithPrimaryTensor:r secondaryTensor:b name:nil] alpha:0.2 name:nil];
+    }
+
+    MPSGraphTensor* conv_transpose(MPSGraphTensor* src, const std::string& prefix,
+                                   std::uint32_t in_ch, std::uint32_t out_ch,
+                                   std::uint32_t in_h, std::uint32_t in_w, bool with_relu = false) {
+        auto* w = add_weight(prefix + ".weight", {in_ch, out_ch, 4, 4}, {in_ch, out_ch, 4, 4});
+        auto* b = add_weight(prefix + ".bias", {out_ch}, {out_ch});
+        auto* r = [graph convolutionTranspose2DWithSourceTensor:src weightsTensor:w
+                    outputShape:@[@1, @(in_h * 2), @(in_w * 2), @(out_ch)] descriptor:conv_desc(2, 1) name:nil];
+        r = [graph additionWithPrimaryTensor:r secondaryTensor:b name:nil];
+        return with_relu ? [graph leakyReLUWithTensor:r alpha:0.2 name:nil] : r;
+    }
+
+    MPSGraphTensor* resconv(MPSGraphTensor* src, const std::string& prefix, std::uint32_t ch) {
+        auto* w = add_weight(prefix + ".conv.weight", {ch, ch, 3, 3}, {ch, ch, 3, 3});
+        auto* b = add_weight(prefix + ".conv.bias", {ch}, {ch});
+        auto* beta = add_weight(prefix + ".beta", {1, ch, 1, 1}, {1, 1, 1, ch});
+        auto* c = [graph convolution2DWithSourceTensor:src weightsTensor:w descriptor:conv_desc(1, 1) name:nil];
+        c = [graph additionWithPrimaryTensor:c secondaryTensor:b name:nil];
+        c = [graph multiplicationWithPrimaryTensor:c secondaryTensor:beta name:nil];
+        c = [graph additionWithPrimaryTensor:c secondaryTensor:src name:nil];
+        return [graph leakyReLUWithTensor:c alpha:0.2 name:nil];
+    }
+
+    MPSGraphTensor* resize(MPSGraphTensor* src, std::uint32_t h, std::uint32_t w) {
+        return [graph resizeTensor:src size:@[@(h), @(w)] mode:MPSGraphResizeBilinear
+                      centerResult:YES alignCorners:NO layout:MPSGraphTensorNamedDataLayoutNHWC name:nil];
+    }
 };
 
-MPSGraphTensor* add_head_convolution(GraphProgram& program, MPSGraphTensor* source,
-                                    const std::string& layer,
-                                    std::uint32_t in_channels,
-                                    std::uint32_t out_channels,
-                                    std::uint32_t stride) {
-    const std::vector<std::uint32_t> shape{out_channels, in_channels, 3, 3};
-    auto* weight = program.add_weight("encode." + layer + ".weight", shape, shape,
-                                      *program.weight_map, program.device);
-    auto* bias = program.add_weight("encode." + layer + ".bias", {out_channels},
-                                    {out_channels}, *program.weight_map, program.device);
-    auto* descriptor = [MPSGraphConvolution2DOpDescriptor
-        descriptorWithStrideInX:stride strideInY:stride
-        dilationRateInX:1 dilationRateInY:1 groups:1
-        paddingLeft:1 paddingRight:1 paddingTop:1 paddingBottom:1
-        paddingStyle:MPSGraphPaddingStyleExplicit
-        dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-    auto* result = [program.graph convolution2DWithSourceTensor:source
-                                                 weightsTensor:weight
-                                                    descriptor:descriptor name:nil];
-    result = [program.graph additionWithPrimaryTensor:result secondaryTensor:bias name:nil];
-    return [program.graph leakyReLUWithTensor:result alpha:0.2 name:nil];
+GraphProgram init_program(WeightMap& weights, std::vector<std::string>& required,
+                          id<MTLDevice> device, Precision precision) {
+    GraphProgram p;
+    p.graph = [MPSGraph new];
+    p.static_feeds = [NSMutableDictionary new];
+    p.compile_feeds = [NSMutableDictionary new];
+    p.required_weight_names = &required;
+    p.weight_map = &weights;
+    p.device = device;
+    p.precision = precision;
+    return p;
 }
 
 GraphProgram make_head_program(WeightMap& weights, std::vector<std::string>& required,
-                              id<MTLDevice> device, Precision precision,
-                              std::uint32_t width, std::uint32_t height) {
-    GraphProgram program;
-    program.graph = [MPSGraph new];
-    program.static_feeds = [NSMutableDictionary new];
-    program.compile_feeds = [NSMutableDictionary new];
-    program.required_weight_names = &required;
-    program.precision = precision;
-    program.width = width;
-    program.height = height;
-    program.input_channels = 3;
-    program.weight_map = &weights;
-    program.device = device;
-    program.input = [program.graph placeholderWithShape:@[@1, @(height), @(width), @3]
-                                                  dataType:mps_type(precision) name:@"head.input"];
-    program.compile_feeds[program.input] = [[MPSGraphShapedType alloc]
-        initWithShape:@[@1, @(height), @(width), @3] dataType:mps_type(precision)];
-    auto* cnn0 = add_head_convolution(program, program.input, "cnn0", 3, 16, 2);
-    auto* cnn1 = add_head_convolution(program, cnn0, "cnn1", 16, 16, 1);
-    auto* cnn2 = add_head_convolution(program, cnn1, "cnn2", 16, 16, 1);
-    const std::vector<std::uint32_t> deconv_shape{16, 4, 4, 4};
-    auto* deconv_weight = program.add_weight("encode.cnn3.weight", deconv_shape,
-        deconv_shape, weights, device);
-    auto* deconv_bias = program.add_weight("encode.cnn3.bias", {4}, {4}, weights, device);
-    auto* deconv_descriptor = [MPSGraphConvolution2DOpDescriptor
-        descriptorWithStrideInX:2 strideInY:2
-        dilationRateInX:1 dilationRateInY:1 groups:1
-        paddingLeft:1 paddingRight:1 paddingTop:1 paddingBottom:1
-        paddingStyle:MPSGraphPaddingStyleExplicit
-        dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-    program.output = [program.graph convolutionTranspose2DWithSourceTensor:cnn2
-        weightsTensor:deconv_weight outputShape:@[@1, @(height), @(width), @4]
-        descriptor:deconv_descriptor name:@"head.output.deconv"];
-    program.output = [program.graph additionWithPrimaryTensor:program.output
-        secondaryTensor:deconv_bias name:@"head.output.bias"];
-    return program;
-}
-
-MPSGraphTensor* add_resconv(GraphProgram& program, MPSGraphTensor* source,
-                            const std::string& prefix,
-                            std::uint32_t channels) {
-    const std::vector<std::uint32_t> shape{channels, channels, 3, 3};
-    auto* weight = program.add_weight(prefix + ".conv.weight", shape, shape,
-                                      *program.weight_map, program.device);
-    auto* bias = program.add_weight(prefix + ".conv.bias", {channels}, {channels},
-                                    *program.weight_map, program.device);
-    auto* beta = program.add_weight(prefix + ".beta", {1, channels, 1, 1},
-                                    {1, 1, 1, channels}, *program.weight_map, program.device);
-    auto* descriptor = [MPSGraphConvolution2DOpDescriptor
-        descriptorWithStrideInX:1 strideInY:1
-        dilationRateInX:1 dilationRateInY:1 groups:1
-        paddingLeft:1 paddingRight:1 paddingTop:1 paddingBottom:1
-        paddingStyle:MPSGraphPaddingStyleExplicit
-        dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-        weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-    auto* conv = [program.graph convolution2DWithSourceTensor:source
-        weightsTensor:weight descriptor:descriptor name:nil];
-    conv = [program.graph additionWithPrimaryTensor:conv secondaryTensor:bias name:nil];
-    conv = [program.graph multiplicationWithPrimaryTensor:conv secondaryTensor:beta name:nil];
-    conv = [program.graph additionWithPrimaryTensor:conv secondaryTensor:source name:nil];
-    return [program.graph leakyReLUWithTensor:conv alpha:0.2 name:nil];
+                               id<MTLDevice> device, Precision precision,
+                               std::uint32_t width, std::uint32_t height) {
+    auto p = init_program(weights, required, device, precision);
+    p.input = p.add_placeholder(@[@1, @(height), @(width), @3], @"head.input");
+    auto* x = p.conv2d(p.input, "encode.cnn0", 3, 16, 2);
+    x = p.conv2d(x, "encode.cnn1", 16, 16, 1);
+    x = p.conv2d(x, "encode.cnn2", 16, 16, 1);
+    p.output = p.conv_transpose(x, "encode.cnn3", 16, 4, height / 2, width / 2);
+    return p;
 }
 
 GraphProgram make_block_program(WeightMap& weights, std::vector<std::string>& required,
@@ -441,91 +306,71 @@ GraphProgram make_block_program(WeightMap& weights, std::vector<std::string>& re
                                 std::uint32_t block_index, std::uint32_t scale) {
     constexpr std::array<std::uint32_t, 5> kChannels{192, 128, 96, 64, 32};
     constexpr std::array<std::uint32_t, 5> kBlockInputs{15, 24, 24, 24, 24};
-    GraphProgram program;
-    program.graph = [MPSGraph new];
-    program.static_feeds = [NSMutableDictionary new];
-    program.compile_feeds = [NSMutableDictionary new];
-    program.required_weight_names = &required;
-    program.precision = precision;
-    program.width = width;
-    program.height = height;
-    program.input_channels = kBlockInputs[block_index];
-    program.has_flow = block_index != 0;
-    program.weight_map = &weights;
-    program.device = device;
-
+    auto p = init_program(weights, required, device, precision);
+    const std::uint32_t in_ch = kBlockInputs[block_index];
+    const bool has_flow = block_index != 0;
     const auto dtype = mps_type(precision);
-    program.input = [program.graph placeholderWithShape:
-        @[@1, @(height), @(width), @(program.input_channels)]
-        dataType:dtype name:@"ifblock.input"];
-    program.compile_feeds[program.input] = [[MPSGraphShapedType alloc]
-        initWithShape:@[@1, @(height), @(width), @(program.input_channels)] dataType:dtype];
-    MPSGraphTensor* scaled_x = program.resize(program.input, height / scale, width / scale);
+
+    p.input = p.add_placeholder(@[@1, @(height), @(width), @(in_ch)], @"ifblock.input");
+    MPSGraphTensor* scaled_x = scale == 1 ? p.input : p.resize(p.input, height / scale, width / scale);
     MPSGraphTensor* block_input = scaled_x;
-    if (program.has_flow) {
-        program.flow = [program.graph placeholderWithShape:@[@1, @(height), @(width), @13]
-            dataType:dtype name:@"ifblock.flow"];
-        program.compile_feeds[program.flow] = [[MPSGraphShapedType alloc]
-            initWithShape:@[@1, @(height), @(width), @13] dataType:dtype];
-        auto* flow_values = [program.graph sliceTensor:program.flow dimension:3
-            start:0 length:4 name:@"ifblock.previous_flow"];
-        auto* scaled_flow = program.resize(flow_values, height / scale, width / scale);
-        auto* scalar = [program.graph constantWithScalar:(1.0 / double(scale)) dataType:dtype];
-        scaled_flow = [program.graph multiplicationWithPrimaryTensor:scaled_flow
-            secondaryTensor:scalar name:nil];
-        block_input = [program.graph concatTensors:@[scaled_x, scaled_flow]
-            dimension:3 name:nil];
+    if (has_flow) {
+        p.flow = p.add_placeholder(@[@1, @(height), @(width), @13], @"ifblock.flow");
+        auto* prev_flow = [p.graph sliceTensor:p.flow dimension:3 start:0 length:4 name:nil];
+        if (scale != 1) {
+            prev_flow = p.resize(prev_flow, height / scale, width / scale);
+            auto* s = [p.graph constantWithScalar:(1.0 / double(scale)) dataType:dtype];
+            prev_flow = [p.graph multiplicationWithPrimaryTensor:prev_flow secondaryTensor:s name:nil];
+        }
+        block_input = [p.graph concatTensors:@[scaled_x, prev_flow] dimension:3 name:nil];
     }
 
     const std::string prefix = "block" + std::to_string(block_index);
-    const std::uint32_t channels = kChannels[block_index];
-    auto* feature = program.conv2d(block_input, prefix + ".conv0.0.0",
-        kBlockInputs[block_index] + (program.has_flow ? 4U : 0U), channels / 2, 3, 2);
-    feature = program.conv2d(feature, prefix + ".conv0.1.0", channels / 2,
-        channels, 3, 2);
-    for (std::uint32_t layer = 0; layer < 8; ++layer) {
-        feature = add_resconv(program, feature,
-            prefix + ".convblock." + std::to_string(layer), channels);
-    }
+    const std::uint32_t ch = kChannels[block_index];
+    auto* feat = p.conv2d(block_input, prefix + ".conv0.0.0", in_ch + (has_flow ? 4U : 0U), ch / 2, 2);
+    feat = p.conv2d(feat, prefix + ".conv0.1.0", ch / 2, ch, 2);
+    for (std::uint32_t l = 0; l < 8; ++l) feat = p.resconv(feat, prefix + ".convblock." + std::to_string(l), ch);
 
-    const std::uint32_t conv_height = height / scale / 4;
-    const std::uint32_t conv_width = width / scale / 4;
-    auto* transposed = program.conv_transpose(feature, prefix + ".lastconv.0",
-        channels, 52, conv_height, conv_width);
-    auto* shuffled = [program.graph reshapeTensor:transposed
-        withShape:@[@1, @(conv_height * 2), @(conv_width * 2), @13, @2, @2] name:nil];
-    shuffled = [program.graph transposeTensor:shuffled
-        permutation:@[@0, @1, @4, @2, @5, @3] name:nil];
-    shuffled = [program.graph reshapeTensor:shuffled
-        withShape:@[@1, @(height / scale), @(width / scale), @13] name:nil];
-    auto* full_resolution = program.resize(shuffled, height, width);
+    const std::uint32_t conv_h = height / scale / 4, conv_w = width / scale / 4;
+    auto* shuffled = p.conv_transpose(feat, prefix + ".lastconv.0", ch, 52, conv_h, conv_w);
+    shuffled = [p.graph reshapeTensor:shuffled withShape:@[@1, @(conv_h * 2), @(conv_w * 2), @13, @2, @2] name:nil];
+    shuffled = [p.graph transposeTensor:shuffled permutation:@[@0, @1, @4, @2, @5, @3] name:nil];
+    shuffled = [p.graph reshapeTensor:shuffled withShape:@[@1, @(height / scale), @(width / scale), @13] name:nil];
+    auto* full_res = scale == 1 ? shuffled : p.resize(shuffled, height, width);
 
-    auto* flow_delta = [program.graph sliceTensor:full_resolution dimension:3 start:0 length:4 name:nil];
-    auto* scale_scalar = [program.graph constantWithScalar:double(scale) dataType:dtype];
-    flow_delta = [program.graph multiplicationWithPrimaryTensor:flow_delta
-        secondaryTensor:scale_scalar name:nil];
-    if (program.has_flow) {
-        auto* previous_flow = [program.graph sliceTensor:program.flow dimension:3
-            start:0 length:4 name:@"ifblock.previous_flow_accumulate"];
-        program.output = [program.graph additionWithPrimaryTensor:previous_flow
-            secondaryTensor:flow_delta name:@"ifblock.flow.accumulate"];
-    } else {
-        program.output = flow_delta;
+    auto* flow_delta = [p.graph sliceTensor:full_res dimension:3 start:0 length:4 name:nil];
+    if (scale != 1) {
+        auto* s = [p.graph constantWithScalar:double(scale) dataType:dtype];
+        flow_delta = [p.graph multiplicationWithPrimaryTensor:flow_delta secondaryTensor:s name:nil];
     }
-    auto* mask = [program.graph sliceTensor:full_resolution dimension:3 start:4 length:1 name:nil];
-    auto* feat = [program.graph sliceTensor:full_resolution dimension:3 start:5 length:8 name:nil];
-    program.output = [program.graph concatTensors:@[program.output, mask, feat]
-        dimension:3 name:@"ifblock.output"];
-    return program;
+    if (has_flow) {
+        auto* prev_flow = [p.graph sliceTensor:p.flow dimension:3 start:0 length:4 name:nil];
+        flow_delta = [p.graph additionWithPrimaryTensor:prev_flow secondaryTensor:flow_delta name:nil];
+    }
+    auto* mask = [p.graph sliceTensor:full_res dimension:3 start:4 length:1 name:nil];
+    auto* f_out = [p.graph sliceTensor:full_res dimension:3 start:5 length:8 name:nil];
+    p.output = [p.graph concatTensors:@[flow_delta, mask, f_out] dimension:3 name:@"ifblock.output"];
+    return p;
 }
 
-void compile_program(GraphProgram& program, id<MTLDevice> device) {
-    NSMutableDictionary<MPSGraphTensor*, MPSGraphShapedType*>* feeds = program.compile_feeds;
-    MPSGraphDevice* graph_device = [MPSGraphDevice deviceWithMTLDevice:device];
-    program.executable = [program.graph compileWithDevice:graph_device
-        feeds:feeds targetTensors:@[program.output] targetOperations:nil
-        compilationDescriptor:nil];
-    if (program.executable == nil) throw std::runtime_error("MPSGraph failed to compile a RIFE graph");
+void compile_program(GraphProgram& p, MPSGraphDevice* graph_device) {
+    p.executable = [p.graph compileWithDevice:graph_device feeds:p.compile_feeds
+                                targetTensors:@[p.output] targetOperations:nil compilationDescriptor:nil];
+    if (p.executable == nil) throw std::runtime_error("MPSGraph failed to compile a RIFE graph");
+    p.feed_template.reserve(p.executable.feedTensors.count);
+    for (MPSGraphTensor* tensor in p.executable.feedTensors) {
+        if (tensor == p.input) {
+            p.input_slot = p.feed_template.size();
+            p.feed_template.push_back(nil);
+        } else if (tensor == p.flow) {
+            p.flow_slot = p.feed_template.size();
+            p.feed_template.push_back(nil);
+        } else {
+            MPSGraphTensorData* data = p.static_feeds[tensor];
+            if (data == nil) throw std::runtime_error("RIFE graph has an unbound weight input");
+            p.feed_template.push_back(data);
+        }
+    }
 }
 
 struct InferencePlan final {
@@ -543,21 +388,12 @@ struct PlanKey final {
     std::uint32_t model_height{};
     RifeMode mode{};
     Precision precision{};
-    bool operator<(const PlanKey& other) const noexcept {
-        return std::tie(model_width, model_height, mode, precision) <
-               std::tie(other.model_width, other.model_height, other.mode, other.precision);
-    }
+    auto operator<=>(const PlanKey&) const noexcept = default;
 };
 
 struct ScratchSet final {
-    __strong id<MTLBuffer> previous_pixels;
-    __strong id<MTLBuffer> current_pixels;
-    __strong id<MTLBuffer> previous_features;
-    __strong id<MTLBuffer> current_features;
-    __strong id<MTLBuffer> initial_input;
-    __strong id<MTLBuffer> recurrent_input;
+    __strong id<MTLBuffer> previous_pixels, current_pixels, previous_features, current_features, pack_buffer;
     std::array<__strong id<MTLBuffer>, 2> network_buffers;
-    __strong id<MTLBuffer> final_output;
     __strong MPSGraphTensorData* previous_data;
     __strong MPSGraphTensorData* current_data;
     __strong MPSGraphTensorData* previous_features_data;
@@ -565,50 +401,31 @@ struct ScratchSet final {
     __strong MPSGraphTensorData* initial_input_data;
     __strong MPSGraphTensorData* recurrent_input_data;
     std::array<__strong MPSGraphTensorData*, 2> network_data;
-    __strong MPSGraphTensorData* final_data;
     std::size_t size_bytes{};
-};
-
-struct ScratchLease final {
-    std::shared_ptr<ScratchSet> scratch;
-    std::function<void()> notify_available;
-
-    ~ScratchLease() {
-        scratch.reset();
-        if (notify_available) notify_available();
-    }
+    bool in_use{};
 };
 
 struct PipelineSet final {
-    __strong id<MTLComputePipelineState> preprocess;
-    __strong id<MTLComputePipelineState> initial_pack;
-    __strong id<MTLComputePipelineState> warp_pack;
-    __strong id<MTLComputePipelineState> final_warp;
-    __strong id<MTLComputePipelineState> postprocess;
+    __strong id<MTLComputePipelineState> preprocess, initial_pack, warp_pack, warp_and_postprocess;
 };
 
-id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> library,
-                                          const std::string& name) {
+id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, const std::string& name) {
     NSError* error = nil;
-    NSString* function_name = [NSString stringWithUTF8String:name.c_str()];
-    id<MTLFunction> function = [library newFunctionWithName:function_name];
-    if (function == nil) throw std::runtime_error("Metal library is missing RIFE kernel " + name);
-    id<MTLComputePipelineState> pipeline =
-        [device newComputePipelineStateWithFunction:function error:&error];
-    if (pipeline == nil) throw std::runtime_error(metal_error(error, "could not create RIFE Metal pipeline"));
-    return pipeline;
+    id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    if (fn == nil) throw std::runtime_error("Metal library is missing RIFE kernel " + name);
+    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&error];
+    if (pso == nil) throw std::runtime_error(metal_error(error, "could not create RIFE Metal pipeline"));
+    return pso;
 }
 
-PipelineSet make_pipelines(id<MTLDevice> device, id<MTLLibrary> library,
-                           Precision precision) {
-    const char* suffix = precision == Precision::f16 ? "f16" : "f32";
-    PipelineSet result;
-    result.preprocess = make_pipeline(device, library, std::string("rife_preprocess_") + suffix);
-    result.initial_pack = make_pipeline(device, library, std::string("rife_pack_initial_") + suffix);
-    result.warp_pack = make_pipeline(device, library, std::string("rife_warp_pack_") + suffix);
-    result.final_warp = make_pipeline(device, library, std::string("rife_warp_final_") + suffix);
-    result.postprocess = make_pipeline(device, library, std::string("rife_postprocess_") + suffix);
-    return result;
+PipelineSet make_pipelines(id<MTLDevice> device, id<MTLLibrary> library, Precision precision) {
+    const std::string suffix = precision == Precision::f16 ? "f16" : "f32";
+    return {
+        make_pipeline(device, library, "rife_preprocess_" + suffix),
+        make_pipeline(device, library, "rife_pack_initial_" + suffix),
+        make_pipeline(device, library, "rife_warp_pack_" + suffix),
+        make_pipeline(device, library, "rife_warp_and_postprocess_" + suffix),
+    };
 }
 
 std::uint32_t align_up(std::uint32_t value, std::uint32_t alignment) {
@@ -618,164 +435,61 @@ std::uint32_t align_up(std::uint32_t value, std::uint32_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
-id<MTLBuffer> make_private_buffer(id<MTLDevice> device, std::size_t length) {
-    id<MTLBuffer> result = [device newBufferWithLength:length options:MTLResourceStorageModePrivate];
-    if (result == nil) throw std::runtime_error("Metal failed to allocate RIFE inference scratch memory");
-    return result;
+std::size_t scratch_set_size_bytes(std::uint32_t width, std::uint32_t height, Precision precision) {
+    const std::size_t elem_size = precision == Precision::f16 ? sizeof(__fp16) : sizeof(float);
+    if (width == 0 || height == 0 || static_cast<std::size_t>(width) > std::numeric_limits<std::size_t>::max() / height) {
+        throw std::runtime_error("invalid or overflowing RIFE scratch resolution");
+    }
+    const std::size_t pixels = static_cast<std::size_t>(width) * height;
+    if (pixels > std::numeric_limits<std::size_t>::max() / kScratchScalarsPerPixel / elem_size) {
+        throw std::runtime_error("RIFE scratch buffer size overflow");
+    }
+    return pixels * kScratchScalarsPerPixel * elem_size;
 }
 
-MPSGraphTensorData* tensor_data(id<MTLBuffer> buffer, std::uint32_t width,
-                                std::uint32_t height, std::uint32_t channels,
-                                Precision precision) {
-    return [[MPSGraphTensorData alloc] initWithMTLBuffer:buffer
-        shape:@[@1, @(height), @(width), @(channels)] dataType:mps_type(precision)];
-}
-
-NSArray<MPSGraphTensorData*>* program_inputs(
-    GraphProgram& program, MPSGraphTensorData* input_data,
-    MPSGraphTensorData* flow_data = nil) {
-    NSMutableArray<MPSGraphTensorData*>* inputs = [NSMutableArray array];
-    for (MPSGraphTensor* tensor in program.executable.feedTensors) {
-        if (tensor == program.input) {
-            [inputs addObject:input_data];
-        } else if (tensor == program.flow) {
-            if (flow_data == nil) throw std::runtime_error("RIFE graph is missing its flow input");
-            [inputs addObject:flow_data];
+void encode_graph(const GraphProgram& p, MPSCommandBuffer* cb, MPSGraphTensorData* input,
+                  MPSGraphTensorData* output, MPSGraphTensorData* flow = nil) {
+    NSMutableArray<MPSGraphTensorData*>* inputs = [NSMutableArray arrayWithCapacity:p.feed_template.size()];
+    for (std::size_t i = 0; i < p.feed_template.size(); ++i) {
+        if (i == p.input_slot) {
+            [inputs addObject:input];
+        } else if (i == p.flow_slot) {
+            if (flow == nil) throw std::runtime_error("RIFE graph is missing its flow input");
+            [inputs addObject:flow];
         } else {
-            MPSGraphTensorData* data = program.static_feeds[tensor];
-            if (data == nil) throw std::runtime_error("RIFE graph has an unbound weight input");
-            [inputs addObject:data];
+            [inputs addObject:p.feed_template[i]];
         }
     }
-    return inputs;
+    [p.executable encodeToCommandBuffer:cb inputsArray:inputs resultsArray:@[output] executionDescriptor:nil];
 }
 
-void encode_graph(GraphProgram& program, MPSCommandBuffer* command_buffer,
-                  MPSGraphTensorData* input, MPSGraphTensorData* output,
-                  MPSGraphTensorData* flow = nil) {
-    NSArray<MPSGraphTensorData*>* inputs = program_inputs(program, input, flow);
-    [program.executable encodeToCommandBuffer:command_buffer inputsArray:inputs
-        resultsArray:@[output] executionDescriptor:nil];
+void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                 std::uint32_t width, std::uint32_t height) {
+    [enc setComputePipelineState:pso];
+    const NSUInteger tw = std::max<NSUInteger>(1, std::min<NSUInteger>(pso.threadExecutionWidth, width));
+    const NSUInteger th = std::max<NSUInteger>(1, std::min<NSUInteger>(8, pso.maxTotalThreadsPerThreadgroup / tw));
+    [enc dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
 }
 
-void dispatch(id<MTLComputeCommandEncoder> encoder,
-              id<MTLComputePipelineState> pipeline,
-              std::uint32_t width, std::uint32_t height) {
-    [encoder setComputePipelineState:pipeline];
-    const NSUInteger thread_width = std::max<NSUInteger>(
-        1, std::min<NSUInteger>(pipeline.threadExecutionWidth, width));
-    const NSUInteger thread_height = std::max<NSUInteger>(
-        1, std::min<NSUInteger>(8, pipeline.maxTotalThreadsPerThreadgroup / thread_width));
-    [encoder dispatchThreads:MTLSizeMake(width, height, 1)
-        threadsPerThreadgroup:MTLSizeMake(thread_width, thread_height, 1)];
+template <typename Fn>
+void encode_compute(MPSCommandBuffer* cb, const char* label, Fn&& fn) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) throw std::runtime_error(std::string("Metal could not create ") + label);
+    fn(enc);
+    [enc endEncoding];
 }
 
-void encode_texture_preprocess(MPSCommandBuffer* command_buffer,
-                               id<MTLComputePipelineState> pipeline,
-                               id<MTLTexture> source, id<MTLBuffer> output,
-                               std::uint32_t input_width, std::uint32_t input_height,
-                               std::uint32_t valid_width, std::uint32_t valid_height,
-                               std::uint32_t model_width, std::uint32_t model_height,
-                               bool input_is_linear) {
-    PreprocessParameters parameters{
-        input_width, input_height, model_width, model_height,
-        valid_width, valid_height,
-        input_is_linear ? 1U : 0U};
-    auto* encoder = [command_buffer computeCommandEncoder];
-    if (encoder == nil) throw std::runtime_error("Metal could not create the RIFE preprocessing encoder");
-    [encoder setTexture:source atIndex:0];
-    [encoder setBuffer:output offset:0 atIndex:0];
-    [encoder setBytes:&parameters length:sizeof(parameters) atIndex:1];
-    dispatch(encoder, pipeline, model_width, model_height);
-    [encoder endEncoding];
-}
-
-void encode_pack_initial(MPSCommandBuffer* command_buffer,
-                         id<MTLComputePipelineState> pipeline,
-                         id<MTLBuffer> previous, id<MTLBuffer> current,
-                         id<MTLBuffer> previous_features, id<MTLBuffer> current_features,
-                         id<MTLBuffer> output, std::uint32_t width,
-                         std::uint32_t height, float interpolation) {
-    PackParameters parameters{width, height, interpolation};
-    auto* encoder = [command_buffer computeCommandEncoder];
-    if (encoder == nil) throw std::runtime_error("Metal could not create the RIFE input packing encoder");
-    [encoder setBuffer:previous offset:0 atIndex:0];
-    [encoder setBuffer:current offset:0 atIndex:1];
-    [encoder setBuffer:previous_features offset:0 atIndex:2];
-    [encoder setBuffer:current_features offset:0 atIndex:3];
-    [encoder setBuffer:output offset:0 atIndex:4];
-    [encoder setBytes:&parameters length:sizeof(parameters) atIndex:5];
-    dispatch(encoder, pipeline, width, height);
-    [encoder endEncoding];
-}
-
-void encode_warp_pack(MPSCommandBuffer* command_buffer,
-                      id<MTLComputePipelineState> pipeline,
-                      id<MTLBuffer> previous, id<MTLBuffer> current,
-                      id<MTLBuffer> previous_features, id<MTLBuffer> current_features,
-                      id<MTLBuffer> network, id<MTLBuffer> output,
-                      std::uint32_t width, std::uint32_t height, float interpolation) {
-    PackParameters parameters{width, height, interpolation};
-    auto* encoder = [command_buffer computeCommandEncoder];
-    if (encoder == nil) throw std::runtime_error("Metal could not create the RIFE recurrent packing encoder");
-    [encoder setBuffer:previous offset:0 atIndex:0];
-    [encoder setBuffer:current offset:0 atIndex:1];
-    [encoder setBuffer:previous_features offset:0 atIndex:2];
-    [encoder setBuffer:current_features offset:0 atIndex:3];
-    [encoder setBuffer:network offset:0 atIndex:4];
-    [encoder setBuffer:output offset:0 atIndex:5];
-    [encoder setBytes:&parameters length:sizeof(parameters) atIndex:6];
-    dispatch(encoder, pipeline, width, height);
-    [encoder endEncoding];
-}
-
-void encode_final_warp(MPSCommandBuffer* command_buffer,
-                       id<MTLComputePipelineState> pipeline,
-                       id<MTLBuffer> previous, id<MTLBuffer> current,
-                       id<MTLBuffer> network, id<MTLBuffer> output,
-                       std::uint32_t width, std::uint32_t height,
-                       float interpolation) {
-    PackParameters parameters{width, height, interpolation};
-    auto* encoder = [command_buffer computeCommandEncoder];
-    if (encoder == nil) throw std::runtime_error("Metal could not create the RIFE final warp encoder");
-    [encoder setBuffer:previous offset:0 atIndex:0];
-    [encoder setBuffer:current offset:0 atIndex:1];
-    [encoder setBuffer:network offset:0 atIndex:2];
-    [encoder setBuffer:output offset:0 atIndex:3];
-    [encoder setBytes:&parameters length:sizeof(parameters) atIndex:4];
-    dispatch(encoder, pipeline, width, height);
-    [encoder endEncoding];
-}
-
-void encode_postprocess(MPSCommandBuffer* command_buffer,
-                        id<MTLComputePipelineState> pipeline,
-                        id<MTLTexture> previous, id<MTLTexture> current,
-                        id<MTLTexture> output, id<MTLBuffer> model_output,
-                        std::uint32_t output_width, std::uint32_t output_height,
-                        std::uint32_t model_width, std::uint32_t model_height,
-                        std::uint32_t valid_model_width,
-                        std::uint32_t valid_model_height,
-                        float interpolation, bool output_is_linear) {
-    FinishParameters parameters{output_width, output_height, model_width, model_height,
-        valid_model_width, valid_model_height, interpolation, output_is_linear ? 1U : 0U};
-    auto* encoder = [command_buffer computeCommandEncoder];
-    if (encoder == nil) throw std::runtime_error("Metal could not create the RIFE output encoder");
-    [encoder setTexture:previous atIndex:0];
-    [encoder setTexture:current atIndex:1];
-    [encoder setTexture:output atIndex:2];
-    [encoder setBuffer:model_output offset:0 atIndex:0];
-    [encoder setBytes:&parameters length:sizeof(parameters) atIndex:1];
-    dispatch(encoder, pipeline, output_width, output_height);
-    [encoder endEncoding];
-}
+struct ScratchLease final {
+    std::shared_ptr<MetalRifeModel::Impl> model;
+    std::shared_ptr<ScratchSet> scratch;
+    ~ScratchLease();
+};
 
 } // namespace
 
 struct MetalRifeInvocation::Impl final {
-    std::shared_ptr<const void> model;
     std::shared_ptr<const void> plan;
     std::unique_ptr<ScratchLease> scratch_lease;
-    __strong NSMutableArray* retained_objects;
 };
 
 struct MetalRifeModel::Impl final {
@@ -791,12 +505,123 @@ struct MetalRifeModel::Impl final {
     std::condition_variable scratch_available;
 };
 
+namespace {
+
+ScratchLease::~ScratchLease() {
+    if (model && scratch) {
+        std::lock_guard lock(model->mutex);
+        scratch->in_use = false;
+        model->scratch_available.notify_all();
+    }
+}
+
+std::shared_ptr<InferencePlan> make_plan(MetalRifeModel::Impl& model, const PlanKey& key) {
+    auto plan = std::make_shared<InferencePlan>();
+    plan->model_width = key.model_width;
+    plan->model_height = key.model_height;
+    plan->precision = key.precision;
+    plan->mode = key.mode;
+    plan->head = make_head_program(model.weights, plan->required_weight_names, model.device,
+                                   key.precision, key.model_width, key.model_height);
+    constexpr std::array<std::uint32_t, 5> scales{16, 8, 4, 2, 1};
+    for (std::uint32_t b = 0; b < 5; ++b) {
+        plan->blocks[b] = make_block_program(model.weights, plan->required_weight_names, model.device,
+                                             key.precision, key.model_width, key.model_height, b, scales[b]);
+    }
+    compile_program(plan->head, model.graph_device);
+    for (auto& block : plan->blocks) compile_program(block, model.graph_device);
+
+    std::set<std::string> required(plan->required_weight_names.begin(), plan->required_weight_names.end());
+    if (required.size() != model.weights.size()) {
+        throw std::runtime_error("RIFE checkpoint tensor set does not match the v4.26 inference architecture");
+    }
+    return plan;
+}
+
+std::shared_ptr<ScratchSet> make_scratch_set(id<MTLDevice> device, const InferencePlan& plan) {
+    const std::size_t pixels = static_cast<std::size_t>(plan.model_width) * plan.model_height;
+    const std::size_t elem_size = plan.precision == Precision::f16 ? sizeof(__fp16) : sizeof(float);
+    auto make_buf = [&](std::size_t ch) {
+        id<MTLBuffer> b = [device newBufferWithLength:pixels * ch * elem_size options:MTLResourceStorageModePrivate];
+        if (b == nil) throw std::runtime_error("Metal failed to allocate RIFE inference scratch memory");
+        return b;
+    };
+    auto make_td = [&](id<MTLBuffer> buf, std::uint32_t ch) {
+        MPSGraphTensorData* td = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf
+            shape:@[@1, @(plan.model_height), @(plan.model_width), @(ch)] dataType:mps_type(plan.precision)];
+        if (td == nil) throw std::runtime_error("MPSGraph could not wrap a RIFE scratch buffer");
+        return td;
+    };
+    auto s = std::make_shared<ScratchSet>();
+    s->size_bytes = scratch_set_size_bytes(plan.model_width, plan.model_height, plan.precision);
+    s->previous_pixels = make_buf(3);
+    s->current_pixels = make_buf(3);
+    s->previous_features = make_buf(4);
+    s->current_features = make_buf(4);
+    s->pack_buffer = make_buf(24);
+    s->network_buffers = {make_buf(kModelChannels), make_buf(kModelChannels)};
+    s->previous_data = make_td(s->previous_pixels, 3);
+    s->current_data = make_td(s->current_pixels, 3);
+    s->previous_features_data = make_td(s->previous_features, 4);
+    s->current_features_data = make_td(s->current_features, 4);
+    s->initial_input_data = make_td(s->pack_buffer, 15);
+    s->recurrent_input_data = make_td(s->pack_buffer, 24);
+    for (std::size_t i = 0; i < 2; ++i) s->network_data[i] = make_td(s->network_buffers[i], kModelChannels);
+    return s;
+}
+
+std::unique_ptr<ScratchLease> acquire_scratch(const std::shared_ptr<MetalRifeModel::Impl>& model,
+    const InferencePlan& plan, const PlanKey& key, std::size_t requested_bytes) {
+    std::unique_lock lock(model->mutex);
+    auto find_available = [&]() -> std::shared_ptr<ScratchSet> {
+        if (auto it = model->scratch_sets.find(key); it != model->scratch_sets.end()) {
+            for (const auto& s : it->second) if (!s->in_use) return s;
+        }
+        return {};
+    };
+    std::shared_ptr<ScratchSet> scratch = find_available();
+    while (!scratch) {
+        std::size_t count = 0, bytes = 0;
+        for (const auto& [k, sets] : model->scratch_sets) {
+            (void)k;
+            count += sets.size();
+            for (const auto& s : sets) bytes += s->size_bytes;
+        }
+        if (count < kMaxCachedScratchSets && bytes <= kMaxCachedScratchBytes - requested_bytes) {
+            scratch = make_scratch_set(model->device, plan);
+            model->scratch_sets[key].push_back(scratch);
+            break;
+        }
+        bool evicted = false;
+        for (auto it = model->scratch_sets.begin(); it != model->scratch_sets.end(); ++it) {
+            if (it->first == key) continue;
+            auto idle = std::find_if(it->second.begin(), it->second.end(), [](const auto& s) { return !s->in_use; });
+            if (idle != it->second.end()) {
+                it->second.erase(idle);
+                if (it->second.empty()) model->scratch_sets.erase(it);
+                evicted = true;
+                break;
+            }
+        }
+        if (evicted) continue;
+        model->scratch_available.wait(lock);
+        scratch = find_available();
+    }
+    scratch->in_use = true;
+    auto lease = std::make_unique<ScratchLease>();
+    lease->model = model;
+    lease->scratch = std::move(scratch);
+    return lease;
+}
+
+} // namespace
+
 MetalRifeInvocation::MetalRifeInvocation() = default;
 MetalRifeInvocation::~MetalRifeInvocation() = default;
 MetalRifeInvocation::MetalRifeInvocation(MetalRifeInvocation&&) noexcept = default;
 MetalRifeInvocation& MetalRifeInvocation::operator=(MetalRifeInvocation&&) noexcept = default;
 
-MetalRifeModel::MetalRifeModel() : impl_(std::make_unique<Impl>()) {}
+MetalRifeModel::MetalRifeModel() : impl_(std::make_shared<Impl>()) {}
 MetalRifeModel::~MetalRifeModel() = default;
 
 std::shared_ptr<MetalRifeModel> MetalRifeModel::load(
@@ -810,208 +635,31 @@ std::shared_ptr<MetalRifeModel> MetalRifeModel::load(
         model->impl_->device = device;
         model->impl_->kernel_library = kernel_library;
         model->impl_->graph_device = [MPSGraphDevice deviceWithMTLDevice:device];
+        if (model->impl_->graph_device == nil) {
+            throw std::runtime_error("MPSGraph could not create a Metal graph device");
+        }
         model->impl_->weights = read_weights(weights_path);
-        model->impl_->pipelines.emplace(Precision::f32,
-            make_pipelines(device, kernel_library, Precision::f32));
-        model->impl_->pipelines.emplace(Precision::f16,
-            make_pipelines(device, kernel_library, Precision::f16));
         error.clear();
         return model;
-    } catch (const std::exception& exception) {
-        error = exception.what();
+    } catch (const std::exception& e) {
+        error = e.what();
     } catch (...) {
         error = "unknown error loading RIFE model";
     }
     return {};
 }
 
-namespace {
-
-std::shared_ptr<InferencePlan> make_plan(MetalRifeModel::Impl& model,
-                                         const PlanKey& key) {
-    const std::uint32_t width = key.model_width;
-    const std::uint32_t height = key.model_height;
-    auto plan = std::make_shared<InferencePlan>();
-    plan->model_width = width;
-    plan->model_height = height;
-    plan->precision = key.precision;
-    plan->mode = key.mode;
-    plan->head = make_head_program(model.weights, plan->required_weight_names,
-                                   model.device, key.precision, width, height);
-    const std::array<std::uint32_t, 5> scales{16, 8, 4, 2, 1};
-    for (std::uint32_t block = 0; block < plan->blocks.size(); ++block) {
-        plan->blocks[block] = make_block_program(model.weights,
-            plan->required_weight_names, model.device, key.precision,
-            width, height, block, scales[block]);
-    }
-    compile_program(plan->head, model.device);
-    for (auto& block : plan->blocks) compile_program(block, model.device);
-
-    std::set<std::string> required(plan->required_weight_names.begin(),
-                                   plan->required_weight_names.end());
-    if (required.size() != model.weights.size()) {
-        throw std::runtime_error("RIFE checkpoint tensor set does not match the v4.26 inference architecture");
-    }
-    for (const auto& [name, tensor] : model.weights) {
-        (void)tensor;
-        if (!required.contains(name)) throw std::runtime_error("unexpected RIFE checkpoint tensor: " + name);
-    }
-    return plan;
-}
-
-id<MTLBuffer> allocate_model_buffer(id<MTLDevice> device, std::size_t pixels,
-                                    std::size_t channels, Precision precision) {
-    const std::size_t element_size = precision == Precision::f16 ? sizeof(__fp16) : sizeof(float);
-    if (pixels > std::numeric_limits<std::size_t>::max() / channels / element_size) {
-        throw std::runtime_error("RIFE scratch buffer size overflow");
-    }
-    return make_private_buffer(device, pixels * channels * element_size);
-}
-
-std::size_t scratch_set_size_bytes(std::uint32_t width, std::uint32_t height,
-                                   Precision precision) {
-    const std::size_t element_size = precision == Precision::f16 ? sizeof(__fp16) : sizeof(float);
-    if (width == 0 || height == 0 ||
-        static_cast<std::size_t>(width) > std::numeric_limits<std::size_t>::max() / height) {
-        throw std::runtime_error("invalid or overflowing RIFE scratch resolution");
-    }
-    const std::size_t pixels = static_cast<std::size_t>(width) * height;
-    if (pixels > std::numeric_limits<std::size_t>::max() /
-        kScratchScalarsPerPixel / element_size) {
-        throw std::runtime_error("RIFE scratch buffer size overflow");
-    }
-    return pixels * kScratchScalarsPerPixel * element_size;
-}
-
-std::shared_ptr<ScratchSet> make_scratch_set(id<MTLDevice> device,
-                                             const InferencePlan& plan) {
-    const std::size_t pixels = static_cast<std::size_t>(plan.model_width) * plan.model_height;
-    auto scratch = std::make_shared<ScratchSet>();
-    scratch->size_bytes = scratch_set_size_bytes(plan.model_width, plan.model_height,
-                                                 plan.precision);
-    scratch->previous_pixels = allocate_model_buffer(device, pixels, 3, plan.precision);
-    scratch->current_pixels = allocate_model_buffer(device, pixels, 3, plan.precision);
-    scratch->previous_features = allocate_model_buffer(device, pixels, 4, plan.precision);
-    scratch->current_features = allocate_model_buffer(device, pixels, 4, plan.precision);
-    scratch->initial_input = allocate_model_buffer(device, pixels, 15, plan.precision);
-    scratch->recurrent_input = allocate_model_buffer(device, pixels, 24, plan.precision);
-    scratch->network_buffers = {
-        allocate_model_buffer(device, pixels, kModelChannels, plan.precision),
-        allocate_model_buffer(device, pixels, kModelChannels, plan.precision)};
-    scratch->final_output = allocate_model_buffer(device, pixels, 3, plan.precision);
-    scratch->previous_data = tensor_data(scratch->previous_pixels, plan.model_width,
-        plan.model_height, 3, plan.precision);
-    scratch->current_data = tensor_data(scratch->current_pixels, plan.model_width,
-        plan.model_height, 3, plan.precision);
-    scratch->previous_features_data = tensor_data(scratch->previous_features,
-        plan.model_width, plan.model_height, 4, plan.precision);
-    scratch->current_features_data = tensor_data(scratch->current_features,
-        plan.model_width, plan.model_height, 4, plan.precision);
-    scratch->initial_input_data = tensor_data(scratch->initial_input, plan.model_width,
-        plan.model_height, 15, plan.precision);
-    scratch->recurrent_input_data = tensor_data(scratch->recurrent_input, plan.model_width,
-        plan.model_height, 24, plan.precision);
-    for (std::size_t index = 0; index < scratch->network_data.size(); ++index) {
-        scratch->network_data[index] = tensor_data(scratch->network_buffers[index],
-            plan.model_width, plan.model_height, kModelChannels, plan.precision);
-    }
-    scratch->final_data = tensor_data(scratch->final_output, plan.model_width,
-        plan.model_height, 3, plan.precision);
-    return scratch;
-}
-
-std::unique_ptr<ScratchLease> acquire_scratch(MetalRifeModel::Impl& model,
-    id<MTLDevice> device, const InferencePlan& plan, const PlanKey& key,
-    std::size_t requested_size_bytes) {
-    std::unique_lock lock(model.mutex);
-    const auto count_sets = [&] {
-        std::size_t count = 0;
-        for (const auto& [unused, sets] : model.scratch_sets) {
-            (void)unused;
-            count += sets.size();
-        }
-        return count;
-    };
-    const auto total_bytes = [&] {
-        std::size_t bytes = 0;
-        for (const auto& [unused, sets] : model.scratch_sets) {
-            (void)unused;
-            for (const auto& set : sets) bytes += set->size_bytes;
-        }
-        return bytes;
-    };
-    const auto find_available = [&]() -> std::shared_ptr<ScratchSet> {
-        auto found = model.scratch_sets.find(key);
-        if (found == model.scratch_sets.end()) return {};
-        for (const auto& candidate : found->second) {
-            if (candidate.use_count() == 1) return candidate;
-        }
-        return {};
-    };
-
-    std::shared_ptr<ScratchSet> scratch = find_available();
-    while (!scratch) {
-        const std::size_t cached_bytes = total_bytes();
-        if (count_sets() < kMaxCachedScratchSets &&
-            cached_bytes <= kMaxCachedScratchBytes - requested_size_bytes) {
-            scratch = make_scratch_set(device, plan);
-            model.scratch_sets[key].push_back(scratch);
-            break;
-        }
-        // Reuse the bounded cache for a new shape when a prior shape has no
-        // live invocations. Active sets remain owned by their invocation until
-        // its final command buffer completion handler releases it.
-        bool removed_idle_set = false;
-        for (auto entry = model.scratch_sets.begin(); entry != model.scratch_sets.end(); ++entry) {
-            if (entry->first.model_width == key.model_width &&
-                entry->first.model_height == key.model_height &&
-                entry->first.mode == key.mode && entry->first.precision == key.precision) {
-                continue;
-            }
-            auto& sets = entry->second;
-            auto idle = std::find_if(sets.begin(), sets.end(),
-                [](const auto& candidate) { return candidate.use_count() == 1; });
-            if (idle != sets.end()) {
-                sets.erase(idle);
-                if (sets.empty()) model.scratch_sets.erase(entry);
-                removed_idle_set = true;
-                break;
-            }
-        }
-        if (removed_idle_set) continue;
-        model.scratch_available.wait(lock);
-        scratch = find_available();
-    }
-
-    auto lease = std::make_unique<ScratchLease>();
-    lease->scratch = std::move(scratch);
-    auto* pool_mutex = &model.mutex;
-    auto* availability_condition = &model.scratch_available;
-    lease->notify_available = [pool_mutex, availability_condition] {
-        std::lock_guard pool_lock(*pool_mutex);
-        availability_condition->notify_one();
-    };
-    return lease;
-}
-
-} // namespace
-
-Result<void> MetalRifeModel::validate_dimensions(
-    std::uint32_t width, std::uint32_t height, RifeMode mode) {
+Result<void> MetalRifeModel::validate_dimensions(std::uint32_t width, std::uint32_t height, RifeMode mode) {
     if (width == 0 || height == 0 || width > kMaxDimension || height > kMaxDimension) {
         return std::unexpected(Error{ErrorCode::unsupported_format,
             "RIFE requires matching, non-empty texture dimensions within the supported limit"});
     }
     const Precision precision = mode == RifeMode::balanced ? Precision::f16 : Precision::f32;
-    const auto model_width = align_up(width, kPadMultiple);
-    const auto model_height = align_up(height, kPadMultiple);
-    const auto scratch_size_bytes = scratch_set_size_bytes(
-        model_width, model_height, precision);
-    if (scratch_size_bytes > kMaxScratchSetBytes) {
+    const auto bytes = scratch_set_size_bytes(align_up(width, kPadMultiple), align_up(height, kPadMultiple), precision);
+    if (bytes > kMaxScratchSetBytes) {
         return std::unexpected(Error{ErrorCode::allocation_failure,
-            "RIFE padded resolution requires " +
-                std::to_string(scratch_size_bytes / (1024ULL * 1024ULL)) +
-                " MiB of scratch buffers, above the 1280 MiB per-request limit"});
+            "RIFE padded resolution requires " + std::to_string(bytes / (1024ULL * 1024ULL)) +
+            " MiB of scratch buffers, above the 1280 MiB per-request limit"});
     }
     return {};
 }
@@ -1022,141 +670,127 @@ MPSCommandBuffer* MetalRifeModel::encode(
     RifeMode mode, bool input_is_linear, bool output_is_linear,
     std::shared_ptr<MetalRifeInvocation>& retained, std::string& error) {
     retained.reset();
-    MPSCommandBuffer* graph_command_buffer = nil;
+    MPSCommandBuffer* graph_cb = nil;
     try {
         if (command_buffer == nil || previous == nil || current == nil || output == nil) {
             throw std::runtime_error("RIFE encode requires a command buffer and three textures");
         }
+        const auto w = static_cast<std::uint32_t>(previous.width);
+        const auto h = static_cast<std::uint32_t>(previous.height);
         if (previous.width != current.width || previous.height != current.height ||
-            output.width != previous.width || output.height != previous.height ||
-            previous.width == 0 || previous.height == 0 ||
-            previous.width > kMaxDimension || previous.height > kMaxDimension) {
+            output.width != previous.width || output.height != previous.height) {
             throw std::runtime_error("RIFE requires matching, non-empty texture dimensions");
         }
         if (!std::isfinite(interpolation) || interpolation < 0.0F || interpolation > 1.0F) {
             throw std::runtime_error("RIFE interpolation fraction must be finite and in [0, 1]");
         }
-
-        auto dimensions_valid = validate_dimensions(
-            static_cast<std::uint32_t>(previous.width),
-            static_cast<std::uint32_t>(previous.height), mode);
-        if (!dimensions_valid) {
-            throw std::runtime_error(dimensions_valid.error().message);
-        }
+        if (auto v = validate_dimensions(w, h, mode); !v) throw std::runtime_error(v.error().message);
 
         const Precision precision = mode == RifeMode::balanced ? Precision::f16 : Precision::f32;
-        const std::uint32_t valid_model_width = static_cast<std::uint32_t>(previous.width);
-        const std::uint32_t valid_model_height = static_cast<std::uint32_t>(previous.height);
-        const std::uint32_t model_width = align_up(valid_model_width, kPadMultiple);
-        const std::uint32_t model_height = align_up(valid_model_height, kPadMultiple);
-        const std::size_t scratch_size_bytes = scratch_set_size_bytes(
-            model_width, model_height, precision);
-        const PlanKey key{model_width, model_height, mode, precision};
+        const std::uint32_t mw = align_up(w, kPadMultiple), mh = align_up(h, kPadMultiple);
+        const PlanKey key{mw, mh, mode, precision};
+
         std::shared_ptr<InferencePlan> plan;
+        const PipelineSet* gpu_pipelines = nullptr;
         {
             std::lock_guard lock(impl_->mutex);
-            auto found = impl_->plans.find(key);
-            if (found == impl_->plans.end()) {
+            if (auto pit = impl_->pipelines.find(precision); pit != impl_->pipelines.end()) {
+                gpu_pipelines = &pit->second;
+            } else {
+                gpu_pipelines = &impl_->pipelines.emplace(precision,
+                    make_pipelines(impl_->device, impl_->kernel_library, precision)).first->second;
+            }
+            if (auto it = impl_->plans.find(key); it != impl_->plans.end()) {
+                plan = it->second;
+            } else {
                 plan = make_plan(*impl_, key);
                 if (impl_->plans.size() >= kMaxCachedPlans) {
                     const PlanKey evicted = impl_->plan_order.front();
                     impl_->plans.erase(evicted);
-                    auto scratch_entry = impl_->scratch_sets.find(evicted);
-                    if (scratch_entry != impl_->scratch_sets.end()) {
-                        auto& sets = scratch_entry->second;
-                        std::erase_if(sets, [](const auto& candidate) {
-                            return candidate.use_count() == 1;
-                        });
-                        if (sets.empty()) impl_->scratch_sets.erase(scratch_entry);
+                    if (auto sit = impl_->scratch_sets.find(evicted); sit != impl_->scratch_sets.end()) {
+                        std::erase_if(sit->second, [](const auto& s) { return !s->in_use; });
+                        if (sit->second.empty()) impl_->scratch_sets.erase(sit);
                     }
                     impl_->plan_order.pop_front();
                 }
                 impl_->plans.emplace(key, plan);
                 impl_->plan_order.push_back(key);
-            } else {
-                plan = found->second;
             }
         }
 
-        auto scratch_lease = acquire_scratch(*impl_, impl_->device, *plan, key,
-                                             scratch_size_bytes);
+        auto scratch_lease = acquire_scratch(impl_, *plan, key, scratch_set_size_bytes(mw, mh, precision));
         ScratchSet& scratch = *scratch_lease->scratch;
-        NSMutableArray* held = [NSMutableArray array];
-
-        graph_command_buffer = [MPSCommandBuffer commandBufferWithCommandBuffer:command_buffer];
-        if (graph_command_buffer == nil) {
-            throw std::runtime_error("MPS could not wrap the RIFE command buffer");
-        }
+        graph_cb = [MPSCommandBuffer commandBufferWithCommandBuffer:command_buffer];
+        if (graph_cb == nil) throw std::runtime_error("MPS could not wrap the RIFE command buffer");
 
         auto invocation = std::make_shared<MetalRifeInvocation>();
         invocation->impl_ = std::make_unique<MetalRifeInvocation::Impl>();
-        invocation->impl_->model = shared_from_this();
         invocation->impl_->plan = plan;
         invocation->impl_->scratch_lease = std::move(scratch_lease);
-        [held addObjectsFromArray:@[previous, current, output, plan->head.graph,
-                                    plan->head.executable]];
-        for (auto& block : plan->blocks) {
-            [held addObject:block.graph];
-            [held addObject:block.executable];
-        }
-        invocation->impl_->retained_objects = held;
         retained = invocation;
 
-        const auto& gpu_pipelines = impl_->pipelines.at(precision);
-        encode_texture_preprocess(graph_command_buffer, gpu_pipelines.preprocess,
-            previous, scratch.previous_pixels, static_cast<std::uint32_t>(previous.width),
-            static_cast<std::uint32_t>(previous.height), valid_model_width,
-            valid_model_height, plan->model_width, plan->model_height, input_is_linear);
-        encode_texture_preprocess(graph_command_buffer, gpu_pipelines.preprocess,
-            current, scratch.current_pixels, static_cast<std::uint32_t>(current.width),
-            static_cast<std::uint32_t>(current.height), valid_model_width,
-            valid_model_height, plan->model_width, plan->model_height, input_is_linear);
+        encode_compute(graph_cb, "the RIFE preprocessing encoder", [&](id<MTLComputeCommandEncoder> enc) {
+            const PreprocessParameters params{w, h, mw, mh, w, h, input_is_linear ? 1U : 0U};
+            [enc setBytes:&params length:sizeof(params) atIndex:1];
+            [enc setTexture:previous atIndex:0];
+            [enc setBuffer:scratch.previous_pixels offset:0 atIndex:0];
+            dispatch_2d(enc, gpu_pipelines->preprocess, mw, mh);
+            [enc setTexture:current atIndex:0];
+            [enc setBuffer:scratch.current_pixels offset:0 atIndex:0];
+            dispatch_2d(enc, gpu_pipelines->preprocess, mw, mh);
+        });
 
-        encode_graph(plan->head, graph_command_buffer,
-                     scratch.previous_data, scratch.previous_features_data);
-        encode_graph(plan->head, graph_command_buffer,
-                     scratch.current_data, scratch.current_features_data);
+        encode_graph(plan->head, graph_cb, scratch.previous_data, scratch.previous_features_data);
+        encode_graph(plan->head, graph_cb, scratch.current_data, scratch.current_features_data);
 
-        encode_pack_initial(graph_command_buffer, gpu_pipelines.initial_pack,
-            scratch.previous_pixels, scratch.current_pixels, scratch.previous_features,
-            scratch.current_features, scratch.initial_input, plan->model_width,
-            plan->model_height, interpolation);
-        encode_graph(plan->blocks[0], graph_command_buffer, scratch.initial_input_data,
-                     scratch.network_data[0]);
+        const PackParameters pack_params{mw, mh, interpolation};
+        encode_compute(graph_cb, "the RIFE input packing encoder", [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:scratch.previous_pixels offset:0 atIndex:0];
+            [enc setBuffer:scratch.current_pixels offset:0 atIndex:1];
+            [enc setBuffer:scratch.previous_features offset:0 atIndex:2];
+            [enc setBuffer:scratch.current_features offset:0 atIndex:3];
+            [enc setBuffer:scratch.pack_buffer offset:0 atIndex:4];
+            [enc setBytes:&pack_params length:sizeof(pack_params) atIndex:5];
+            dispatch_2d(enc, gpu_pipelines->initial_pack, mw, mh);
+        });
+        encode_graph(plan->blocks[0], graph_cb, scratch.initial_input_data, scratch.network_data[0]);
 
-        for (std::uint32_t block = 1; block < 5; ++block) {
-            const std::uint32_t previous_slot = (block - 1) & 1U;
-            const std::uint32_t output_slot = block & 1U;
-            encode_warp_pack(graph_command_buffer, gpu_pipelines.warp_pack,
-                scratch.previous_pixels, scratch.current_pixels, scratch.previous_features,
-                scratch.current_features, scratch.network_buffers[previous_slot],
-                scratch.recurrent_input, plan->model_width,
-                plan->model_height, interpolation);
-            encode_graph(plan->blocks[block], graph_command_buffer,
-                         scratch.recurrent_input_data, scratch.network_data[output_slot],
-                         scratch.network_data[previous_slot]);
+        for (std::uint32_t b = 1; b < 5; ++b) {
+            const std::uint32_t prev_slot = (b - 1) & 1U, out_slot = b & 1U;
+            encode_compute(graph_cb, "the RIFE recurrent packing encoder", [&](id<MTLComputeCommandEncoder> enc) {
+                [enc setBuffer:scratch.previous_pixels offset:0 atIndex:0];
+                [enc setBuffer:scratch.current_pixels offset:0 atIndex:1];
+                [enc setBuffer:scratch.previous_features offset:0 atIndex:2];
+                [enc setBuffer:scratch.current_features offset:0 atIndex:3];
+                [enc setBuffer:scratch.network_buffers[prev_slot] offset:0 atIndex:4];
+                [enc setBuffer:scratch.pack_buffer offset:0 atIndex:5];
+                [enc setBytes:&pack_params length:sizeof(pack_params) atIndex:6];
+                dispatch_2d(enc, gpu_pipelines->warp_pack, mw, mh);
+            });
+            encode_graph(plan->blocks[b], graph_cb, scratch.recurrent_input_data,
+                         scratch.network_data[out_slot], scratch.network_data[prev_slot]);
         }
 
-        // Block four writes slot zero after block three has consumed slot one.
-        encode_final_warp(graph_command_buffer, gpu_pipelines.final_warp,
-            scratch.previous_pixels, scratch.current_pixels, scratch.network_buffers[0],
-            scratch.final_output,
-            plan->model_width, plan->model_height, interpolation);
-        encode_postprocess(graph_command_buffer, gpu_pipelines.postprocess,
-            previous, current, output, scratch.final_output,
-            static_cast<std::uint32_t>(previous.width),
-            static_cast<std::uint32_t>(previous.height), plan->model_width,
-            plan->model_height, valid_model_width, valid_model_height,
-            interpolation, output_is_linear);
+        encode_compute(graph_cb, "the RIFE output encoder", [&](id<MTLComputeCommandEncoder> enc) {
+            const FinishParameters finish_params{w, h, mw, mh, interpolation, output_is_linear ? 1U : 0U};
+            [enc setTexture:previous atIndex:0];
+            [enc setTexture:current atIndex:1];
+            [enc setTexture:output atIndex:2];
+            [enc setBuffer:scratch.previous_pixels offset:0 atIndex:0];
+            [enc setBuffer:scratch.current_pixels offset:0 atIndex:1];
+            [enc setBuffer:scratch.network_buffers[0] offset:0 atIndex:2];
+            [enc setBytes:&finish_params length:sizeof(finish_params) atIndex:3];
+            dispatch_2d(enc, gpu_pipelines->warp_and_postprocess, w, h);
+        });
 
         error.clear();
-        return graph_command_buffer;
-    } catch (const std::exception& exception) {
-        error = exception.what();
+        return graph_cb;
+    } catch (const std::exception& e) {
+        error = e.what();
     } catch (...) {
         error = "unknown error encoding RIFE inference";
     }
-    return retained ? graph_command_buffer : nil;
+    return retained ? graph_cb : nil;
 }
 
 } // namespace framegen::metal::detail

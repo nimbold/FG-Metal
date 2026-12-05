@@ -30,10 +30,20 @@ target_include_directories(framegen_metal PRIVATE
 # Compile the model's purpose-built Metal kernels from a source literal at
 # runtime. The generated header keeps the kernels inside the static library,
 # so the standalone host and consumers do not depend on a loose shader file.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/rife_model.metal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/postprocess.metal"
+)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rife_model.metal" FRAMEGEN_RIFE_METAL_SOURCE)
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/rife_model_shader.hpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/rife_model_shader.hpp"
+    @ONLY
+)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/postprocess.metal" FRAMEGEN_POSTPROCESS_METAL_SOURCE)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/postprocess_shader.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/postprocess_shader.hpp"
     @ONLY
 )
 target_compile_options(framegen_metal PRIVATE

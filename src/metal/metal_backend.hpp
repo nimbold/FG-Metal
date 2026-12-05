@@ -9,13 +9,13 @@
 #include "framegen/backend.hpp"
 #include "../quality/temporal_quality_controller.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string_view>
-#include <array>
 
 namespace framegen::metal::detail {
 
@@ -45,27 +45,31 @@ private:
     const void* resource_identity_{};
 };
 
+struct AutomaticHudState final {
+    std::array<std::shared_ptr<MetalTextureResource>, 3> mask_history;
+    std::uint32_t width{};
+    std::uint32_t height{};
+    TextureDescriptor pair_descriptor{};
+    FrameColorMetadata pair_prev_color{};
+    FrameColorMetadata pair_curr_color{};
+    std::uint32_t history_index{};
+    bool history_valid{};
+    bool pair_has_prior_history{};
+    std::uint64_t pair_clock_domain{};
+    std::uint64_t pair_prev_seq{};
+    std::uint64_t pair_curr_seq{};
+    std::int64_t pair_prev_ts_ns{unknown_timestamp_ns};
+    std::int64_t pair_curr_ts_ns{unknown_timestamp_ns};
+    float pair_engagement_alpha{1.0F};
+    float pair_release_alpha{1.0F};
+};
+
 class MetalBackendStreamState final : public BackendStreamState {
 public:
     std::uint64_t device_id{};
     std::shared_ptr<const std::uint8_t> backend_identity;
     std::mutex automatic_history_mutex;
-    std::array<std::shared_ptr<MetalTextureResource>, 3> automatic_mask_history;
-    std::uint32_t automatic_mask_width{};
-    std::uint32_t automatic_mask_height{};
-    TextureDescriptor automatic_mask_pair_descriptor{};
-    FrameColorMetadata automatic_mask_pair_previous_color_metadata{};
-    FrameColorMetadata automatic_mask_pair_current_color_metadata{};
-    std::uint32_t automatic_mask_history_index{};
-    bool automatic_mask_history_valid{};
-    bool automatic_mask_pair_has_prior_history{};
-    std::uint64_t automatic_mask_pair_clock_domain{};
-    std::uint64_t automatic_mask_pair_previous_sequence{};
-    std::uint64_t automatic_mask_pair_current_sequence{};
-    std::int64_t automatic_mask_pair_previous_timestamp_ns{unknown_timestamp_ns};
-    std::int64_t automatic_mask_pair_current_timestamp_ns{unknown_timestamp_ns};
-    float automatic_mask_pair_engagement_alpha{1.0F};
-    float automatic_mask_pair_release_alpha{1.0F};
+    AutomaticHudState hud;
     HudMode last_hud_mode{HudMode::no_hud_knowledge};
 
     quality::TemporalQualityController temporal_controller;
@@ -78,9 +82,17 @@ public:
     __strong id<MTLBuffer> temporal_history_valid_buffer;
     __strong id<MTLBuffer> temporal_cut_tile_buffer;
     __strong id<MTLBuffer> temporal_cut_summary_buffer;
+    __strong id<MTLBuffer> dummy_cut_buffer;
     std::uint32_t temporal_cut_group_count_x{};
     std::uint32_t temporal_cut_group_count_y{};
-    std::atomic<bool> temporal_async_reset_requested{};
+    bool temporal_history_initialized{};
+    std::atomic<std::uint64_t> temporal_async_reset_epoch{0};
+    std::uint64_t temporal_handled_reset_epoch{0};
+
+    __strong id<MTLTexture> pooled_rife_scene;
+    __strong id<MTLTexture> pooled_temporal_scene;
+    std::uint32_t pooled_scene_width{};
+    std::uint32_t pooled_scene_height{};
 };
 
 class MetalBackend final : public FrameGenerationBackend {
@@ -100,11 +112,8 @@ public:
     [[nodiscard]] std::string_view backend_id() const noexcept override;
     [[nodiscard]] std::uint64_t device_id() const noexcept override;
     [[nodiscard]] id<MTLDevice> native_device() const noexcept;
-    [[nodiscard]] std::shared_ptr<BackendStreamState>
-    create_stream_state() override;
-
-    [[nodiscard]] Result<GeneratedFrame> submit(
-        const FrameSubmission& submission) override;
+    [[nodiscard]] std::shared_ptr<BackendStreamState> create_stream_state() override;
+    [[nodiscard]] Result<GeneratedFrame> submit(const FrameSubmission& submission) override;
 
 private:
     __strong id<MTLDevice> device_;

@@ -1,0 +1,9 @@
+#pragma once
+
+namespace framegen::metal::detail {
+
+inline constexpr char kPostprocessMetalShaderSource[] = R"FGPOST(
+@FRAMEGEN_POSTPROCESS_METAL_SOURCE@
+)FGPOST";
+
+} // namespace framegen::metal::detail

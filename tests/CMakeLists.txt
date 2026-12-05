@@ -61,6 +61,20 @@ set_target_properties(framegen-c-api-header-smoke PROPERTIES
 )
 add_test(NAME framegen-c-api-header-smoke COMMAND framegen-c-api-header-smoke)
 
+add_executable(framegen-property-and-model-tests
+    property_and_model_tests.cpp
+)
+target_link_libraries(framegen-property-and-model-tests PRIVATE framegen::core)
+target_include_directories(framegen-property-and-model-tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src/core
+    ${PROJECT_SOURCE_DIR}/src/quality
+)
+target_compile_features(framegen-property-and-model-tests PRIVATE cxx_std_23)
+if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+    target_compile_options(framegen-property-and-model-tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME framegen-property-and-model-tests COMMAND framegen-property-and-model-tests)
+
 if(TARGET framegen::metal)
     add_executable(framegen-metal-c-api-tests
         metal_c_api_tests.mm

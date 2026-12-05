@@ -75,7 +75,7 @@ public:
 
 private:
     MetalRifeModel();
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace framegen::metal::detail

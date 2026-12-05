@@ -183,7 +183,7 @@ private:
     [[nodiscard]] std::int64_t output_latency_locked(std::int64_t source_period_ns) const;
     [[nodiscard]] std::uint32_t queue_depth_locked() const noexcept;
     [[nodiscard]] std::uint32_t queue_capacity_locked() const noexcept;
-    void append_trace_locked(FrameTrace trace);
+    std::size_t append_trace_locked(FrameTrace trace);
     void refresh_queue_peak_locked();
     void mark_missed_locked(GenerationRecord& record, bool count_drop,
                             std::int64_t observed_ns);
@@ -191,7 +191,9 @@ private:
                                       std::int64_t now_ns);
     void update_display_generation_locked(const DisplayOpportunity& opportunity);
     [[nodiscard]] FrameTrace* find_trace_by_request_locked(
-        std::uint64_t request_id) noexcept;
+        std::uint64_t request_id, std::size_t* out_slot = nullptr) noexcept;
+    [[nodiscard]] FrameTrace* find_trace_by_decision_locked(
+        std::uint64_t decision_id) noexcept;
     [[nodiscard]] FrameTrace trace_for_generation_locked(
         const GenerationRecord& record, const PresentationDecision& decision) const;
     [[nodiscard]] bool remember_terminal_decision_locked(
@@ -236,8 +238,13 @@ private:
     std::int64_t last_generated_ready_ns_{std::numeric_limits<std::int64_t>::min()};
     std::int64_t last_target_presentation_ns_{std::numeric_limits<std::int64_t>::min()};
     std::int64_t last_actual_presentation_ns_{std::numeric_limits<std::int64_t>::min()};
-    std::deque<FrameTrace> traces_;
-    std::deque<std::int64_t> added_latencies_;
+    std::vector<FrameTrace> traces_;
+    std::size_t trace_head_{};
+    std::size_t trace_count_{};
+    std::vector<std::size_t> request_trace_slots_;
+    std::vector<std::size_t> decision_trace_slots_;
+    std::vector<std::int64_t> added_latencies_;
+    std::size_t latency_head_{};
     std::vector<std::uint64_t> terminal_decisions_;
 };
 

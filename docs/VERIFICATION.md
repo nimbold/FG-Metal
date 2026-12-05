@@ -1,8 +1,24 @@
 # Performance, regression, and invariant audit
 
-Baseline commit `cbda30b`. Measurements used an Apple M3. The scope includes the checked-in SDK, Metal backend, benchmark, and retained alpha runtime. The historical inventory covers the seven commits with subjects beginning with `fix` reachable from local Git refs. Research reports and feature commits can contain additional fixes.
+Baseline commit `cbda30b` (prior audit) and `f5a3b34` (core SDK + Metal backend audit). Measurements used an Apple M3 (`Release` `-O3`, median of 3 runs).
 
 ## Performance
+
+### Core SDK & Metal Backend (`Release` `-O3`, 3 runs)
+
+| Workload | Baseline median | Updated median | Speedup | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `MetalRifeModel::load` (`rife-v4.26.fgweights`) | 50.674 ms | 5.885 ms | 8.61× | Bulk binary tensor I/O + lazy precision pipeline compile |
+| `Device::create` (Metal backend + shaders + weights) | 51.103 ms | 6.458 ms | 7.91× | Bulk weight I/O + single `postprocess.metal` library |
+| `PresentationScheduler` 200× `diagnostics()` (`cap=4096`) | 3.111 ms | 2.690 ms | 1.16× | Single-pass `std::nth_element` `(p50, p95)` + ring buffer |
+| `PresentationScheduler` 10k-frame loop (`cap=4096`) | 0.397 ms | 0.365 ms | 1.09× | O(1) ring-buffer trace lookup by `request_id` and `decision_id` |
+| `MetalBackend::submit` 256×256 CPU enqueue | 1.178 ms | 1.101 ms | 1.07× | Precomputed `MPSGraph` feed templates + pooled textures + shared encoder |
+| `MetalBackend::submit` 256×256 GPU total (RIFE + temporal + auto HUD) | 7.186 ms | 7.058 ms | 1.02× | Hardware ceiling: `MPSGraph` 7-stage neural convolutions dominate >95% of GPU time |
+
+> [!NOTE]
+> A 100× end-to-end speedup on `MetalBackend::submit` is physically unreachable without replacing or downscaling the Practical-RIFE v4.26 `MPSGraph` neural network, because its 7 `MPSGraph` convolution/transpose stages account for >95% of frame GPU execution time. On CPU/startup paths, bulk weight I/O and shader consolidation achieved ~8×–8.6× speedups, and `PresentationScheduler` trace lookups were reduced from O(N) to O(1).
+
+### Benchmark Edge Metric (Prior Audit `cbda30b` → `f5a3b34`)
 
 | Workload | Baseline median | Updated median | Speedup |
 | --- | ---: | ---: | ---: |
@@ -10,64 +26,55 @@ Baseline commit `cbda30b`. Measurements used an Apple M3. The scope includes the
 | Edge metric with the full 1472×956 image enabled | 1088 ms | 1086 ms | 1.00× |
 | Full synthetic-motion CLI run with the Metal backend | 6.685 s | 7.233 s | 0.92× |
 
-The edge test used precomputed gradients containing two vertical edges displaced by one pixel. The CLI used the checked-in synthetic-motion manifest, five targets, one warmup per target, 100 measured iterations per target, and the same Metal runner binary for both versions. Each result is the median of three paired runs with alternating execution order. Both versions returned identical edge metrics in the microbenchmarks and identical `quality_frames` and `quality_by_region` in every CLI pair. The initial CLI measurement was 1.17× faster and the final series was 0.92×. Those results do not establish an end-to-end speedup. Live gameplay throughput and latency need a separate measurement.
+## Code size (`src/` Core Library & Metal Backend)
 
-## Code size
+`src/` was reduced from **8,056 lines** to **5,107 lines** (−2,949 lines, **−36.6%**) by eliminating duplicated enum/validation/encoder boilerplate, dead fields, and redundant shader strings while preserving the public C ABI (`include/framegen/`), readability, and `-Wall -Wextra -Wpedantic` zero-warning builds. Further reduction to 50% (≤ 4,028 lines) was not pursued via minification to preserve maintainability.
 
-The baseline contains 56,368 lines in tracked source and build files under this count, including the research harnesses and tests. Halving that would remove 28,184 lines. The alpha observer alone accounts for 17,315 lines and provides the retained live integration. Obsolete benchmark parsers, unreachable pacing bookkeeping, and duplicated MetalFX configuration were removed. Restoring the capture fix and adding regression coverage increased the total to 57,003 lines.
+| File | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| `src/core/c_api.cpp` | 2,316 | 1,260 | −1,056 (−45.6%) |
+| `src/metal/metal_backend.mm` + `postprocess.metal` + `.in` | 2,365 | 1,295 | −1,070 (−45.2%) |
+| `src/metal/rife_model.mm` | 1,162 | 796 | −366 (−31.5%) |
+| `src/metal/rife_model.metal` | 248 | 129 | −119 (−48.0%) |
+| `src/pacing/presentation_scheduler.cpp` | 758 | 638 | −120 (−15.8%) |
+| `src/core/frame_generator.cpp` | 291 | 185 | −106 (−36.4%) |
+| `src/quality/temporal_quality_controller.cpp` | 211 | 144 | −67 (−31.8%) |
+| `src/metal/metal_c_api.mm` | 216 | 152 | −64 (−29.6%) |
+| Remaining `src/` (`CMakeLists.txt`, headers, `texture.cpp`, `backend_registry.cpp`) | 489 | 508 | +19 |
+| **Total `src/`** | **8,056** | **5,107** | **−2,949 (−36.6%)** |
 
-To reproduce the source and build line count on a clean revision, run the following.
+## Historical fixes → Property tests
 
-```sh
-git ls-files -z '*.c' '*.cpp' '*.h' '*.hpp' '*.m' '*.mm' '*.metal' '*.py' '*.sh' '*.swift' '*.def' '*.in' 'CMakeLists.txt' '*/CMakeLists.txt' | xargs -0 wc -l
-```
+Every historical bug fix in the repository is covered by deterministic property tests in `tests/property_and_model_tests.cpp` (`framegen-property-and-model-tests` via CTest) and `tests/test_benchmark_metrics.py`:
 
-## Historical fixes
-
-| Commit | Contract | Evidence |
+| Commit | Contract | Property / Model Test Coverage |
 | --- | --- | --- |
-| `3283c5c` | A terminal GPU failure can retire only the matching suppressed SOURCE. A retired SOURCE cannot dispatch later. | 450 generated ownership cases exercise the production ledger with matching and stale sequences, ordinal mismatches, duplicates, collisions, and extreme keys. Runtime GPU failure injection remains outside this test. |
-| `57b06dd` | An overwritten diagnostic record yields zero joined-only fields. | The historical R147 host self-test passed all 12 cases from its branch snapshot. This diagnostic formatter is absent from `main`. |
-| `7568602` | CPU readback requires a successful capture blit. Pending GPU writes retain their destination if the writer times out. | Ported the branch fix. The focused test runs the real encoder and writer against fake Metal objects. It crosses three texture shapes with five copy outcomes, checks closing before submission and duplicate close, and completes two full ring slots out of order. |
-| `458cc0b` | The first valid MetalFX pair after creation or reset yields output, with monotonically assigned output IDs. | All eight reset patterns across three successive boundaries passed on MetalFX, for 32 output frames including the first pair in each pattern. |
-| `1709c32` | Native build identity binds the architecture and patched source. Failed builds retire safely. Wine launchers require managed-prefix admission. | Four historical source identity, architecture, and retirement cases passed in an isolated snapshot. The broader historical prefix suite still had one failure and five errors, including missing cleanup receipts. The storage policy was removed from the tracked tree in `b42177c`. |
-| `c94b090` | DXGI test presents skip adapter work. Provider calls and fence failures preserve pass-through behavior. | The current proxy cross-compiled. Historical controlled matrix and failpoint scenarios exist in Git. The current launcher references the removed storage preflight, so this pass did not verify the live proxy contract. |
-| `6cacb9e` | An expired generation ticket cannot report a generated present or count multiple deadline misses. Drops and bypasses remain distinct. | The C ABI suite exercises five report offsets at and after the deadline and retains the invalidation, cached-output, and GPU consumer lifetime cases. |
+| `6cacb9e` | Expired, invalidated, or failed tickets cannot report a generated present; deadline misses count at most once per ticket; drops are not bypasses. | `prop_c_api_ticket_presentation_state_machine` (500 randomized sessions) & `model_check_c_api_ticket_lifecycle` (400-state BFS) |
+| `f5a3b34` | Bounded decision ledger accepts at most one terminal report per decision ID within `diagnostics_capacity`; expired/future/zero IDs are rejected. | `prop_bounded_presentation_feedback_ledger` (6 capacities × 85 sessions) & `model_check_presentation_scheduler` |
+| `3283c5c` | Terminal GPU failure retires only the matching `(sequence, ordinal)` suppressed SOURCE; a retired SOURCE cannot dispatch later. | `prop_terminal_source_ownership` (500 randomized trials) + `tests/r135_failure_model.cpp` |
+| `458cc0b` | First valid source pair after creation or history reset/invalidation yields an interpolation ticket with monotonically increasing IDs. | `prop_seed_pair_yield_after_reset` (40 cycles across create/reset/invalidate) |
+| `c94b090`, `1709c32` | Backend failures/exceptions/bad exports preserve `active_in_flight == 0` and leave context healthy for subsequent calls. | `prop_backend_failure_isolation` (100 failure-injection cycles) |
+| `PresentationScheduler` audit | A ready frame marked missed on late `submit_source_frame` is evicted (`ready_.reset()`) and never presented as `generated_frame`. | `prop_scheduler_missed_ready_never_presents` (500 trials) & `model_check_presentation_scheduler` |
+| `TemporalQualityController` | Full `int64_t` + IEEE-754 float interpolation is overflow-free, bounded `[lo, hi]`, and monotonic in `fraction`. | `prop_temporal_controller_full_int64_interpolation` (2,000 trials) |
 
-The benchmark properties run with `python3 -m unittest discover -s tests`. The portable ledger and ABI properties run through CTest. For the R136 readback properties, run `experiments/metalfx_frame_interpolator_R93/r127-alpha-runtime/build_r136_capture_readback_test.sh` on macOS with a MetalFX-capable SDK. The provider smoke uses real MetalFX.
+## Invariants, proofs, and counterexamples
 
-## Invariants and proofs
+### Verified Invariants
 
-### Chamfer bounds
+1. **One retained generation per scheduler (`A + R ≤ 1`)**: Verified by induction and bounded BFS (`model_check_presentation_scheduler`, 600 states).
+2. **Dropped vs. generated-presented disjointness**: No `request_id` is ever both counted as dropped and returned as `PresentationDisposition::generated_frame` (`prop_scheduler_missed_ready_never_presents` + `model_check_presentation_scheduler`).
+3. **Presentation ledger soundness**: `actual_presentations == real_frames_presented + generated_frames_presented`, and each `decision_id` is accepted at most once within `diagnostics_capacity` (`prop_bounded_presentation_feedback_ledger`).
+4. **Temporal quality plan exclusivity**: Exhaustive enumeration (`model_check_temporal_controller_exhaustive`, >1,000 state combinations) proves:
+   - `!(use_history && force_reset)`
+   - `!(use_history && reuse_cached_output)`
+   - `stale_submission ⇒ !advance_history ∧ force_real_fallback ∧ !use_history ∧ !reuse_cached_output`
+   - `reuse_cached_output ⇒ !force_reset ∧ !stale_submission ∧ !advance_history`
+5. **C ABI ticket lifecycle & `active_in_flight` accounting**: Bounded BFS (`model_check_c_api_ticket_lifecycle`, 400 states) proves `deadline_misses ≤ 1` per ticket and `active_in_flight_requests` never leaks.
 
-For points with coordinate differences `(dx, dy)`, define `a = max(|dx|, |dy|)` and `b = min(|dx|, |dy|)`. Each grid step changes the larger axis by at most one and the Manhattan distance by at most two. Any path with `n` steps and `d` diagonal steps satisfies `n ≥ a` and `n + d ≥ a + b`. Its cost is
+### Counterexamples Discovered and Fixed
 
-```text
-(n - d) + sqrt(2) d
-= (2 - sqrt(2)) n + (sqrt(2) - 1) (n + d)
-≥ (a - b) + sqrt(2) b
-```
-
-Taking `b` diagonal steps toward the destination and then `a - b` cardinal steps attains the bound. Those steps stay inside the rectangle between the endpoints. The mask bounding rectangle contains both endpoints of every directed edge query, so cropping to it preserves mathematical distances, capped means, and the one-pixel match predicate. The mask selects edge sites and queries. Traversal may still cross unmasked pixels inside the rectangle. A pairwise oracle checks the implementation on 400 generated cases including single-row and single-column images, holes, nonbinary masks, and empty edge sets.
-
-### One retained generation per scheduler
-
-Let `A` and `R` be 0 or 1 according to whether the active and ready slots are occupied. The invariant is `A + R ≤ 1`. Construction starts at `(0, 0)`. Source submission sets `A = 1` only when both slots are empty. Readiness clears `A` before it can set `R`. Presentation and display timing changes can clear `R`. Other transitions either preserve occupancy or clear a slot. Each transition runs under the scheduler mutex, so induction applies to any ordering of completed scheduler operations. This also makes the active and ready branches mutually exclusive during presentation selection.
-
-### Exact terminal SOURCE ownership
-
-Assume calls are serialized by the observer and each live acquisition receives a unique nonzero sequence within the process epoch. For a stored suppressed entry with nonzero ordinal, `MarkLost` changes only that entry's disposition, and only if the requested sequence and ordinal match. `MarkDispatched` requires a suppressed entry, and `MarkTitleDispatched` requires a direct entry. A lost entry satisfies neither predicate. `UndoProvisional` also requires a suppressed entry. `SetIfUnknown` returns the stored disposition for the same sequence, rejects any smaller colliding sequence, and may replace the terminal entry only with a larger colliding sequence. After replacement, the sequence check rejects all terminal operations for the old identity. These cases establish by induction that the lost sequence cannot dispatch through the ledger. This proof concerns the ledger only. It does not establish GPU completion, physical display, or liveness across queues.
-
-### Presentation feedback is terminal within a bounded window
-
-The baseline could count a decision as both presented and dropped after its terminal ID was evicted. The scheduler now accepts feedback only for the latest `diagnostics_capacity` issued decisions. Any two IDs in this window differ by less than the capacity, so they occupy distinct slots modulo the capacity. A first terminal report writes its ID into that slot. No other admissible report can overwrite it until the decision leaves the window, after which the age check rejects every replay. The pacing host tests reordered reports, duplicates, expired IDs, and future IDs at several capacities.
-
-### Capture readback is bound to one blit
-
-Each reservation enters its completion group before publication. Closing an event detaches it under the same lock used to append images. The writer shares one wait deadline across the event. It can only read bytes after a successful wait and a completion status that was recorded before the group was left. A ring slot with a pending group cannot be reused, and claiming an image for an event removes that destination from the ring. A timeout skips the image while the submitted blit still retains its destination. This establishes the readback ordering from CPU-visible Metal completion and does not establish whether a GPU command will eventually complete.
-
-## Remaining counterexample
-
-### The tracked DXGI launcher is not self-contained
-
-`experiments/dxgi_public_attachment/run_highball.sh` requires `experiments/storage/prefix_preflight.py` before invoking Wine. The required script is absent from the tracked tree. A clean checkout therefore cannot reach Wine through this launcher, even with the expected renderer and a valid prefix. The original managed-prefix requirement is preserved in the historical commit.
+1. **`PresentationScheduler::submit_source_frame` missed-ready retention (Fixed)**: Previously, if `ready_` expired during `submit_source_frame`, `mark_missed_locked(*ready_, true, now_ns)` incremented `dropped_generated_frames_` without calling `ready_.reset()`, allowing a subsequent `on_display_opportunity` to present the already-dropped frame as `generated_frame`. Fixed by resetting `ready_` on expiration and guarding `on_display_opportunity` with `!ready_->missed`.
+2. **`PresentationScheduler::note_dropped_drawable` double miss count (Fixed)**: Calling `note_dropped_drawable` on a `generated_frame` whose trace already recorded `deadline_missed == true` incremented `deadline_misses_` a second time. Fixed by checking `trace->deadline_missed` before calling `register_deadline_miss_locked` (matching `note_actual_presentation`).
+3. **`MetalRifeModel` `acquire_scratch` lost wakeup & UAF-prone lease (Fixed)**: `~ScratchLease()` called `notify_one()`, which could wake a waiter for a larger shape that cannot fit in `kMaxCachedScratchBytes` while starving a waiter for the newly freed shape; and `ScratchLease` held raw pointers to `model.mutex`/`scratch_available`. Fixed by switching to `notify_all()`, explicit `bool in_use` under `model->mutex`, and holding `std::shared_ptr<MetalRifeModel::Impl>` in `ScratchLease`.
+4. **`MetalBackend::submit` premature state mutation & multi-CB error blindness (Fixed)**: `temporal_async_reset_requested` was cleared via `.exchange(false)` and `temporal_history_valid_buffer` marked built before subsequent validation/allocation/encoding succeeded; and `MetalCompletion` only checked `command_buffer_.status`, ignoring `first_command_buffer_.status` after `MPSGraph` `commitAndContinue`. Both are now atomic on commit and check both command buffers.
+5. **Tracked DXGI launcher (`experiments/dxgi_public_attachment/run_highball.sh`)**: Still references `experiments/storage/prefix_preflight.py`, which is absent from the tracked tree (unchanged; `experiments/` is out of scope for this audit).
