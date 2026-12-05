@@ -1,43 +1,79 @@
 # FG-Metal
 
-**GPU-native frame generation research for macOS & Apple silicon — zero screen capture, strictly evidence-gated.**
+**GPU-native frame generation for macOS & Apple silicon — zero screen capture, strictly evidence-gated.**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Apple%20Silicon-lightgrey.svg)](#requirements)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Apple%20Silicon-lightgrey.svg)](#quick-start)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](CMakeLists.txt)
-[![Alpha Status](https://img.shields.io/badge/Alpha-R189%20Internal%20Baseline-orange.svg)](#status-at-a-glance)
+[![Tests](https://img.shields.io/badge/CTest-7%2F7%20Passing-brightgreen.svg)](docs/VERIFICATION.md)
+[![Alpha Status](https://img.shields.io/badge/Alpha-R189%20Internal%20Baseline-orange.svg)](#live-3060-alpha-r189)
 
-FG-Metal pairs a renderer-independent C++23/Metal frame-generation library (`Framegen`) with a supervised internal-alpha MetalFX integration (`R189`) that targets 2× 30→60 fps interpolation inside a running game on Apple silicon. `R189` is a supervised internal engineering prototype—not yet a general-purpose everyday action-game enhancement due to moving-foreground ghosting. Every claim in this repo traces to a falsifiable measurement; failed experiments are published alongside passes.
+FG-Metal turns 30 fps game/app frames into smoother ~60 fps output directly on Apple silicon GPUs.
+It combines a reusable **C++23 / Metal SDK** with a supervised **MetalFX live prototype (`R189`)**.
 
 > [!IMPORTANT]
-> **Experimental research project — not a drop-in mod.**
-> The supervised internal alpha (`R189`) is narrowly scoped to one title (Elden Ring, offline), one translation stack (Highball / D3DMetal), and one host class (Apple M3, 60 Hz display, 2× 30→60 fps target). There is **no** general adapter for arbitrary games, 60→120 Hz is not attempted, and external alpha testing is currently held (`HOLD_FOR_FREEZE_ROOT_CAUSE`).
+> **Not a drop-in mod for arbitrary games.**
+> The `R189` live prototype is scoped to one title (Elden Ring, offline), one translation stack (Highball / D3DMetal), and Apple M3 at 60 Hz.
+> External alpha testing is currently held (`HOLD_FOR_FREEZE_ROOT_CAUSE`).
 
 ---
 
-## Contents
+## What is FG-Metal?
 
-- [Status at a Glance](#status-at-a-glance)
-- [Quick Start](#quick-start)
-- [Architecture](#architecture)
-- [Supervised Internal Alpha (`R189`) & Base-M3 Alpha-1 Deferral (`R193–R208`)](#supervised-internal-alpha-r189--base-m3-alpha-1-deferral-r193r208)
-- [Repository Layout](#repository-layout)
-- [Documentation](#documentation)
-- [Project Boundaries & License](#project-boundaries--license)
+- **Zero Screen Capture:** Apps hand over GPU textures directly — no desktop recording or CPU pixel readbacks.
+- **Safety-First Pacing:** If a generated frame misses its display deadline, the scheduler automatically falls back to the real frame.
+- **HUD Protection:** Supports explicit UI-layer compositing and automatic screen-space HUD masking ([docs/HUD_PRESERVATION.md](docs/HUD_PRESERVATION.md)).
+- **Evidence-Gated:** Every performance and quality claim is backed by falsifiable measurements and formal property/model checks ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
+
+```mermaid
+flowchart LR
+    App["Game / Renderer"] -->|"GPU Textures (Zero Readback)"| ABI["C ABI & C++ SPI"]
+    ABI --> Sched["Presentation Scheduler"]
+    Sched -->|"On-Time"| Metal["Metal Backend (RIFE / MetalFX)"]
+    Sched -->|"Late Fallback"| Disp["Display (CAMetalLayer)"]
+    Metal -->|"HUD + Quality Policy"| Disp
+```
 
 ---
 
 ## Status at a Glance
 
-| Track / Capability | Status | Key Evidence |
+| Track | Status | Key Evidence |
 | --- | --- | --- |
-| **Core Library & C ABI** (`src/`, `include/framegen/`) | **Implemented & Tested** | `ctest` (6/6), [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **Metal RIFE v4.26 Backend** (`src/metal/`) | **Offline / Synthetic Only** | [TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) |
-| **Live 30→60 Alpha (`R189`)** (`experiments/.../r127-alpha-runtime/`) | **Supervised Internal Engineering Prototype** (`1440` recommended in-game res: `14,914/14,914/0` `SOURCE`, `24.86` avg `SOURCE`/s, `0.256%` misses, `0.559%` `droppedInternal`, unanimous `PREFER_FG_ON`) | [DECISIONS.md](DECISIONS.md) (D-019–D-023) |
-| **External Alpha Test Gate** | **HELD (`HOLD_FOR_FREEZE_ROOT_CAUSE`)** (requires root-cause fix + validation OR bounded mitigation + reviewed risk acceptance) | [DECISIONS.md](DECISIONS.md) (D-022), [TASKS.md](TASKS.md) |
-| **Base-M3 Alternative Backends (`R193–R212`)** | **Deferred for Alpha-1 on `R189`** (`R208` `<= 1280×720` `REJECTED`; `R212` `1472×960` `ROUTE_B_FULLRES_VT_QUALITY_REJECTED`) | [DECISIONS.md](DECISIONS.md) (D-021–D-022) |
-| **DXMT / DXVK-MacOS Feasibility** | **Stopped / Not Ready** (DXMT `Step 10B.6.1 STOP`; DXVK `Step 11E NOT READY`) | [ROADMAP.md](ROADMAP.md), [Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md) |
-| **60→120 Hz & Arbitrary-Game Adapter** | **Not Attempted** | [R117](docs/reports/r117-lookahead-2x-feasibility.md), [TASKS.md](TASKS.md) |
+| **Core SDK & C ABI** (`src/`, `include/`) | **Verified** | `7/7` CTest (incl. property tests & BFS model checkers), `45/45` Python metric tests, `src/` trimmed **−36.6%** (`8,056 → 5,107` lines) |
+| **Metal RIFE v4.26 Backend** (`src/metal/`) | **Offline / Synthetic** | **8.61×** faster model load (`5.89 ms`), fused warp+postprocess kernel, [docs/TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) |
+| **Live 30→60 Alpha (`R189`)** | **Internal Prototype** | `1440` res: `14,914/14,914/0` `SOURCE`, `0.256%` misses, unanimous `PREFER_FG_ON` ([DECISIONS.md](DECISIONS.md)) |
+| **External Alpha Gate** | **HELD** | `HOLD_FOR_FREEZE_ROOT_CAUSE` — requires root-cause fix or bounded mitigation ([TASKS.md](TASKS.md)) |
+| **Alternative Base-M3 Backends (`R193–R212`)** | **Deferred** | `VTFrameProcessor`, `Vision`, `0.25×` RIFE, & pyramid flow rejected on quality/perf gates |
+| **DXMT / DXVK / 60→120 Hz** | **Stopped / Not Attempted** | DXMT `STOP`; DXVK `11E NOT READY` ([Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md)) |
+
+---
+
+## Performance & Code Size
+
+Recent core SDK and Metal backend optimizations (`Release` `-O3`, Apple M3, median of 3 runs):
+
+```mermaid
+xychart-beta
+    title "Startup & Model Load Latency (ms — lower is better)"
+    x-axis ["RIFE Weight Load", "Metal Device Create"]
+    y-axis "Milliseconds (ms)" 0 --> 55
+    bar [50.7, 51.1]
+    bar [5.9, 6.5]
+```
+
+*Baseline (`f5a3b34`) vs. Current (`main`): `MetalRifeModel::load` **50.67 ms → 5.89 ms (8.61×)**; `Device::create` **51.10 ms → 6.46 ms (7.91×)**.*
+
+```mermaid
+xychart-beta
+    title "Core Library Lines of Code (src/ — lower is better)"
+    x-axis ["c_api.cpp", "metal_backend + shaders", "rife_model", "scheduler", "other core"]
+    y-axis "Lines of Code" 0 --> 2500
+    bar [2316, 2365, 1410, 758, 1207]
+    bar [1260, 1295, 925, 638, 989]
+```
+
+*Total `src/` reduced from **8,056 → 5,107 lines (−36.6%)** while keeping the public C ABI intact and `-Wall -Wextra -Wpedantic` warning-free. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the full audit, hardware ceilings, and formal invariant proofs.*
 
 ---
 
@@ -45,18 +81,20 @@ FG-Metal pairs a renderer-independent C++23/Metal frame-generation library (`Fra
 
 ### Requirements
 
-- **OS / Hardware:** macOS on Apple silicon (for Metal host & benchmarks); core library builds on any C++23 host
-- **Toolchain:** Clang, CMake `>= 3.25`, Ninja, Python 3 (stdlib only for metric tests)
+- **Mac:** Apple silicon (for Metal backend & preview app); core library builds on any C++23 host
+- **Tools:** Clang, CMake `>= 3.25`, Ninja, Python 3
 
-### Build & Run Tests
+### Build & Run All Tests
 
 ```sh
-# 1. Build core library, Metal backend, and CTest suite
+# 1. Configure & build core library, Metal backend, and tests
 cmake -S . -B build -G Ninja
 cmake --build build
+
+# 2. Run all 7 C++ / Metal / property / model-checker test suites
 ctest --test-dir build --output-on-failure
 
-# 2. Run Python metric & benchmark unit tests (stdlib only)
+# 3. Run Python benchmark & metric unit tests (45 tests, stdlib only)
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_benchmark_metrics.py
 ```
 
@@ -70,7 +108,7 @@ cmake --build build-core
 ctest --test-dir build-core --output-on-failure
 ```
 
-**Metal preview host** (requires local weights at `models/local/rife-v4.26/rife-v4.26.fgweights` or `FRAMEGEN_MODEL_WEIGHTS`):
+**Metal preview app** (requires local weights at `models/local/rife-v4.26/rife-v4.26.fgweights` or `FRAMEGEN_MODEL_WEIGHTS`):
 ```sh
 open build/adapters/test-metal/framegen-test-metal.app
 # Optional precision: FRAMEGEN_METAL_MODEL_VARIANT=QUALITY|BALANCED (default: QUALITY)
@@ -92,64 +130,34 @@ build/tests/framegen-pacing-host
 
 ---
 
-## Architecture
+## Live 30→60 Alpha (`R189`)
 
-FG-Metal keeps its reusable SDK strictly separate from title-specific live experiments:
+The live integration in [`experiments/metalfx_frame_interpolator_R93/`](experiments/metalfx_frame_interpolator_R93/) captures source frames on the GPU, computes coarse-to-fine motion vectors, and interpolates via `MTLFXFrameInterpolator` directly into `CAMetalLayer`.
 
-```text
-Renderer / Host App
-  │  (imports GPU textures — zero CPU pixel readback)
-  ▼
-include/framegen/          Public, versioned C ABI & C++ backend SPI
-  │
-  ├── src/core/            Validation, submission contract, resource lifecycle
-  ├── src/pacing/          PresentationScheduler (lock-free policy, real-frame fallback)
-  ├── src/quality/         HUD preservation & quality policies
-  ├── src/diagnostics/     Separated GPU vs. wall-clock telemetry
-  └── src/metal/           Metal execution path (synthetic RIFE v4.26 backend)
-```
-
-- **Zero CPU Readback:** Producers submit GPU texture handles; the backend schedules asynchronous Metal work and returns a distinct output texture plus completion fence.
-- **Bounded Pacing:** `PresentationScheduler` permits at most one active generated frame, enforces presentation deadlines, and falls back to real source frames when generation is late.
-- **HUD Protection:** Supports explicit UI-plane compositing and conservative screen-space confidence masking ([docs/HUD_PRESERVATION.md](docs/HUD_PRESERVATION.md)).
-
----
-
-## Supervised Internal Alpha (`R189`) & Base-M3 Alpha-1 Deferral (`R193–R208`)
-
-The live integration in [`experiments/metalfx_frame_interpolator_R93/`](experiments/metalfx_frame_interpolator_R93/) runs in-process under Highball/D3DMetal, captures source frames on the GPU, computes coarse-to-fine motion vectors, and interpolates via `MTLFXFrameInterpolator` directly into `CAMetalLayer`. It is a **supervised internal engineering prototype**—not yet a general-purpose everyday action-game enhancement due to moving-foreground ghosting.
-
-### Promoted Baseline (`R189`)
-
-- **Live Performance (`1470×956`, Apple M3):** `8.75–9.07 ms` cold / `12.173 ms` (`12.17 ms`, trailing 384-pair sample) late-session GPU-time degradation across a 20.4-min session (`estimatorGpuExec` median; consistent with thermal or workload/scene effects, not directly proven thermal without GPU clock/temperature telemetry); separate `metalFXStartToEnd` `6.22–6.30 ms` cold / `8.536 ms` (`8.54 ms`, trailing 384-pair sample) late-session *(disjoint clock domains — never summed)*.
-- **Stability:** `32,871` `SOURCE` presents across `~20.4 min` (`~26.9` avg `SOURCE` presentations/sec — not locked 60 Hz output), `droppedSource = 0` (`32,871/32,871`), `0` ordering violations, `0` protection/GPU errors, `0` `nextDrawableNil` events, `89/32,718` (`0.272%`) deadline misses, and `201/32,718` (`0.61%`) total `droppedInternal` (`89` misses + `111` `maxDepth=8` queue-capacity evictions + `1` `ON->OFF` flush discard). (`R189` promoted; `R185` previous validated; `R172` immutable rollback).
+- **Recommended Setting (`R215`):** `1440` horizontal (`1440×956`) — gives `14,914/14,914/0` `SOURCE`, `0.256%` deadline misses, `0.559%` `droppedInternal`, and unanimous `PREFER_FG_ON` across all 4 test categories.
+- **20.4-min Soak (`R189` at `1470×956`):** `32,871/32,871` `SOURCE`, `0` ordering violations, `0` `nextDrawableNil`, `8.75–9.07 ms` cold / `12.17 ms` late-session `estimatorGpuExec` median.
 - **Protected Regions:** `R165` status bars, `R170` letterbox borders, and opt-in `R185` Souls counter ROI.
-- **Recommended In-Game Resolution (`R215`, `1440`):** Set Elden Ring to **`1440`** horizontal (`1440×956`; `1472.0×956.0` Metal swapchain, `1470×956` `R169` band match). Upscaling `1280×720` into `1470×956` softens thin weapons and dark armor before `R189`'s `16×16` block matcher runs; at `1440` (`10.0 min`, `PID 19826`), player preference shifted from `720p` `MIXED_SITUATIONAL` (`PREFER_FG_OFF` combat) to **`PREFER_FG_ON` across all 4 categories** (`CLEARLY_IMPROVED` ghosting; weapon buff + hip lamp further lifted dark foreground luma cues), with `14,914/14,914/0` `SOURCE` (`24.86` avg `SOURCE` FPS — `~2 FPS` trade-off vs. `R202`'s `~26.9` avg at `720p`), `0` `orderViolations`, `0` `nextDrawableNil`, `38/14,853` (`0.256%`, `A=24, B=14`) `deadlineMisses`, `83/14,853` (`0.559%`) total `droppedInternal`, trailing-384 `estimatorGpuExec` `12.032 ms` p50 (`p99=13.812`, `max=13.946 ms`), and separate `CLOCK_MONOTONIC` `metalFXStartToEnd` `8.360 ms` p50 (`p99=9.624`, `max=10.089 ms`).
-- **Open Blocker (`HOLD_FOR_FREEZE_ROOT_CAUSE`):** External alpha testing remains held. Capturing opportunistic live natural-stall witness stacks via `r213_freeze_witness.py` (promoted in `R214`: `8.104 s` vs. `30.0 s` timeout, `22.56 MB`, `96` unique threads; `r195_freeze_witness_candidate.py` retained as fallback) provides *diagnostic evidence only*; clearing the gate requires either (a) an identified root-cause fix plus sufficient validation, or (b) a demonstrated bounded mitigation/recovery strategy with explicit, independently reviewed reliability-risk acceptance ([DECISIONS.md](DECISIONS.md) D-022, D-023).
-
-### Base-M3 Interpolation Alpha-1 Deferral (`R193–R208`)
-
-Evaluated configurations across `R193–R208` failed combined quality, slow-pan, HUD, performance, or integration gates under tested conditions; further base-M3 interpolation R&D is **deferred for Alpha-1** on `R189` (not declared universally impossible; `<= 12 ms` is a provisional pipelined GPU screening threshold, not a rigid universal cutoff). See [DECISIONS.md](DECISIONS.md) (D-021–D-022):
-
-| Rounds | Investigated Path | Outcome | Primary Falsification / Rejection Reason |
-| --- | --- | --- | --- |
-| **R193–R194** | Single-scale `R108`/`R189` coarse block tuning | **Closed** | Could not fix fast foreground ghosting without breaking `2–4 px` slow camera pans |
-| **R196–R197** | Apple `VTFrameProcessor` (`x86_64`) & `Vision` flow | **Closed** | `VT` unsupported under Rosetta; `Vision` `18.3 ms` + `0.365` foreground error; `arm64` `VT` `13.14 ms` idle / `23.23 ms` contended |
-| **R199** | Post-MetalFX 6-hypothesis spatial MV repair | **Closed** | Improved `R176` sword/helmet slightly but regressed `tarnished_torso_tabard` (`0.812 < 0.820`) |
-| **R200** | Full-res `1470×956` Metal FP16 RIFE (`rife-v4.26`) | **Closed** | `91.95 ms` GPU median and `+771 MiB` working set on Apple M3 |
-| **R204–R205** | `0.25×` flow-only RIFE + `MTLFX` / warp | **Closed** | `29.7%–94.8%` slow-pan collapse at `2–4 px` + `12.6×` contended GPU scaling (`31.83 ms`) |
-| **R206** | Path 1: Stateless relative-contrast HUD mask | **Parked** | `0.00%` dark-torso false-lock, but `ov=0` on single-frame `MTLFX` (`ROUTE_E` insufficient evidence) |
-| **R207** | Path 2: 3-level analytical pyramid flow + custom warp | **Closed** | Gate 1 early-exit: `12.271 ms` idle GPU (`> 6.5 ms` stop) and worse `R176` EPE than `R189` |
-| **R208** (`<= 1280×720`) | Path 3: Downscaled native `arm64 <= 1280×720` ANE `VTFrameProcessor` (`1104×720` / `1280×720`) | **`REJECTED`** | `3.335 ms` VT-only ANE cliff, but blur (`fgEdgeRatio=0.7169`, torso `0.674 < 0.751`), `MTLFXSpatialScaler` BG oversharpening (`1.572`) & HUD bleed (`173/255`), `30×–63×` slow-pan MAE, `151/255` HUD bleed, `126/255` letterbox bleed |
-| **R208 / R212** (`1472×960`) | Full-res `1472×960` native `arm64` single-conversion `VTFrameProcessor` | **`ROUTE_B_FULLRES_VT_QUALITY_REJECTED`** | `ONLY_420V_SUPPORTED`; zero conversion bug; `~98%` pure VT slow-pan luma error, `99.7%` pure VT `bg_only=0.0620` breakdown, `torso_Y=0.680 < 0.750 linear_blend`, `R114 compass 6.88%` overshoot despite `9.45–9.69 ms` contended ANE offload |
+- **Open Blocker (`HOLD_FOR_FREEZE_ROOT_CAUSE`):** Opportunistic freeze witness capture (`r213_freeze_witness.py`) is diagnostic only; external alpha requires a root-cause fix or reviewed bounded mitigation.
 
 <details>
-<summary>Historical Context: Live Alpha Milestones (R121–R139) & Prior Renderer Investigations</summary>
+<summary>R193–R212 Alternative Backend Evaluation & Historical Milestones (R121–R139)</summary>
 
-- **R121–R122:** Proved overlapped GPU execution lets interpolation run alongside source rendering with `+0.01%` source cadence impact.
-- **R123–R135:** Built decoupled display pump, transactional source ownership, and capture-anchored fixed-latency 30→60 scheduling (`~29–30 fps` source → `~56 fps` displayed).
-- **R136–R139:** Fixed 1.27 s pump starvation (`183 ms` max gap post-fix) and assembled the first reversible D3DMetal alpha candidate.
-- **Prior Renderer Routes (Closed):** GPTK4/D3DMetal transparent adapter (`PARTIAL PASS` — no public per-swapchain hook), DXMT + `CAMetalDisplayLink` (`STOP`), DXVK-MacOS Step 11 (`11E NOT READY`; native MoltenVK control proved starvation is upstream in Wine/DXVK). See [Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md).
+| Rounds | Investigated Path | Outcome | Primary Rejection Reason |
+| --- | --- | --- | --- |
+| **R193–R194** | Single-scale `R108`/`R189` coarse block tuning | **Closed** | Fixing fast foreground ghosting broke `2–4 px` slow camera pans |
+| **R196–R197** | Apple `VTFrameProcessor` (`x86_64`) & `Vision` flow | **Closed** | `VT` unsupported under Rosetta; `Vision` `18.3 ms` + `0.365` foreground error |
+| **R199** | Post-MetalFX 6-hypothesis spatial MV repair | **Closed** | Regressed `tarnished_torso_tabard` (`0.812 < 0.820`) |
+| **R200** | Full-res `1470×956` Metal FP16 RIFE (`rife-v4.26`) | **Closed** | `91.95 ms` GPU median and `+771 MiB` working set on Apple M3 |
+| **R204–R205** | `0.25×` flow-only RIFE + `MTLFX` / warp | **Closed** | `29.7%–94.8%` slow-pan collapse + `12.6×` contended GPU scaling (`31.83 ms`) |
+| **R206** | Stateless relative-contrast HUD mask | **Parked** | `ov=0` on single-frame `MTLFX` (`ROUTE_E` insufficient evidence) |
+| **R207** | 3-level analytical pyramid flow + custom warp | **Closed** | `12.271 ms` idle GPU (`> 6.5 ms` stop) and worse `R176` EPE than `R189` |
+| **R208** (`<= 720p`) | Downscaled native `arm64` ANE `VTFrameProcessor` | **`REJECTED`** | Blur, `MTLFXSpatialScaler` oversharpening, `30×–63×` slow-pan MAE, `151/255` HUD bleed |
+| **R208 / R212** (`1472×960`) | Full-res native `arm64` `VTFrameProcessor` | **`REJECTED`** | `ONLY_420V_SUPPORTED`; `~98%` slow-pan error & `bg_only` breakdown |
+
+- **R121–R122:** Overlapped GPU execution cut source cadence impact to `+0.01%`.
+- **R123–R135:** Decoupled display pump, transactional source ownership, and fixed-latency 30→60 scheduling.
+- **R136–R139:** Fixed `1.27 s` pump starvation (`183 ms` max gap post-fix) and built the first reversible D3DMetal alpha candidate.
+- **Closed Renderer Routes:** GPTK4/D3DMetal proxy (`PARTIAL PASS`), DXMT (`STOP`), DXVK-MacOS ([Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md)).
 
 </details>
 
@@ -160,38 +168,33 @@ Evaluated configurations across `R193–R208` failed combined quality, slow-pan,
 ```text
 include/framegen/    Public C ABI and C++ backend SPI
 src/                 Core, Metal backend, pacing, quality, diagnostics
-backends/            Reserved algorithm candidates
 adapters/            test-metal preview host; d3dmetal, dxmt, dxvk reserved
+backends/            Reserved algorithm candidates
 tools/               Benchmark runner, synthetic corpus, RIFE conversion tools
-tests/               CTest suite and Python metric checks
-docs/                Architecture, benchmark, HUD, temporal quality, R105–R139 reports
+tests/               7 CTest suites (incl. property tests & model checkers) + Python checks
+docs/                Architecture, verification, benchmark, HUD, temporal quality, round reports
 experiments/         Live R127/R189 alpha runtime & local R&D harnesses (evidence gitignored)
 ```
 
 > [!NOTE]
-> Large binary weights (`*.fgweights`), personal Highball `bottle*.json` configs/backups, live witness dumps, game-frame PNG captures, raw logs, and compiled offline probe executables are excluded via [`.gitignore`](.gitignore) and remain strictly local.
+> Large binary weights (`*.fgweights`), personal Highball configs, witness dumps, frame PNGs, raw logs, and probe binaries are excluded via [`.gitignore`](.gitignore) and remain strictly local.
 
 ---
 
-## Documentation
+## Documentation & License
 
 | Document | Purpose |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Module boundaries, resource ownership, synchronization, clock domains |
-| [DECISIONS.md](DECISIONS.md) | Accepted engineering constraints, `R189` promotion, and `R193–R208` Alpha-1 deferral |
-| [TASKS.md](TASKS.md) | Open external-alpha freeze gate (`HOLD_FOR_FREEZE_ROOT_CAUSE`), Alpha-1 checks, & completed work |
+| [docs/VERIFICATION.md](docs/VERIFICATION.md) | Performance benchmarks, LOC audit, property tests, and formal invariant proofs |
+| [DECISIONS.md](DECISIONS.md) | Accepted engineering constraints, `R189` promotion, and `R193–R208` deferral |
+| [TASKS.md](TASKS.md) | Open external-alpha freeze gate (`HOLD_FOR_FREEZE_ROOT_CAUSE`) & Alpha-1 checks |
 | [ROADMAP.md](ROADMAP.md) | Phase status, Alpha-1 deferral on `R189`, and reopen criteria |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | Synthetic corpus format, metrics, and evaluation limits |
 | [docs/HUD_PRESERVATION.md](docs/HUD_PRESERVATION.md) | Explicit UI-plane and automatic HUD confidence masking |
 | [docs/TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) | Synthetic temporal quality benchmarks |
 | [PROVENANCE.md](PROVENANCE.md) | Third-party licenses, model weights, and rights records |
 
----
-
-## Project Boundaries & License
-
-- **GPU-Native:** No screen capture, desktop duplication, or CPU pixel readbacks in the live path.
-- **Core Independence:** `src/` and `include/` never depend on Highball, Wine, D3DMetal, DXMT, or DXVK.
-- **Clean-Room:** Zero inspection, copying, or reconstruction of proprietary or GPL-3.0 third-party frame-generation code.
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [PROVENANCE.md](PROVENANCE.md). Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
-- **License:** Original project code is licensed under the [Apache License 2.0](LICENSE).
+- **Clean-Room & Core Independence:** `src/` and `include/` never depend on Highball, Wine, D3DMetal, DXMT, or DXVK, and contain zero third-party GPL-3.0 or proprietary frame-generation code.
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md). Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
+- **License:** [Apache License 2.0](LICENSE).
