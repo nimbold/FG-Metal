@@ -1,0 +1,9 @@
+#pragma once
+
+namespace framegen::metal::detail {
+
+inline constexpr char kFfxOpticalFlowMetalShaderSource[] = R"FGFFXOF(
+@FRAMEGEN_FFX_OPTICAL_FLOW_METAL_SOURCE@
+)FGFFXOF";
+
+} // namespace framegen::metal::detail

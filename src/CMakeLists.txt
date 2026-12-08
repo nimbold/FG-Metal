@@ -4,6 +4,7 @@ add_library(framegen STATIC
     core/frame_generator.cpp
     core/texture.cpp
     pacing/presentation_scheduler.cpp
+    pacing/vrr_pacer.cpp
     quality/temporal_quality_controller.cpp
 )
 add_library(framegen::core ALIAS framegen)

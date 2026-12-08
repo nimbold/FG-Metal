@@ -1,9 +1,11 @@
 #import "metal_backend.hpp"
 
 #import <Foundation/Foundation.h>
+#import <MetalFX/MetalFX.h>
 #import <mach-o/dyld.h>
 
 #include "framegen/metal.hpp"
+#include "ffx_optical_flow.hpp"
 #include "postprocess_shader.hpp"
 #include "rife_model.hpp"
 #include "rife_model_shader.hpp"
@@ -80,6 +82,20 @@ std::optional<detail::RifeMode> internal_model_mode(std::string& error) {
         return detail::RifeMode::balanced;
     }
     error = "FRAMEGEN_METAL_MODEL_VARIANT must be QUALITY or BALANCED";
+    return std::nullopt;
+}
+
+std::optional<detail::MetalEngineKind> internal_engine_kind(std::string& error) {
+    const char* env = std::getenv("FRAMEGEN_METAL_BACKEND");
+    if (!env || env[0] == '\0' || std::string_view(env) == "RIFE") {
+        error.clear();
+        return detail::MetalEngineKind::rife;
+    }
+    if (std::string_view(env) == "FFX_METALFX" || std::string_view(env) == "FFX") {
+        error.clear();
+        return detail::MetalEngineKind::ffx_metalfx;
+    }
+    error = "FRAMEGEN_METAL_BACKEND must be RIFE or FFX_METALFX";
     return std::nullopt;
 }
 
@@ -322,10 +338,31 @@ std::filesystem::path rife_model_weights_path() { return model_weights_path(); }
 
 bool rife_runtime_available() noexcept {
     try {
-        std::error_code ec;
         std::string err;
+        auto kind = internal_engine_kind(err);
+        if (!kind) return false;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return false;
+        if (*kind == detail::MetalEngineKind::ffx_metalfx) {
+            if (@available(macOS 26.0, *)) {
+                return [MTLFXFrameInterpolatorDescriptor class] != nil &&
+                       [MTLFXFrameInterpolatorDescriptor supportsDevice:dev];
+            }
+            return false;
+        }
+        std::error_code ec;
         return std::filesystem::is_regular_file(rife_model_weights_path(), ec) && !ec &&
-               internal_model_mode(err).has_value() && MTLCreateSystemDefaultDevice() != nil;
+               internal_model_mode(err).has_value();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ffx_metalfx_active() noexcept {
+    try {
+        std::string err;
+        auto kind = internal_engine_kind(err);
+        return kind && *kind == detail::MetalEngineKind::ffx_metalfx;
     } catch (...) {
         return false;
     }
@@ -355,7 +392,9 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            id<MTLComputePipelineState> temporal_history_commit_pipeline,
                            id<MTLSharedEvent> completion_event,
                            std::shared_ptr<MetalRifeModel> rife_model,
-                           RifeMode rife_mode, std::uint64_t device_id)
+                           RifeMode rife_mode,
+                           MetalEngineKind engine_kind,
+                           std::uint64_t device_id)
     : device_(device), queue_(queue), explicit_ui_pipeline_(explicit_ui_pipeline),
       automatic_hud_pipeline_(automatic_hud_pipeline),
       temporal_cut_tiles_pipeline_(temporal_cut_tiles_pipeline),
@@ -363,7 +402,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
       temporal_quality_pipeline_(temporal_quality_pipeline),
       temporal_history_commit_pipeline_(temporal_history_commit_pipeline),
       completion_event_(completion_event), rife_model_(std::move(rife_model)),
-      rife_mode_(rife_mode), device_id_(device_id),
+      rife_mode_(rife_mode), engine_kind_(engine_kind), device_id_(device_id),
       backend_identity_(std::make_shared<const std::uint8_t>(0)) {}
 
 std::string_view MetalBackend::backend_id() const noexcept { return kBackendId; }
@@ -426,14 +465,28 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     }
     const auto prev_srgb = transfer_is_srgb(prev_desc, submission.previous.color_metadata);
     const auto curr_srgb = transfer_is_srgb(curr_desc, submission.current.color_metadata);
-    if (prev_desc.format != PixelFormat::rgba8_unorm ||
-        (prev_desc.color_space != ColorSpace::srgb && prev_desc.color_space != ColorSpace::linear_srgb) ||
-        prev_desc.alpha_mode != AlphaMode::opaque || !prev_srgb || !curr_srgb || *prev_srgb != *curr_srgb ||
-        !is_sdr_or_unspecified(submission.previous.color_metadata) || !is_sdr_or_unspecified(submission.current.color_metadata)) {
-        return reject_temporal(make_error(ErrorCode::unsupported_format, "RIFE requires matching RGBA8 opaque sRGB or linear-sRGB SDR textures"));
-    }
-    if (auto v = MetalRifeModel::validate_dimensions(prev_desc.width, prev_desc.height, rife_mode_); !v) {
-        return reject_temporal(v.error());
+    if (engine_kind_ == MetalEngineKind::rife) {
+        if (prev_desc.format != PixelFormat::rgba8_unorm ||
+            (prev_desc.color_space != ColorSpace::srgb && prev_desc.color_space != ColorSpace::linear_srgb) ||
+            prev_desc.alpha_mode != AlphaMode::opaque || !prev_srgb || !curr_srgb || *prev_srgb != *curr_srgb ||
+            !is_sdr_or_unspecified(submission.previous.color_metadata) || !is_sdr_or_unspecified(submission.current.color_metadata)) {
+            return reject_temporal(make_error(ErrorCode::unsupported_format, "RIFE requires matching RGBA8 opaque sRGB or linear-sRGB SDR textures"));
+        }
+        if (auto v = MetalRifeModel::validate_dimensions(prev_desc.width, prev_desc.height, rife_mode_); !v) {
+            return reject_temporal(v.error());
+        }
+    } else {
+        const bool fmt_ok = (prev_desc.format == PixelFormat::rgba8_unorm ||
+                             prev_desc.format == PixelFormat::bgra8_unorm ||
+                             prev_desc.format == PixelFormat::rgba16_float);
+        if (!fmt_ok || !prev_srgb || !curr_srgb || *prev_srgb != *curr_srgb) {
+            return reject_temporal(make_error(ErrorCode::unsupported_format,
+                "FFX_METALFX requires matching RGBA8/BGRA8/RGBA16F textures"));
+        }
+        if (prev_desc.width < 64U || prev_desc.height < 64U) {
+            return reject_temporal(make_error(ErrorCode::invalid_argument,
+                "FFX_METALFX requires dimensions >= 64x64"));
+        }
     }
     id<MTLTexture> prev_native = prev_res->native_texture(), curr_native = curr_res->native_texture();
     if ((prev_native.usage & MTLTextureUsageShaderRead) == 0 || (curr_native.usage & MTLTextureUsageShaderRead) == 0) {
@@ -676,22 +729,57 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
 
     id<MTLCommandBuffer> first_cb = cb;
     std::shared_ptr<MetalRifeInvocation> retained_rife;
-    std::string rife_error;
-    MPSCommandBuffer* graph_cb = rife_model_->encode(cb, prev_native, curr_native, rife_scene_native,
-        submission.interpolation, rife_mode_, !*prev_srgb, !*prev_srgb, retained_rife, rife_error);
-    if (!graph_cb || !retained_rife) {
-        return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
-    }
-    cb = graph_cb.rootCommandBuffer;
     auto commit_failed = [&] {
         const auto keep = retained_rife;
         [cb addCompletedHandler:^(id<MTLCommandBuffer>) { (void)keep; }];
         [cb commit];
         submission_lock.unlock();
     };
-    if (!rife_error.empty()) {
-        commit_failed();
-        return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
+    if (engine_kind_ == MetalEngineKind::rife) {
+        std::string rife_error;
+        MPSCommandBuffer* graph_cb = rife_model_->encode(cb, prev_native, curr_native, rife_scene_native,
+            submission.interpolation, rife_mode_, !*prev_srgb, !*prev_srgb, retained_rife, rife_error);
+        if (!graph_cb || !retained_rife) {
+            return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
+        }
+        cb = graph_cb.rootCommandBuffer;
+        if (!rife_error.empty()) {
+            commit_failed();
+            return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
+        }
+    } else {
+        if (!stream->ffx_of_pipeline) {
+            auto ffx_create = FfxOpticalFlowPipeline::create(device_);
+            if (!ffx_create) {
+                return std::unexpected(ffx_create.error());
+            }
+            stream->ffx_of_pipeline = std::move(*ffx_create);
+        }
+        const bool reset_ffx = submission.reset_history ||
+                               !stream->ffx_history_initialized ||
+                               stream->ffx_last_width != prev_desc.width ||
+                               stream->ffx_last_height != prev_desc.height ||
+                               stream->ffx_last_format != prev_native.pixelFormat;
+        float dt_sec = 1.0F / 60.0F;
+        if (submission.previous.timing.timestamp_ns != unknown_timestamp_ns &&
+            submission.current.timing.timestamp_ns != unknown_timestamp_ns &&
+            submission.current.timing.timestamp_ns > submission.previous.timing.timestamp_ns) {
+            const double raw_dt = static_cast<double>(
+                submission.current.timing.timestamp_ns - submission.previous.timing.timestamp_ns) * 1e-9;
+            dt_sec = static_cast<float>(std::clamp(raw_dt, 1.0 / 240.0, 1.0 / 10.0));
+        }
+        FfxOpticalFlowPipeline::Options ffx_opts{};
+        ffx_opts.enable_scd = true;
+        ffx_opts.enable_hud_stability = !compose_hud;
+        if (auto ffx_res = stream->ffx_of_pipeline->encode_interpolate(
+                cb, prev_native, curr_native, rife_scene_native, dt_sec, reset_ffx, ffx_opts);
+            !ffx_res) {
+            return std::unexpected(ffx_res.error());
+        }
+        stream->ffx_history_initialized = true;
+        stream->ffx_last_width = prev_desc.width;
+        stream->ffx_last_height = prev_desc.height;
+        stream->ffx_last_format = prev_native.pixelFormat;
     }
 
     if (temporal_plan.enabled && temporal_needs_init) {
@@ -841,16 +929,11 @@ struct Device::State {
 Result<Device> Device::create(id<MTLDevice> native_device) {
     if (!native_device) return std::unexpected(make_error(ErrorCode::invalid_argument, "Metal device must not be nil"));
     std::string model_error;
+    auto engine_kind = internal_engine_kind(model_error);
+    if (!engine_kind) return std::unexpected(make_error(ErrorCode::invalid_argument, model_error));
     auto model_mode = internal_model_mode(model_error);
     if (!model_mode) return std::unexpected(make_error(ErrorCode::invalid_argument, model_error));
 
-    const auto model_path = detail::rife_model_weights_path();
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(model_path, ec) || ec) {
-        return std::unexpected(make_error(ErrorCode::backend_failure,
-            "RIFE weights are unavailable at " + model_path.string() +
-            ". Convert the external checkpoint with tools/rife/convert_checkpoint.py or set FRAMEGEN_MODEL_WEIGHTS to a converted .fgweights file."));
-    }
     id<MTLCommandQueue> queue = [native_device newCommandQueue];
     if (!queue) return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not create a command queue"));
 
@@ -860,14 +943,33 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
         if (!lib) return std::unexpected(make_error(ErrorCode::backend_failure, std::string(err_prefix) + error_message(err, "Metal shader compilation failed")));
         return lib;
     };
-    auto rife_lib = compile_lib(detail::kRifeMetalShaderSource, "RIFE Metal kernels failed to compile: ");
-    if (!rife_lib) return std::unexpected(rife_lib.error());
-    auto model = detail::MetalRifeModel::load(native_device, *rife_lib, model_path, model_error);
-    if (!model) {
-        return std::unexpected(make_error(ErrorCode::backend_failure,
-            "RIFE model could not be loaded: " + model_error +
-            ". Convert the external checkpoint with tools/rife/convert_checkpoint.py or set FRAMEGEN_MODEL_WEIGHTS to a converted .fgweights file."));
+
+    std::shared_ptr<detail::MetalRifeModel> model;
+    if (*engine_kind == detail::MetalEngineKind::rife) {
+        const auto model_path = detail::rife_model_weights_path();
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(model_path, ec) || ec) {
+            return std::unexpected(make_error(ErrorCode::backend_failure,
+                "RIFE weights are unavailable at " + model_path.string() +
+                ". Convert the external checkpoint with tools/rife/convert_checkpoint.py or set FRAMEGEN_MODEL_WEIGHTS to a converted .fgweights file."));
+        }
+        auto rife_lib = compile_lib(detail::kRifeMetalShaderSource, "RIFE Metal kernels failed to compile: ");
+        if (!rife_lib) return std::unexpected(rife_lib.error());
+        model = detail::MetalRifeModel::load(native_device, *rife_lib, model_path, model_error);
+        if (!model) {
+            return std::unexpected(make_error(ErrorCode::backend_failure,
+                "RIFE model could not be loaded: " + model_error +
+                ". Convert the external checkpoint with tools/rife/convert_checkpoint.py or set FRAMEGEN_MODEL_WEIGHTS to a converted .fgweights file."));
+        }
+    } else {
+        auto ffx_res = detail::FfxOpticalFlowPipeline::create(native_device);
+        if (!ffx_res) return std::unexpected(ffx_res.error());
+        if (!(*ffx_res)->supports_metalfx_interpolator()) {
+            return std::unexpected(make_error(ErrorCode::backend_failure,
+                "FFX_METALFX requires MTLFXFrameInterpolator support (macOS 26.0+)"));
+        }
     }
+
     auto post_lib = compile_lib(detail::kPostprocessMetalShaderSource, "Metal postprocess shaders failed to compile: ");
     if (!post_lib) return std::unexpected(post_lib.error());
 
@@ -893,7 +995,7 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
     state->device_id = *dev_id;
     state->backend = std::make_shared<detail::MetalBackend>(
         native_device, queue, psos[0], psos[1], psos[2], psos[3], psos[4], psos[5],
-        event, std::move(model), *model_mode, *dev_id);
+        event, std::move(model), *model_mode, *engine_kind, *dev_id);
     return Device(std::move(state));
 }
 

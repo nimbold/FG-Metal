@@ -28,6 +28,25 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
 endif()
 add_test(NAME framegen-pacing-host COMMAND framegen-pacing-host)
 
+add_executable(framegen-vrr-pacer-tests
+    vrr_pacer_tests.cpp
+)
+target_link_libraries(framegen-vrr-pacer-tests PRIVATE framegen::core)
+target_compile_features(framegen-vrr-pacer-tests PRIVATE cxx_std_23)
+if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+    target_compile_options(framegen-vrr-pacer-tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME framegen-vrr-pacer-tests COMMAND framegen-vrr-pacer-tests)
+
+add_executable(framegen-dxvk-ab-ledger-tests
+    dxvk_ab_ledger_tests.cpp
+)
+target_compile_features(framegen-dxvk-ab-ledger-tests PRIVATE cxx_std_23)
+if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+    target_compile_options(framegen-dxvk-ab-ledger-tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME framegen-dxvk-ab-ledger-tests COMMAND framegen-dxvk-ab-ledger-tests)
+
 # Deterministic model of the live runtime's R133/R135/R137 ownership and
 # cross-queue failure interactions. This does not compile or execute Metal.
 add_executable(framegen-r135-failure-model
@@ -99,5 +118,26 @@ if(TARGET framegen::metal)
     set_tests_properties(framegen-metal-c-api-tests PROPERTIES
         SKIP_RETURN_CODE 77
         ENVIRONMENT "FRAMEGEN_MODEL_WEIGHTS=${PROJECT_SOURCE_DIR}/models/local/rife-v4.26/rife-v4.26.fgweights"
+    )
+
+    add_executable(framegen-metal-of-tests
+        metal_of_tests.mm
+    )
+    target_link_libraries(framegen-metal-of-tests PRIVATE framegen::metal)
+    target_include_directories(framegen-metal-of-tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/metal
+    )
+    target_compile_features(framegen-metal-of-tests PRIVATE cxx_std_23)
+    target_compile_options(framegen-metal-of-tests PRIVATE
+        -fobjc-arc -Wall -Wextra -Wpedantic
+    )
+    set_target_properties(framegen-metal-of-tests PROPERTIES
+        OBJCXX_STANDARD 23
+        OBJCXX_STANDARD_REQUIRED YES
+        OBJCXX_EXTENSIONS NO
+    )
+    add_test(NAME framegen-metal-of-tests COMMAND framegen-metal-of-tests)
+    set_tests_properties(framegen-metal-of-tests PROPERTIES
+        SKIP_RETURN_CODE 77
     )
 endif()

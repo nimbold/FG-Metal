@@ -27,7 +27,7 @@ Track source incorporated into the repository, generated from third-party source
 
 | Name / component | Upstream and exact revision | Repository path | License / notice evidence | Use and modification rights | Redistribution rights / obligations | SHA-256 (if vendored) | Review status / date |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| _None recorded_ | | | | | | | |
+| AMD FidelityFX SDK `ffx_opticalflow` v5 & SCD | `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` (`Kits/FidelityFX/framegeneration/fsr3/include/gpu/opticalflow/*`, checked 2026-12-08) | `src/metal/ffx_optical_flow.metal` (Metal Shading Language port) | MIT; [`docs/provenance/licenses/FidelityFX-SDK-MIT.txt`](docs/provenance/licenses/FidelityFX-SDK-MIT.txt) | Porting/modification permitted | Distribution permitted with AMD MIT copyright and license notice | n/a; ported to MSL with verbatim MIT header | APPROVED, 2026-12-08 |
 
 ### Model implementations
 

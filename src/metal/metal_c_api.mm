@@ -73,7 +73,11 @@ public:
             FRAMEGEN_CAP_AUTOMATIC_HUD_PROTECTION | FRAMEGEN_CAP_HUD_DEBUG_VISUALIZATION |
             FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER | FRAMEGEN_CAP_ARBITRARY_INTERPOLATION_TIME;
         result.required_capabilities = FRAMEGEN_CAP_COLOR_ONLY;
-        result.supported_pixel_formats = FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA8_UNORM);
+        result.supported_pixel_formats = detail::ffx_metalfx_active()
+            ? (FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA8_UNORM) |
+               FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_BGRA8_UNORM) |
+               FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA16_FLOAT))
+            : FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA8_UNORM);
         result.max_width = 16384;
         result.max_height = 16384;
         result.max_in_flight_requests = 3;

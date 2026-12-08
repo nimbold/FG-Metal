@@ -20,9 +20,12 @@
 namespace framegen::metal::detail {
 
 class MetalRifeModel;
+class FfxOpticalFlowPipeline;
 enum class RifeMode : unsigned char;
+enum class MetalEngineKind : unsigned char { rife, ffx_metalfx };
 [[nodiscard]] std::filesystem::path rife_model_weights_path();
 [[nodiscard]] bool rife_runtime_available() noexcept;
+[[nodiscard]] bool ffx_metalfx_active() noexcept;
 
 class MetalTextureResource final : public TextureResource {
 public:
@@ -93,6 +96,12 @@ public:
     __strong id<MTLTexture> pooled_temporal_scene;
     std::uint32_t pooled_scene_width{};
     std::uint32_t pooled_scene_height{};
+
+    std::unique_ptr<FfxOpticalFlowPipeline> ffx_of_pipeline;
+    bool ffx_history_initialized{false};
+    std::uint32_t ffx_last_width{0};
+    std::uint32_t ffx_last_height{0};
+    MTLPixelFormat ffx_last_format{MTLPixelFormatInvalid};
 };
 
 class MetalBackend final : public FrameGenerationBackend {
@@ -107,6 +116,7 @@ public:
                  id<MTLSharedEvent> completion_event,
                  std::shared_ptr<MetalRifeModel> rife_model,
                  RifeMode rife_mode,
+                 MetalEngineKind engine_kind,
                  std::uint64_t device_id);
 
     [[nodiscard]] std::string_view backend_id() const noexcept override;
@@ -127,6 +137,7 @@ private:
     __strong id<MTLSharedEvent> completion_event_;
     std::shared_ptr<MetalRifeModel> rife_model_;
     RifeMode rife_mode_;
+    MetalEngineKind engine_kind_{MetalEngineKind::rife};
     std::uint64_t device_id_;
     std::shared_ptr<const std::uint8_t> backend_identity_;
     std::uint64_t next_event_value_{1};

@@ -5,33 +5,38 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Apple%20Silicon-lightgrey.svg)](#quick-start)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](CMakeLists.txt)
-[![Tests](https://img.shields.io/badge/CTest-7%2F7%20Passing-brightgreen.svg)](docs/VERIFICATION.md)
-[![Alpha Status](https://img.shields.io/badge/Alpha-R189%20Internal%20Baseline-orange.svg)](#live-3060-alpha-r189)
+[![Tests](https://img.shields.io/badge/CTest-10%2F10%20Passing-brightgreen.svg)](docs/VERIFICATION.md)
+[![Backends](https://img.shields.io/badge/Backends-FFX__METALFX%20%7C%20RIFE-7A4DFF.svg)](#backends--architecture)
 
 FG-Metal turns 30 fps game/app frames into smoother ~60 fps output directly on Apple silicon GPUs.
-It combines a reusable **C++23 / Metal SDK** with a supervised **MetalFX live prototype (`R189`)**.
+It combines a renderer-independent **C++23 / Metal SDK** (supporting both **`FFX_METALFX`** — zero-weights MIT FidelityFX Optical Flow v5 + GPU SCD + separable HUD stability + `MTLFXFrameInterpolator` — and **Metal RIFE v4.26**), a **pure C++23 Auto-VRR frame pacer**, adapter foundations for **D3DMetal** and **DXVK**, and a supervised **MetalFX live prototype (`R189`)**.
 
 > [!IMPORTANT]
 > **Not a drop-in mod for arbitrary games.**
 > The `R189` live prototype is scoped to one title (Elden Ring, offline), one translation stack (Highball / D3DMetal), and Apple M3 at 60 Hz.
-> External alpha testing is currently held (`HOLD_FOR_FREEZE_ROOT_CAUSE`).
+> External alpha testing remains held (`HOLD_FOR_FREEZE_ROOT_CAUSE`), and Step 11E (`11E_READY = NO`) remains gated on a live integrated Wine/DXVK session.
 
 ---
 
-## What is FG-Metal?
+## Backends & Architecture
 
 - **Zero Screen Capture:** Apps hand over GPU textures directly — no desktop recording or CPU pixel readbacks.
-- **Safety-First Pacing:** If a generated frame misses its display deadline, the scheduler automatically falls back to the real frame.
-- **HUD Protection:** Supports explicit UI-layer compositing and automatic screen-space HUD masking ([docs/HUD_PRESERVATION.md](docs/HUD_PRESERVATION.md)).
+- **`FFX_METALFX` Backend (`FRAMEGEN_METAL_BACKEND=FFX_METALFX`):** Runs identically in-process on both **`x86_64` (Rosetta 2)** and **`arm64` (native)** with **zero external model weights** — pairing `8×8` coarse-to-fine Optical Flow v5 (`2.60 ms` M3 p50 at `1472×960`), GPU Scene Change Detection (`0.04 ms`), `MTLFXFrameInterpolator`, and a clean-room separable `1×5`+`5×1` HUD stability pass (`0.28 ms`).
+- **Game-Supplied Motion & Depth Path:** `encode_interpolate_with_game_motion` lets FSR 2 / DLSS / Streamline adapters pass engine motion vectors and depth directly to `MTLFXFrameInterpolator`, skipping optical flow.
+- **Safety-First Pacing & Auto-VRR:** Bounded presentation scheduling with real-source fallback, plus `VrrFramePacer` / `MetalDisplayPacer` for hitch-safe `nextDrawable` pacing and ProMotion/FreeSync VRR caps.
 - **Evidence-Gated:** Every performance and quality claim is backed by falsifiable measurements and formal property/model checks ([docs/VERIFICATION.md](docs/VERIFICATION.md)).
 
 ```mermaid
 flowchart LR
     App["Game / Renderer"] -->|"GPU Textures (Zero Readback)"| ABI["C ABI & C++ SPI"]
-    ABI --> Sched["Presentation Scheduler"]
-    Sched -->|"On-Time"| Metal["Metal Backend (RIFE / MetalFX)"]
+    ABI --> Sched["Presentation Scheduler & VrrFramePacer"]
+    Sched -->|"FFX_METALFX (x86_64 + arm64)"| FFX["OF v5 + GPU SCD -> MetalFX -> Separable HUD"]
+    Sched -->|"Game MV + Depth"| GMV["MetalFX Direct + Separable HUD"]
+    Sched -->|"RIFE"| RIFE["Metal RIFE v4.26 + Temporal Quality"]
     Sched -->|"Late Fallback"| Disp["Display (CAMetalLayer)"]
-    Metal -->|"HUD + Quality Policy"| Disp
+    FFX --> Disp
+    GMV --> Disp
+    RIFE --> Disp
 ```
 
 ---
@@ -40,18 +45,30 @@ flowchart LR
 
 | Track | Status | Key Evidence |
 | --- | --- | --- |
-| **Core SDK & C ABI** (`src/`, `include/`) | **Verified** | `7/7` CTest (incl. property tests & BFS model checkers), `45/45` Python metric tests, `src/` trimmed **−36.6%** (`8,056 → 5,107` lines) |
-| **Metal RIFE v4.26 Backend** (`src/metal/`) | **Offline / Synthetic** | **8.61×** faster model load (`5.89 ms`), fused warp+postprocess kernel, [docs/TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) |
-| **Live 30→60 Alpha (`R189`)** | **Internal Prototype** | `1440` res: `14,914/14,914/0` `SOURCE`, `0.256%` misses, unanimous `PREFER_FG_ON` ([DECISIONS.md](DECISIONS.md)) |
+| **Core SDK & C ABI** (`src/`, `include/`) | **Verified** | **`10/10` CTest** (incl. property tests, BFS model checkers, Metal OF/SCD/HUD, VRR pacer, DXVK ledger), **`45/45` Python metric tests**, **`8/8` Core-only non-Metal CTest** |
+| **`FFX_METALFX` Backend** (`src/metal/ffx_optical_flow.*`) | **Verified (`x86_64` + `arm64`)** | `7.06–7.12 ms` idle M3 p50 full pipeline at `1472×960` (`2.60 ms` OF v5 + `0.04 ms` SCD + `0.28 ms` HUD + MetalFX); collapses `R176` helmet ghosting `3 peaks → 1`; C ABI & `FrameGenerator` tested |
+| **Auto-VRR Frame Pacer** (`src/pacing/`, `src/metal/`) | **Verified** | Pure C++23 `VrrFramePacer` + macOS `MetalDisplayPacer` (`60→58`, `120→116`, `144→139`, `240→232` Hz); wall-clock 120 Hz pacing verified (`42.15 ms` vs `41.67 ms`) |
+| **Adapter Foundations** (`adapters/`) | **Core Verified** | `adapters/d3dmetal/upscaler_bridge.hpp` (`UpscalerFramePacket`); `adapters/dxvk/swapchain_ab_ledger.hpp` (`SwapchainAbLedger`, `5/5` tests); live Step 11E still `NOT READY` |
+| **Metal RIFE v4.26 Backend** (`src/metal/rife_model.*`) | **Offline / Synthetic** | **8.61×** faster model load (`5.89 ms`), fused warp+postprocess kernel, [docs/TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) |
+| **Live 30→60 Alpha (`R189` & `FfxMetalFXLiveProvider`)** | **Internal Prototype** | `R189` `1440` res: `14,914/14,914/0` `SOURCE`, `0.256%` misses, unanimous `PREFER_FG_ON` ([DECISIONS.md](DECISIONS.md)); drop-in `FfxMetalFXLiveProvider` smoke-verified on `x86_64` & `arm64` |
 | **External Alpha Gate** | **HELD** | `HOLD_FOR_FREEZE_ROOT_CAUSE` — requires root-cause fix or bounded mitigation ([TASKS.md](TASKS.md)) |
-| **Alternative Base-M3 Backends (`R193–R212`)** | **Deferred** | `VTFrameProcessor`, `Vision`, `0.25×` RIFE, & pyramid flow rejected on quality/perf gates |
-| **DXMT / DXVK / 60→120 Hz** | **Stopped / Not Attempted** | DXMT `STOP`; DXVK `11E NOT READY` ([Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md)) |
 
 ---
 
 ## Performance & Code Size
 
-Recent core SDK and Metal backend optimizations (`Release` `-O3`, Apple M3, median of 3 runs):
+Idle Apple M3 GPU pipeline comparison (`1472×960`, median GPU time) and core SDK startup optimizations (`Release` `-O3`):
+
+```mermaid
+xychart-beta
+    title "1472x960 Apple M3 GPU Cost (ms — lower is better)"
+    x-axis ["OF / Matcher", "HUD / Post", "Full Pipeline"]
+    y-axis "Milliseconds (ms)" 0 --> 22
+    bar [8.75, 0.0, 15.0]
+    bar [2.60, 0.28, 7.06]
+```
+
+*`R189` cold baseline (`8.75 ms` `r110CoarseMatch`, `~15.0 ms` cold / `20.7 ms` late-session combined) vs. `FFX_METALFX` (`2.60 ms` `8×8` OF v5 + `0.04 ms` SCD + `0.28 ms` separable HUD + `MTLFXFrameInterpolator` = `7.06 ms` p50).*
 
 ```mermaid
 xychart-beta
@@ -62,18 +79,7 @@ xychart-beta
     bar [5.9, 6.5]
 ```
 
-*Baseline (`f5a3b34`) vs. Current (`main`): `MetalRifeModel::load` **50.67 ms → 5.89 ms (8.61×)**; `Device::create` **51.10 ms → 6.46 ms (7.91×)**.*
-
-```mermaid
-xychart-beta
-    title "Core Library Lines of Code (src/ — lower is better)"
-    x-axis ["c_api.cpp", "metal_backend + shaders", "rife_model", "scheduler", "other core"]
-    y-axis "Lines of Code" 0 --> 2500
-    bar [2316, 2365, 1410, 758, 1207]
-    bar [1260, 1295, 925, 638, 989]
-```
-
-*Total `src/` reduced from **8,056 → 5,107 lines (−36.6%)** while keeping the public C ABI intact and `-Wall -Wextra -Wpedantic` warning-free. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the full audit, hardware ceilings, and formal invariant proofs.*
+*Baseline (`f5a3b34`) vs. `RIFE` (`main`): `MetalRifeModel::load` **50.67 ms → 5.89 ms (8.61×)**; `Device::create` **51.10 ms → 6.46 ms (7.91×)**.*
 
 ---
 
@@ -91,11 +97,22 @@ xychart-beta
 cmake -S . -B build -G Ninja
 cmake --build build
 
-# 2. Run all 7 C++ / Metal / property / model-checker test suites
+# 2. Run all 10 C++ / Metal / property / model-checker test suites
 ctest --test-dir build --output-on-failure
 
 # 3. Run Python benchmark & metric unit tests (45 tests, stdlib only)
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_benchmark_metrics.py
+```
+
+### Selecting the Metal Backend
+
+```sh
+# Zero-weights FidelityFX Optical Flow v5 + SCD + MetalFX + HUD stability (x86_64 & arm64):
+export FRAMEGEN_METAL_BACKEND=FFX_METALFX
+
+# Or default Practical-RIFE v4.26 (requires local .fgweights):
+export FRAMEGEN_METAL_BACKEND=RIFE
+export FRAMEGEN_METAL_MODEL_VARIANT=QUALITY   # or BALANCED
 ```
 
 <details>
@@ -108,56 +125,22 @@ cmake --build build-core
 ctest --test-dir build-core --output-on-failure
 ```
 
-**Metal preview app** (requires local weights at `models/local/rife-v4.26/rife-v4.26.fgweights` or `FRAMEGEN_MODEL_WEIGHTS`):
+**Metal preview app:**
 ```sh
 open build/adapters/test-metal/framegen-test-metal.app
-# Optional precision: FRAMEGEN_METAL_MODEL_VARIANT=QUALITY|BALANCED (default: QUALITY)
 ```
 
 **Synthetic benchmark & pacing simulation:**
 ```sh
-cmake -S . -B build -G Ninja -DFRAMEGEN_BUILD_TOOLS=ON
-cmake --build build --target framegen-benchmark-metal
-python3 tools/benchmark/bench.py run \
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DFRAMEGEN_BUILD_TOOLS=ON
+cmake --build build-release --target framegen-benchmark-metal
+FRAMEGEN_METAL_BACKEND=FFX_METALFX python3 tools/benchmark/bench.py run \
   --corpus tools/benchmark/corpus/synthetic-motion/manifest.json \
-  --backend build/tools/benchmark/framegen-benchmark-metal \
-  --output test-results/benchmarks/rife-v4.26-raw-synthetic-motion.json
+  --backend build-release/tools/benchmark/framegen-benchmark-metal \
+  --output test-results/benchmarks/ffx-metalfx-synthetic-motion.json
 
-build/tests/framegen-pacing-host
+build-release/tests/framegen-pacing-host
 ```
-
-</details>
-
----
-
-## Live 30→60 Alpha (`R189`)
-
-The live integration in [`experiments/metalfx_frame_interpolator_R93/`](experiments/metalfx_frame_interpolator_R93/) captures source frames on the GPU, computes coarse-to-fine motion vectors, and interpolates via `MTLFXFrameInterpolator` directly into `CAMetalLayer`.
-
-- **Recommended Setting (`R215`):** `1440` horizontal (`1440×956`) — gives `14,914/14,914/0` `SOURCE`, `0.256%` deadline misses, `0.559%` `droppedInternal`, and unanimous `PREFER_FG_ON` across all 4 test categories.
-- **20.4-min Soak (`R189` at `1470×956`):** `32,871/32,871` `SOURCE`, `0` ordering violations, `0` `nextDrawableNil`, `8.75–9.07 ms` cold / `12.17 ms` late-session `estimatorGpuExec` median.
-- **Protected Regions:** `R165` status bars, `R170` letterbox borders, and opt-in `R185` Souls counter ROI.
-- **Open Blocker (`HOLD_FOR_FREEZE_ROOT_CAUSE`):** Opportunistic freeze witness capture (`r213_freeze_witness.py`) is diagnostic only; external alpha requires a root-cause fix or reviewed bounded mitigation.
-
-<details>
-<summary>R193–R212 Alternative Backend Evaluation & Historical Milestones (R121–R139)</summary>
-
-| Rounds | Investigated Path | Outcome | Primary Rejection Reason |
-| --- | --- | --- | --- |
-| **R193–R194** | Single-scale `R108`/`R189` coarse block tuning | **Closed** | Fixing fast foreground ghosting broke `2–4 px` slow camera pans |
-| **R196–R197** | Apple `VTFrameProcessor` (`x86_64`) & `Vision` flow | **Closed** | `VT` unsupported under Rosetta; `Vision` `18.3 ms` + `0.365` foreground error |
-| **R199** | Post-MetalFX 6-hypothesis spatial MV repair | **Closed** | Regressed `tarnished_torso_tabard` (`0.812 < 0.820`) |
-| **R200** | Full-res `1470×956` Metal FP16 RIFE (`rife-v4.26`) | **Closed** | `91.95 ms` GPU median and `+771 MiB` working set on Apple M3 |
-| **R204–R205** | `0.25×` flow-only RIFE + `MTLFX` / warp | **Closed** | `29.7%–94.8%` slow-pan collapse + `12.6×` contended GPU scaling (`31.83 ms`) |
-| **R206** | Stateless relative-contrast HUD mask | **Parked** | `ov=0` on single-frame `MTLFX` (`ROUTE_E` insufficient evidence) |
-| **R207** | 3-level analytical pyramid flow + custom warp | **Closed** | `12.271 ms` idle GPU (`> 6.5 ms` stop) and worse `R176` EPE than `R189` |
-| **R208** (`<= 720p`) | Downscaled native `arm64` ANE `VTFrameProcessor` | **`REJECTED`** | Blur, `MTLFXSpatialScaler` oversharpening, `30×–63×` slow-pan MAE, `151/255` HUD bleed |
-| **R208 / R212** (`1472×960`) | Full-res native `arm64` `VTFrameProcessor` | **`REJECTED`** | `ONLY_420V_SUPPORTED`; `~98%` slow-pan error & `bg_only` breakdown |
-
-- **R121–R122:** Overlapped GPU execution cut source cadence impact to `+0.01%`.
-- **R123–R135:** Decoupled display pump, transactional source ownership, and fixed-latency 30→60 scheduling.
-- **R136–R139:** Fixed `1.27 s` pump starvation (`183 ms` max gap post-fix) and built the first reversible D3DMetal alpha candidate.
-- **Closed Renderer Routes:** GPTK4/D3DMetal proxy (`PARTIAL PASS`), DXMT (`STOP`), DXVK-MacOS ([Step 11 Closeout](docs/reports/step11-closeout/reconciliation.md)).
 
 </details>
 
@@ -166,14 +149,14 @@ The live integration in [`experiments/metalfx_frame_interpolator_R93/`](experime
 ## Repository Layout
 
 ```text
-include/framegen/    Public C ABI and C++ backend SPI
-src/                 Core, Metal backend, pacing, quality, diagnostics
-adapters/            test-metal preview host; d3dmetal, dxmt, dxvk reserved
+include/framegen/    Public C ABI, C++ backend SPI, and pure C++23 VrrFramePacer
+src/                 Core, Metal backend (FFX_METALFX + RIFE + MetalDisplayPacer), pacing, quality
+adapters/            test-metal preview host; d3dmetal upscaler contract; dxvk A/B ledger
 backends/            Reserved algorithm candidates
 tools/               Benchmark runner, synthetic corpus, RIFE conversion tools
-tests/               7 CTest suites (incl. property tests & model checkers) + Python checks
-docs/                Architecture, verification, benchmark, HUD, temporal quality, round reports
-experiments/         Live R127/R189 alpha runtime & local R&D harnesses (evidence gitignored)
+tests/               10 CTest suites (incl. property/model, Metal OF/SCD/HUD, VRR, DXVK ledger) + Python checks
+docs/                Architecture, verification, benchmark, HUD, temporal quality, provenance, round reports
+experiments/         Live R127/R189/FfxMetalFXLiveProvider prototypes & local R&D harnesses
 ```
 
 > [!NOTE]
@@ -189,12 +172,26 @@ experiments/         Live R127/R189 alpha runtime & local R&D harnesses (evidenc
 | [docs/VERIFICATION.md](docs/VERIFICATION.md) | Performance benchmarks, LOC audit, property tests, and formal invariant proofs |
 | [DECISIONS.md](DECISIONS.md) | Accepted engineering constraints, `R189` promotion, and `R193–R208` deferral |
 | [TASKS.md](TASKS.md) | Open external-alpha freeze gate (`HOLD_FOR_FREEZE_ROOT_CAUSE`) & Alpha-1 checks |
-| [ROADMAP.md](ROADMAP.md) | Phase status, Alpha-1 deferral on `R189`, and reopen criteria |
+| [ROADMAP.md](ROADMAP.md) | Phase status, `FFX_METALFX` integration, and Step 11E reopen criteria |
 | [docs/BENCHMARK.md](docs/BENCHMARK.md) | Synthetic corpus format, metrics, and evaluation limits |
 | [docs/HUD_PRESERVATION.md](docs/HUD_PRESERVATION.md) | Explicit UI-plane and automatic HUD confidence masking |
 | [docs/TEMPORAL_QUALITY.md](docs/TEMPORAL_QUALITY.md) | Synthetic temporal quality benchmarks |
 | [PROVENANCE.md](PROVENANCE.md) | Third-party licenses, model weights, and rights records |
 
-- **Clean-Room & Core Independence:** `src/` and `include/` never depend on Highball, Wine, D3DMetal, DXMT, or DXVK, and contain zero third-party GPL-3.0 or proprietary frame-generation code.
+- **Clean-Room & Core Independence:** `src/` and `include/` never depend on Highball, Wine, D3DMetal, DXMT, or DXVK, and contain zero GPL-3.0 or proprietary frame-generation code.
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md). Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
 - **License:** [Apache License 2.0](LICENSE).
+
+---
+
+## Credits & Acknowledgements
+
+FG-Metal builds on and learned from the following open-source projects (all third-party provenance and license notices are tracked in [PROVENANCE.md](PROVENANCE.md)):
+
+- **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (MIT) — Optical Flow v5 (`ffx_opticalflow`) and histogram-based Scene Change Detection (`SCD`) compute algorithms ported to Metal Shading Language in [`src/metal/ffx_optical_flow.metal`](src/metal/ffx_optical_flow.metal).
+- **[Practical-RIFE](https://github.com/hzwer/Practical-RIFE)** (MIT) — RIFE v4.26 `IFNet_HDv3` model architecture and reference weights used by the Metal RIFE backend.
+- **[MetalGoose](https://github.com/Stallion77RepoOfficial/MetalGoose)** (GPL-3.0, architectural inspiration only — zero GPL code copied) — Inspired our Apple Silicon `VTMotionEstimationSession` Media Engine feasibility probe and clean-room Apache-2.0 stateless thin-stroke static HUD stability pass.
+- **[fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)** (MIT display hook) — Inspired the Auto-VRR refresh-rate detection, `CAMetalLayer.displaySyncEnabled` policy management, and hybrid sleep/yield `nextDrawable` pacing in `VrrFramePacer` / `MetalDisplayPacer`.
+- **[MetalDuck](https://github.com/Nycolazs/MetalDuck)** (MIT) — Reference for macOS Metal frame-generation pipelines and adaptive headroom pacing.
+- **[rdr2-mac-framegen](https://github.com/harpjo60-lgtm/rdr2-mac-framegen)** (MIT) — Inspired the `UpscalerFramePacket` / game-supplied motion-vector & depth handoff to `MTLFXFrameInterpolator` in [`adapters/d3dmetal/upscaler_bridge.hpp`](adapters/d3dmetal/upscaler_bridge.hpp).
+- **[lsfg-vk](https://git.lsfg-vk.dev/lsfg-vk-archive)** (`v1.0.0`, MIT) — Reference for Vulkan swapchain A/B slot interception and lifecycle design in [`adapters/dxvk/swapchain_ab_ledger.hpp`](adapters/dxvk/swapchain_ab_ledger.hpp) *(zero Lossless Scaling proprietary material is used or permitted)*.
