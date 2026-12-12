@@ -45,7 +45,7 @@ flowchart LR
 
 | Track | Status | Key Evidence |
 | --- | --- | --- |
-| **Core SDK & C ABI** (`src/`, `include/`) | **Verified** | **`10/10` CTest** (incl. property tests, BFS model checkers, Metal OF/SCD/HUD, VRR pacer, DXVK ledger), **`45/45` Python metric tests**, **`8/8` Core-only non-Metal CTest** |
+| **Core SDK & C ABI** (`src/`, `include/`) | **Verified** | **`10/10` CTest** (incl. property tests, BFS model checkers, Metal OF/SCD/HUD, VRR pacer, DXVK ledger), **`50/50` Python metric tests**, **`8/8` Core-only non-Metal CTest** |
 | **`FFX_METALFX` Backend** (`src/metal/ffx_optical_flow.*`) | **Verified (`x86_64` + `arm64`)** | `7.06–7.12 ms` idle M3 p50 full pipeline at `1472×960` (`2.60 ms` OF v5 + `0.04 ms` SCD + `0.28 ms` HUD + MetalFX); collapses `R176` helmet ghosting `3 peaks → 1`; C ABI & `FrameGenerator` tested |
 | **Auto-VRR Frame Pacer** (`src/pacing/`, `src/metal/`) | **Verified** | Pure C++23 `VrrFramePacer` + macOS `MetalDisplayPacer` (`60→58`, `120→116`, `144→139`, `240→232` Hz); wall-clock 120 Hz pacing verified (`42.15 ms` vs `41.67 ms`) |
 | **Adapter Foundations** (`adapters/`) | **Core Verified** | `adapters/d3dmetal/upscaler_bridge.hpp` (`UpscalerFramePacket`); `adapters/dxvk/swapchain_ab_ledger.hpp` (`SwapchainAbLedger`, `5/5` tests); live Step 11E still `NOT READY` |
@@ -100,7 +100,7 @@ cmake --build build
 # 2. Run all 10 C++ / Metal / property / model-checker test suites
 ctest --test-dir build --output-on-failure
 
-# 3. Run Python benchmark & metric unit tests (45 tests, stdlib only)
+# 3. Run Python benchmark & metric unit tests (50 tests, stdlib only)
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test_benchmark_metrics.py
 ```
 

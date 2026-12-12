@@ -45,7 +45,7 @@ struct FfxOpticalFlowParams {
 
 struct FfxScdParams {
     float threshold;
-    uint  reserved0;
+    uint  resetHistory;
     uint  reserved1;
     uint  reserved2;
 };
@@ -177,9 +177,9 @@ kernel void ffx_of_scd_histogram(
 // -----------------------------------------------------------------------------
 kernel void ffx_of_scd_divergence(
     device atomic_uint*    globalHist [[buffer(0)]],
-    device float*          prevHist   [[buffer(1)]],
-    device atomic_uint*    scdTemp    [[buffer(2)]],
-    device atomic_uint*    scdOutput  [[buffer(3)]],
+    device const float*    prevHist   [[buffer(1)]],
+    device float*          nextHist   [[buffer(2)]],
+    device uint*           scores     [[buffer(3)]],
     constant FfxScdParams& params     [[buffer(4)]],
     uint2 groupId  [[threadgroup_position_in_grid]],
     uint  localIdx [[thread_index_in_threadgroup]])
@@ -238,7 +238,7 @@ kernel void ffx_of_scd_divergence(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float currProb = filteredHistogram[localIdx] / tempBuffer[0];
-    float prevProb = max(prevHist[histIdx], 1e-7f);
+    float prevProb = params.resetHistory ? 1.0f / 256.0f : max(prevHist[histIdx], 1e-7f);
 
     tempBuffer2[localIdx] = float2(
         currProb * log(currProb / prevProb),
@@ -258,45 +258,34 @@ kernel void ffx_of_scd_divergence(
         if (localIdx == 0u) {
             float resFloat = 1.0f - exp(-(abs(s2.x) + abs(s2.y)));
             uint resUInt = uint((resFloat / 9.0f) * 1000000.0f);
-            atomic_fetch_add_explicit(&scdTemp[groupId.y], resUInt, memory_order_relaxed);
-
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-            uint oldFinished = atomic_fetch_add_explicit(&scdOutput[2], 1u, memory_order_relaxed);
-            if (oldFinished == 26u) {
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                uint r0 = atomic_load_explicit(&scdTemp[0], memory_order_relaxed);
-                uint r1 = atomic_load_explicit(&scdTemp[1], memory_order_relaxed);
-                uint r2 = atomic_load_explicit(&scdTemp[2], memory_order_relaxed);
-                float sceneChangeValue = float(min(r0, min(r1, r2))) / 1000000.0f;
-
-                uint history = atomic_load_explicit(&scdOutput[1], memory_order_relaxed) << 1u;
-                uint isCut = (sceneChangeValue >= params.threshold) ? 1u : 0u;
-                if (isCut != 0u) history |= 1u;
-
-                atomic_store_explicit(&scdOutput[0], as_type<uint>(sceneChangeValue), memory_order_relaxed);
-                atomic_store_explicit(&scdOutput[1], history, memory_order_relaxed);
-                atomic_store_explicit(&scdOutput[2], 0u, memory_order_relaxed);
-                atomic_store_explicit(&scdOutput[3], isCut, memory_order_relaxed);
-
-                atomic_store_explicit(&scdTemp[0], 0u, memory_order_relaxed);
-                atomic_store_explicit(&scdTemp[1], 0u, memory_order_relaxed);
-                atomic_store_explicit(&scdTemp[2], 0u, memory_order_relaxed);
-            }
+            scores[groupId.y * 9u + groupId.x] = resUInt;
         }
     }
-
-    if (groupId.y == 1u) {
-        prevHist[histIdx] = currProb;
-    }
+    if (groupId.y == 1u) nextHist[histIdx] = currProb;
 }
 
-kernel void ffx_of_scd_reset_prev_hist(
-    device float* prevHist [[buffer(0)]],
+// All three shifts must see the same previous histogram. Publish the new
+// history only after the entire divergence dispatch has finished.
+kernel void ffx_of_scd_commit(
+    device float*          prevHist  [[buffer(0)]],
+    device const float*    nextHist  [[buffer(1)]],
+    device const uint*     scores    [[buffer(2)]],
+    device uint*           output    [[buffer(3)]],
+    constant FfxScdParams& params    [[buffer(4)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (gid < 9u * 256u) {
-        prevHist[gid] = 1.0f / 256.0f;
-    }
+    if (gid < 9u * 256u) prevHist[gid] = nextHist[gid];
+    if (gid != 0u) return;
+
+    uint3 total = 0u;
+    for (uint i = 0; i < 9u; ++i)
+        total += uint3(scores[i], scores[i + 9u], scores[i + 18u]);
+    float value = float(min(total.x, min(total.y, total.z))) / 1000000.0f;
+    uint cut = value >= params.threshold ? 1u : 0u;
+    output[0] = as_type<uint>(value);
+    output[1] = (params.resetHistory ? 0u : output[1] << 1u) | cut;
+    output[2] = 0u;
+    output[3] = cut;
 }
 
 kernel void ffx_of_fill_depth(

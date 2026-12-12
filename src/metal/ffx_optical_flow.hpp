@@ -14,6 +14,8 @@
 
 namespace framegen::metal::detail {
 
+struct FfxKernels;
+
 /// GPU-native coarse-to-fine Optical Flow v5 + Scene Change Detection (MIT FidelityFX)
 /// paired with a clean-room separable static HUD stability pass (Apache-2.0) and
 /// optional MTLFXFrameInterpolator encoding.
@@ -32,6 +34,12 @@ public:
     };
 
     [[nodiscard]] static Result<std::unique_ptr<FfxOpticalFlowPipeline>> create(id<MTLDevice> device);
+
+    // Pipeline states are immutable and device-specific. Each stream owns
+    // separate SCD buffers, textures and MetalFX interpolation history.
+    [[nodiscard]] static Result<std::shared_ptr<const FfxKernels>> compile(id<MTLDevice> device);
+    [[nodiscard]] static Result<std::unique_ptr<FfxOpticalFlowPipeline>> create_stream(
+        std::shared_ptr<const FfxKernels> kernels);
 
     ~FfxOpticalFlowPipeline();
     FfxOpticalFlowPipeline(const FfxOpticalFlowPipeline&) = delete;
@@ -98,6 +106,11 @@ public:
     [[nodiscard]] id<MTLTexture> fullres_motion_texture() const noexcept;
 
 private:
+    Result<void> interpolate(id<MTLCommandBuffer> command_buffer, id<MTLTexture> prev_color,
+                             id<MTLTexture> curr_color, id<MTLTexture> out_color,
+                             float delta_time, bool reset_history, const Options& opts,
+                             const GameMotionInputs* supplied);
+
     struct Impl;
     explicit FfxOpticalFlowPipeline(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;

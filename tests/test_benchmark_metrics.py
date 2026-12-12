@@ -507,6 +507,72 @@ class BenchmarkMetricTests(unittest.TestCase):
                     except ProcessLookupError:
                         pass
 
+    def test_packed_and_loose_fixture_have_the_same_identity(self) -> None:
+        import shutil
+
+        root = BENCH_PATH.parent / "corpus" / "synthetic-motion"
+        packed = bench.validate_corpus(root / "manifest.json")
+        with tempfile.TemporaryDirectory() as directory:
+            loose = Path(directory)
+            for name in ("manifest.json", "scene.py"):
+                shutil.copyfile(root / name, loose / name)
+            for name, data in bench.packed_fixture(root).items():
+                (loose / name).parent.mkdir(exist_ok=True)
+                (loose / name).write_bytes(data)
+            original = bench.validate_corpus(loose / "manifest.json")
+            self.assertEqual(packed["content_sha256"], original["content_sha256"])
+            self.assertEqual(packed["frames"], original["frames"])
+
+    def test_invalid_packed_fixture_rejected(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, size in (("../escape", 1), ("frames/f000.ppm", 4 * 1024 * 1024 + 1)):
+                with zipfile.ZipFile(root / "fixture.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(name, bytes(size))
+                with self.assertRaisesRegex(ValueError, "invalid packed fixture entry"):
+                    bench.packed_fixture(root)
+
+    def test_packed_fixture_snapshot_and_rejection(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "fixture.zip"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("frames/f000.ppm", b"snapshot")
+            read = bench.corpus_reader(root)
+            path.write_bytes(b"interrupted")
+            self.assertEqual(read("frames/f000.ppm", 8, "image")[1], b"snapshot")
+            for name in ("../manifest.json", "frames/unknown.ppm"):
+                with self.assertRaises(ValueError):
+                    read(name, 8, "image")
+            with self.assertRaises(ValueError):
+                read("frames/f000.ppm", 7, "image")
+            with self.assertRaises(ValueError):
+                bench.packed_fixture(root)
+
+    def test_mask_union_preserves_padding_and_rejects_different_lengths(self) -> None:
+        masks = (bytes([0, 255, 0, 0]), bytes([255, 0, 0, 0]), bytes([0, 0, 0, 0]))
+        self.assertEqual(bench._union_mask(*masks), bytes([255, 255, 0, 0]))
+        self.assertEqual(bench._mask_union_pixel_count(*masks), 2)
+        with self.assertRaises(ValueError):
+            bench._union_mask(*masks, bytes(3))
+
+    def test_masked_ssim_matches_full_frame_pooling(self) -> None:
+        from unittest.mock import patch
+
+        rng = random.Random(42)
+        for w, h in ((1, 17), (25, 19), (34, 33)):
+            a, b = (rng.randbytes(w * h * 3) for _ in range(2))
+            for x, y in ((w - 1, h - 1), (w // 2, h // 2)):
+                mask = bytearray(w * h)
+                mask[y * w + x] = 255
+                cropped = bench.evaluate_frame(a, b, bytes(mask), w, h)
+                with patch.object(bench, "_mask_bounds", return_value=(0, 0, w, h)):
+                    self.assertEqual(cropped, bench.evaluate_frame(a, b, bytes(mask), w, h))
+
     def test_timestamp_planning_preserves_epoch_nanoseconds(self) -> None:
         corpus = bench.validate_corpus(
             ROOT / "tools" / "benchmark" / "corpus" / "synthetic-motion" / "manifest.json")

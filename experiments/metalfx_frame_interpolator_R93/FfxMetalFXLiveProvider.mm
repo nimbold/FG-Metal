@@ -7,6 +7,7 @@
 #include "metal_display_pacer.hpp"
 
 #include <memory>
+#include <mutex>
 
 namespace {
 
@@ -22,7 +23,8 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
 @implementation FfxMetalFXLiveProvider {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
-    id<MTLTexture> _outputTexture;
+    std::mutex _streamMutex;
+    MTLPixelFormat _format;
     NSUInteger _width;
     NSUInteger _height;
     BOOL _historyValid;
@@ -50,8 +52,8 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
         if (error) *error = make_ns_error(1, "MTLFXFrameInterpolator is not supported on this device/OS");
         return nil;
     }
-    if (width < 64 || height < 64) {
-        if (error) *error = make_ns_error(2, "Dimensions must be at least 64x64");
+    if (width < 64 || height < 64 || width > 16384 || height > 16384) {
+        if (error) *error = make_ns_error(2, "Dimensions must be between 64 and 16384");
         return nil;
     }
 
@@ -75,19 +77,7 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
         return nil;
     }
 
-    MTLTextureDescriptor *outDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                           width:width
-                                                          height:height
-                                                       mipmapped:NO];
-    outDesc.storageMode = MTLStorageModePrivate;
-    outDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    _outputTexture = [device newTextureWithDescriptor:outDesc];
-    if (!_outputTexture) {
-        if (error) *error = make_ns_error(6, "Failed to allocate output texture");
-        return nil;
-    }
-
+    _format = MTLPixelFormatBGRA8Unorm;
     _device = device;
     _width = width;
     _height = height;
@@ -100,29 +90,31 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
                                        currentColor:(id<MTLTexture>)currentColor
                                           deltaTime:(float)deltaTime
                                               error:(NSError * _Nullable * _Nullable)error {
-    if (!previousColor || !currentColor || !_pipeline) {
+    std::scoped_lock lock(_streamMutex);
+    if (!previousColor || !currentColor || !_pipeline || currentColor.device != _device ||
+        previousColor.device != _device || previousColor.pixelFormat != currentColor.pixelFormat ||
+        previousColor.width != currentColor.width || previousColor.height != currentColor.height ||
+        currentColor.width < 64 || currentColor.height < 64 ||
+        (currentColor.pixelFormat != MTLPixelFormatRGBA8Unorm &&
+         currentColor.pixelFormat != MTLPixelFormatBGRA8Unorm &&
+         currentColor.pixelFormat != MTLPixelFormatRGBA16Float)) {
         if (error) *error = make_ns_error(7, "Invalid textures or uninitialized provider");
         return nil;
     }
 
+    // Returned textures can outlive the next call, including GPU consumers
+    // on a different queue. Only private pipeline scratch may be reused.
     const NSUInteger w = currentColor.width;
     const NSUInteger h = currentColor.height;
-    if (w != _width || h != _height || currentColor.pixelFormat != _outputTexture.pixelFormat) {
-        _width = w;
-        _height = h;
-        _historyValid = NO;
-        MTLTextureDescriptor *outDesc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:currentColor.pixelFormat
-                                                               width:w
-                                                              height:h
-                                                           mipmapped:NO];
-        outDesc.storageMode = MTLStorageModePrivate;
-        outDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        _outputTexture = [_device newTextureWithDescriptor:outDesc];
-        if (!_outputTexture) {
-            if (error) *error = make_ns_error(8, "Failed to reallocate output texture on resize");
-            return nil;
-        }
+    MTLTextureDescriptor *outDesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:currentColor.pixelFormat
+                                                           width:w height:h mipmapped:NO];
+    outDesc.storageMode = MTLStorageModePrivate;
+    outDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> output = [_device newTextureWithDescriptor:outDesc];
+    if (!output) {
+        if (error) *error = make_ns_error(8, "Failed to allocate output texture");
+        return nil;
     }
 
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
@@ -135,9 +127,10 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
     opts.enable_scd = true;
     opts.enable_hud_stability = true;
 
-    const bool reset = (_historyValid == NO);
+    const bool reset = !_historyValid || w != _width || h != _height || currentColor.pixelFormat != _format;
+    _historyValid = NO;
     if (auto r = _pipeline->encode_interpolate(
-            cb, previousColor, currentColor, _outputTexture, deltaTime, reset, opts);
+            cb, previousColor, currentColor, output, deltaTime, reset, opts);
         !r) {
         if (error) *error = make_ns_error(10, r.error().message.c_str());
         return nil;
@@ -150,15 +143,20 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
         return nil;
     }
 
+    _width = w;
+    _height = h;
+    _format = currentColor.pixelFormat;
     _historyValid = YES;
-    return _outputTexture;
+    return output;
 }
 
 - (void)invalidateHistory {
+    std::scoped_lock lock(_streamMutex);
     _historyValid = NO;
 }
 
 - (BOOL)historyValid {
+    std::scoped_lock lock(_streamMutex);
     return _historyValid;
 }
 

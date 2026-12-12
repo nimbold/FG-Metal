@@ -7,81 +7,74 @@ import argparse
 import hashlib
 import json
 import pathlib
-import re
-import subprocess
 import tempfile
 from typing import Any
 
+if __package__:
+    from . import bench
+else:
+    import bench
+
 
 def parse_ppm(path: pathlib.Path, width: int, height: int) -> bytes:
-    payload = path.read_bytes()
-    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", payload)
-    if header is None:
-        raise ValueError(f"invalid P6 output: {path}")
-    actual_width, actual_height, max_value = map(int, header.groups())
-    pixels = payload[header.end():]
-    if (actual_width, actual_height, max_value) != (width, height, 255):
-        raise ValueError(f"unexpected PPM dimensions or range: {path}")
-    if len(pixels) != width * height * 3:
-        raise ValueError(f"unexpected PPM payload length: {path}")
+    w, h, pixels = bench.read_image(path, width, height)
+    if (w, h) != (width, height):
+        raise ValueError(f"unexpected PPM dimensions: {path}")
     return pixels
 
 
-def parse_pgm_mask(path: pathlib.Path, width: int, height: int) -> bytes:
-    payload = path.read_bytes()
-    header = re.match(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s", payload)
-    if header is None:
-        raise ValueError(f"invalid P5 mask: {path}")
-    actual_width, actual_height, max_value = map(int, header.groups())
-    pixels = payload[header.end():]
-    if (actual_width, actual_height, max_value) != (width, height, 255):
-        raise ValueError(f"unexpected PGM dimensions or range: {path}")
-    if len(pixels) != width * height or any(value not in (0, 255) for value in pixels):
-        raise ValueError(f"unexpected PGM mask payload: {path}")
-    return pixels
-
-
-def safe_frame_path(root: pathlib.Path, relative: str) -> pathlib.Path:
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root.resolve()):
-        raise ValueError(f"frame path escapes corpus directory: {relative}")
-    if not path.is_file():
-        raise ValueError(f"missing frame: {relative}")
-    return path
+def prepare_inputs(root: pathlib.Path, manifest: dict[str, Any], indices: list[int],
+                   directory: pathlib.Path) -> tuple[list[pathlib.Path], list[bytes]]:
+    """Stage the same validated inputs for both views without executing providers."""
+    read = bench.corpus_reader(root)
+    width = bench._positive_int(manifest["width"], "width")
+    height = bench._positive_int(manifest["height"], "height")
+    frames = {frame["index"]: frame for frame in manifest["frames"]}
+    if len(frames) != len(manifest["frames"]) or any(
+            type(frame["timestamp_ns"]) is not int or not 0 <= frame["timestamp_ns"] <= bench.MAX_TIMESTAMP_NS
+            for frame in frames.values()):
+        raise ValueError("invalid frame indices or timestamps")
+    paths, masks = [], []
+    for index in indices:
+        path, data = read(frames[index]["path"], width * height * 3 + bench.NETPBM_HEADER_LIMIT_BYTES, "image")
+        w, h, rgb = bench._parse_netpbm(data, path, b"P6", 3)
+        if (w, h) != (width, height):
+            raise ValueError(f"unexpected dimensions: {path}")
+        staged = directory / f"input-{index}.ppm"
+        bench._write_ppm(staged, w, h, rgb)
+        paths.append(staged)
+    for left, right in zip(indices, indices[1:]):
+        midpoint, remainder = divmod(left + right, 2)
+        if remainder or midpoint not in frames:
+            raise ValueError(f"source pair {left},{right} has no exact midpoint HUD mask")
+        path, data = read(frames[midpoint]["masks"]["hud"], width * height + bench.NETPBM_HEADER_LIMIT_BYTES, "hud")
+        masks.append(bench._validate_mask_data(data, path, width, height, "hud", 0))
+    return paths, masks
 
 
 def run_mask_view(
     runner: pathlib.Path,
-    root: pathlib.Path,
+    inputs: tuple[list[pathlib.Path], list[bytes]],
     manifest: dict[str, Any],
     indices: list[int],
     debug_view: str,
     temporary_directory: pathlib.Path,
 ) -> tuple[list[float], list[float], list[dict[str, int]], dict[str, Any]]:
-    frames = {int(frame["index"]): frame for frame in manifest["frames"]}
+    frames = {frame["index"]: frame for frame in manifest["frames"]}
+    source_paths, target_masks = inputs
     output_paths: list[pathlib.Path] = []
-    target_masks: list[bytes] = []
     jobs: list[str] = []
     for pair_number, (previous_index, current_index) in enumerate(
         zip(indices, indices[1:])
     ):
         previous = frames[previous_index]
         current = frames[current_index]
-        target_index = (previous_index + current_index) // 2
-        target = frames.get(target_index)
-        if target is None or target_index * 2 != previous_index + current_index:
-            raise ValueError(
-                f"source pair {previous_index},{current_index} has no exact midpoint HUD mask"
-            )
-        target_masks.append(parse_pgm_mask(
-            safe_frame_path(root, target["masks"]["hud"]),
-            int(manifest["width"]), int(manifest["height"]),
-        ))
+        target = frames[(previous_index + current_index) // 2]
         output_path = temporary_directory / f"{debug_view}-{pair_number}.ppm"
         output_paths.append(output_path)
         fields = (
-            str(safe_frame_path(root, previous["path"])),
-            str(safe_frame_path(root, current["path"])),
+            str(source_paths[pair_number]),
+            str(source_paths[pair_number + 1]),
             str(output_path),
             "0.5",
             "0",
@@ -96,25 +89,15 @@ def run_mask_view(
             debug_view,
             str(target["timestamp_ns"]),
         )
+        if any(any(ch in field for ch in "\r\n\t") for field in fields):
+            raise ValueError("invalid backend request field")
         jobs.append("\t".join(fields))
 
-    completed = subprocess.run(
-        [str(runner), "--server"],
-        input="\n".join(jobs) + "\n",
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=600,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"runner failed for {debug_view}: {completed.stderr.strip()}"
-        )
-    rows = [json.loads(line) for line in completed.stdout.splitlines() if line]
-    if len(rows) != len(output_paths):
-        raise RuntimeError(
-            f"runner returned {len(rows)} rows for {len(output_paths)} mask outputs"
-        )
+    request = temporary_directory / "request.tsv"
+    output = temporary_directory / "results.jsonl"
+    request.write_text("\n".join(jobs) + "\n", encoding="utf-8")
+    bench._run_backend_session(runner, request, output, temporary_directory / "errors.log", 600)
+    rows = list(bench._iter_backend_json_lines(output, len(output_paths)))
 
     images = [
         parse_ppm(path, int(manifest["width"]), int(manifest["height"]))
@@ -185,7 +168,7 @@ def main() -> int:
 
     corpus_path = args.corpus.resolve()
     root = corpus_path.parent
-    manifest_bytes = corpus_path.read_bytes()
+    manifest_bytes = bench._read_bounded(corpus_path, bench.MAX_MANIFEST_BYTES, "corpus manifest")
     manifest = json.loads(manifest_bytes)
     runner = args.backend.resolve()
     if not runner.is_file():
@@ -194,18 +177,19 @@ def main() -> int:
     source_indices = [int(index) for index in manifest["source_indices"]]
     if len(source_indices) < 3 or source_indices != sorted(set(source_indices)):
         parser.error("corpus must provide at least three increasing source indices")
-    if any(index not in {int(frame["index"]) for frame in manifest["frames"]}
-           for index in source_indices):
+    frame_indices = {frame["index"] for frame in manifest["frames"]}
+    if any(index not in frame_indices for index in source_indices):
         parser.error("source_indices must refer to declared corpus frames")
 
     with tempfile.TemporaryDirectory(prefix="framegen-hud-mask-") as temporary:
         temporary_directory = pathlib.Path(temporary)
+        inputs = prepare_inputs(root, manifest, source_indices, temporary_directory)
         raw_change, raw_coverage, raw_detection, backend_record = run_mask_view(
-            runner, root, manifest, source_indices, "raw-mask", temporary_directory
+            runner, inputs, manifest, source_indices, "raw-mask", temporary_directory
         )
         stabilized_change, stabilized_coverage, stabilized_detection, _ = run_mask_view(
             runner,
-            root,
+            inputs,
             manifest,
             source_indices,
             "stabilized-mask",

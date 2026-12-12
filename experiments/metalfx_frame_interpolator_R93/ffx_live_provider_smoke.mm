@@ -86,6 +86,10 @@ int main() {
             return 1;
         }
 
+        if (out1 == out2) {
+            std::fprintf(stderr, "FAIL (%s): a retained frame was overwritten\n", arch);
+            return 1;
+        }
         [provider invalidateHistory];
         if ([provider historyValid]) {
             std::fprintf(stderr, "FAIL (%s): expected historyValid == NO after invalidateHistory\n", arch);

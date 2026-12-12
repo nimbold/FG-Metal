@@ -1008,7 +1008,7 @@ int main() {
             sched.note_actual_presentation(dec, std::numeric_limits<std::int64_t>::max());
             PROP_CHECK(sched.diagnostics().p50_added_latency_ns == 0);
         }
-        // Regression: decision_trace_slots_ collision (cap=2) still finds earlier live trace.
+        // Regression: the oldest eligible decision still has a live trace.
         {
             SchedulerConfig cfg{};
             cfg.diagnostics_capacity = 2;
@@ -1023,6 +1023,22 @@ int main() {
             PROP_CHECK(diag.recent_frames[0].decision_id == d1.decision_id);
             PROP_CHECK(diag.recent_frames[0].actual_presentation_ns == 1050);
             (void)d2;
+        }
+        // A request can evict a trace before its decision ages out. Count
+        // the terminal event once without writing into the new request.
+        {
+            PresentationScheduler sched({.diagnostics_capacity = 1});
+            (void)sched.submit_source_frame({1, 1, 0}, 0);
+            const auto d = sched.on_display_opportunity({1, 1000, 900, 800, 1000});
+            const auto request = sched.submit_source_frame({2, 1, 2000}, 2000);
+            PROP_CHECK(request && request->has_value());
+            sched.note_dropped_drawable(d, 2100);
+            sched.note_actual_presentation(d, 2200);
+            const auto diag = sched.diagnostics();
+            PROP_CHECK(diag.dropped_real_frames == 1 && diag.actual_presentations == 0);
+            PROP_CHECK(diag.recent_frames.size() == 1);
+            PROP_CHECK(diag.recent_frames.front().generation_request_id == (**request).request_id);
+            PROP_CHECK(diag.recent_frames.front().drop_timestamp_ns == std::numeric_limits<std::int64_t>::min());
         }
         // Regression: reset_history does not clobber already-presented ticket status.
         {

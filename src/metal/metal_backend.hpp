@@ -21,6 +21,7 @@ namespace framegen::metal::detail {
 
 class MetalRifeModel;
 class FfxOpticalFlowPipeline;
+struct FfxKernels;
 enum class RifeMode : unsigned char;
 enum class MetalEngineKind : unsigned char { rife, ffx_metalfx };
 [[nodiscard]] std::filesystem::path rife_model_weights_path();
@@ -116,7 +117,7 @@ public:
                  id<MTLSharedEvent> completion_event,
                  std::shared_ptr<MetalRifeModel> rife_model,
                  RifeMode rife_mode,
-                 MetalEngineKind engine_kind,
+                 std::shared_ptr<const FfxKernels> ffx_kernels,
                  std::uint64_t device_id);
 
     [[nodiscard]] std::string_view backend_id() const noexcept override;
@@ -137,7 +138,7 @@ private:
     __strong id<MTLSharedEvent> completion_event_;
     std::shared_ptr<MetalRifeModel> rife_model_;
     RifeMode rife_mode_;
-    MetalEngineKind engine_kind_{MetalEngineKind::rife};
+    std::shared_ptr<const FfxKernels> ffx_kernels_;
     std::uint64_t device_id_;
     std::shared_ptr<const std::uint8_t> backend_identity_;
     std::uint64_t next_event_value_{1};

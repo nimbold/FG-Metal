@@ -337,7 +337,7 @@ void check_scenario(const SimulationResult& result) {
 }
 
 void test_terminal_feedback_retention() {
-    for (const auto capacity : {1U, 2U, 32U}) {
+    for (const auto capacity : {1U, 2U, 7U, 32U, 4096U}) {
         PresentationScheduler scheduler({.diagnostics_capacity = capacity});
         check(scheduler.submit_source_frame({1, kClockDomain, 100}, 100).has_value(),
               "feedback property could not seed a real frame");
@@ -362,6 +362,32 @@ void test_terminal_feedback_retention() {
         check(stats.actual_presentations == capacity + 1 && stats.dropped_real_frames == 0,
               "expired, future, or duplicate feedback changed terminal counts");
     }
+}
+
+void test_competing_terminal_callbacks() {
+    constexpr unsigned capacity = 127;
+    PresentationScheduler scheduler({.diagnostics_capacity = capacity});
+    check(scheduler.submit_source_frame({1, kClockDomain, 100}, 100).has_value(), "seed failed");
+    std::vector<PresentationDecision> decisions;
+    for (unsigned i = 0; i < 3 * capacity; ++i) {
+        const auto time = std::int64_t{103} + 10 * i;
+        decisions.push_back(scheduler.on_display_opportunity({1, time - 2, time - 1, time, 10}));
+    }
+    std::thread presented([&] {
+        for (const auto& decision : decisions) scheduler.note_actual_presentation(decision, 5000);
+    });
+    std::thread dropped([&] {
+        for (auto it = decisions.rbegin(); it != decisions.rend(); ++it)
+            scheduler.note_dropped_drawable(*it, 5001);
+    });
+    presented.join();
+    dropped.join();
+    const auto stats = scheduler.diagnostics();
+    check(stats.actual_presentations + stats.dropped_real_frames == capacity,
+          "terminal callbacks escaped the retention window or counted twice");
+    for (const auto& frame : stats.recent_frames)
+        check((frame.actual_presentation_ns == 5000) != (frame.drop_timestamp_ns == 5001),
+              "a retained decision must receive exactly one terminal callback");
 }
 
 void test_arbitrary_interpolation_fraction() {
@@ -762,6 +788,7 @@ void test_concurrent_source_and_display_updates() {
 int main() {
     try {
         test_terminal_feedback_retention();
+        test_competing_terminal_callbacks();
         test_arbitrary_interpolation_fraction();
         test_timestamp_validation_and_pipeline_order();
         test_readiness_without_optional_gpu_timing();

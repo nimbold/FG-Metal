@@ -598,15 +598,10 @@ FrameTrace* PresentationScheduler::find_trace_by_request_locked(
 
 FrameTrace* PresentationScheduler::find_trace_by_decision_locked(std::uint64_t decision_id) noexcept {
     if (decision_id == 0 || trace_count_ == 0) return nullptr;
-    const auto cap = traces_.size();
-    const auto slot = decision_trace_slots_[decision_id % cap];
-    if (slot < trace_count_ && traces_[slot].decision_id == decision_id) return &traces_[slot];
-    const auto start = trace_count_ < cap ? 0 : trace_head_;
-    for (std::size_t i = trace_count_; i > 0; --i) {
-        auto& t = traces_[(start + i - 1) % cap];
-        if (t.decision_id == decision_id) return &t;
-    }
-    return nullptr;
+    // Both callers first admit only the last capacity decisions. Their IDs
+    // have distinct residues, so a mismatch means the trace was recycled.
+    const auto slot = decision_trace_slots_[decision_id % traces_.size()];
+    return slot < trace_count_ && traces_[slot].decision_id == decision_id ? &traces_[slot] : nullptr;
 }
 
 FrameTrace PresentationScheduler::trace_for_generation_locked(

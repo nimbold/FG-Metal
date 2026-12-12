@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "corpus" / "synthetic-motion"
@@ -12,38 +14,27 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
 from scene import HEIGHT, WIDTH, render
 
-FRAMES = ROOT / "frames"
-MASKS = ROOT / "masks"
 HIGH_RATE_FPS = 60.0
 
 
-def write_ppm(path: Path, rgb: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii") + rgb)
-
-
-def write_pgm(path: Path, mask: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(f"P5\n{WIDTH} {HEIGHT}\n255\n".encode("ascii") + mask)
-
-
-def main() -> None:
+def generate(destination: Path) -> None:
     frames = []
-    for index in range(11):
-        rendered = render(float(index))
-        name = f"f{index:03d}.ppm"
-        write_ppm(FRAMES / name, rendered["rgb"])
-        masks = {}
-        for label, data in rendered["masks"].items():
-            filename = f"f{index:03d}-{label}.pgm"
-            write_pgm(MASKS / filename, data)
-            masks[label] = f"masks/{filename}"
-        frames.append({
-            "index": index,
-            "timestamp_ns": round(index * 1_000_000_000 / HIGH_RATE_FPS),
-            "path": f"frames/{name}",
-            "masks": masks,
-        })
+    with zipfile.ZipFile(destination / "fixture.zip", "w") as archive:
+        def add(path: str, magic: str, pixels: bytes) -> str:
+            header = f"{magic}\n{WIDTH} {HEIGHT}\n255\n".encode("ascii")
+            # Fixed timestamps keep repeated builds byte-identical.
+            archive.writestr(zipfile.ZipInfo(path), header + pixels, zipfile.ZIP_DEFLATED)
+            return path
+
+        for index in range(11):
+            rendered = render(float(index))
+            frames.append({
+                "index": index,
+                "timestamp_ns": round(index * 1_000_000_000 / HIGH_RATE_FPS),
+                "path": add(f"frames/f{index:03d}.ppm", "P6", rendered["rgb"]),
+                "masks": {label: add(f"masks/f{index:03d}-{label}.pgm", "P5", data)
+                          for label, data in rendered["masks"].items()},
+            })
 
     manifest = {
         "schema_version": 1,
@@ -77,9 +68,17 @@ def main() -> None:
         ],
         "frames": frames,
     }
-    ROOT.mkdir(parents=True, exist_ok=True)
-    (ROOT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(frames)} synthetic frames and masks to {ROOT}")
+    (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    # A failed render or interrupted ZIP write must leave the working fixture intact.
+    with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+        stage = Path(temporary)
+        generate(stage)
+        for name in ("fixture.zip", "manifest.json"):
+            (stage / name).replace(ROOT / name)
+    print(f"Wrote synthetic frames and masks to {ROOT}")
 
 
 if __name__ == "__main__":

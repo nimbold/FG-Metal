@@ -50,7 +50,9 @@ This runs raw and stabilized mask debug views over one consecutive source-pair t
 
 The default run uses three warmup iterations and 100 measured iterations for each target timestamp. For stateful, temporal comparisons, the persistent Metal server accepts exactly one sample per job and the analyzer replays the full chronological source-pair sequence for each warmup and measured pass. This lets mask history follow the same timeline on every pass; the runner does not repeatedly submit one source pair inside a server job. The default deadline is one high-rate frame period, 1000 / `high_rate_fps` milliseconds. The JSON result is accompanied by a Markdown summary at the same path with a `.md` suffix. The corpus and its assets are validated before launching the backend. Paths must resolve inside the manifest's corpus directory. Manifest, provider code, Netpbm payloads, backend output, result files, and server sessions have size bounds. The analyzer estimates its working set and rejects corpora above the default 6144 MiB `--max-analysis-memory-mib` budget before loading image assets. The estimate is deliberately conservative but is not an operating-system RSS limit; large custom corpora should be run on a host with sufficient memory. Analytic providers are executable Python source and must be trusted before running the benchmark.
 
-Regenerate the small, project-authored synthetic fixture with:
+The synthetic corpus keeps its 11 PPM frames and 198 PGM masks in `fixture.zip`. Both benchmark commands read it directly. The manifest paths and content hashes are unchanged. To use the fixture with a tool that requires loose files, extract the ZIP beside a copy of `manifest.json` and `scene.py` in a separate directory. Custom corpora can continue to use loose files.
+
+Regenerate the synthetic fixture with
 
 ~~~sh
 python3 tools/benchmark/synthetic/generate_fixture.py

@@ -9,16 +9,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
 import platform
+import re
 import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -114,10 +118,9 @@ def _validate_mask_data(data: bytes, path: Path, width: int, height: int,
     mw, mh, raw = _parse_netpbm(data, path, b"P5", 1)
     if (mw, mh) != (width, height):
         raise ValueError(f"{label} mask dimensions {mw}x{mh} do not match {width}x{height}: {path}")
-    values = set(raw)
-    if not values <= {0, 255}:
-        raise ValueError(f"{label} mask must contain only 0 and 255 values: {path}")
     active = raw.count(255)
+    if active + raw.count(0) != len(raw):
+        raise ValueError(f"{label} mask must contain only 0 and 255 values: {path}")
     if active < minimum_pixels:
         raise ValueError(
             f"{label} mask has only {active} active pixels (minimum {minimum_pixels}): {path}")
@@ -154,6 +157,51 @@ def _read_bounded(path: Path, maximum_bytes: int, label: str) -> bytes:
     if len(data) > maximum_bytes:
         raise ValueError(f"{label} exceeds the configured size limit: {path}")
     return data
+
+
+def packed_fixture(root: Path) -> dict[str, bytes]:
+    """Read the small synthetic fixture without extracting archive paths."""
+    if not (root / "fixture.zip").exists():
+        return {}
+    path = _corpus_file(root, "fixture.zip", "packed fixture")
+    if (root / "frames").exists() or (root / "masks").exists():
+        raise ValueError("use either fixture.zip or loose frames and masks")
+    assets = {}
+    remaining = 4 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(io.BytesIO(_read_bounded(path, 512 * 1024, "fixture"))) as archive:
+            if not archive.infolist():
+                raise ValueError("empty packed fixture")
+            for item in archive.infolist():
+                name = item.filename
+                if (item.orig_filename != name or name in assets or not re.fullmatch(
+                        r"frames/f[0-9]+\.ppm|masks/f[0-9]+-[a-z0-9_-]+\.pgm", name)
+                        or item.flag_bits & (1 | 32 | 64)
+                        or item.compress_type != zipfile.ZIP_DEFLATED
+                        or item.file_size > remaining):
+                    raise ValueError(f"invalid packed fixture entry: {name}")
+                assets[name] = archive.read(item)
+                if len(assets[name]) != item.file_size:
+                    raise ValueError(f"truncated packed fixture entry: {name}")
+                remaining -= item.file_size
+    except (zipfile.BadZipFile, EOFError, zlib.error) as error:
+        raise ValueError("invalid packed fixture") from error
+    return assets
+
+
+def corpus_reader(root: Path):
+    """Take one snapshot of the packed assets for the full analysis."""
+    packed = packed_fixture(root)
+
+    def asset(relative: str, limit: int, label: str) -> tuple[Path, bytes]:
+        if packed:
+            if relative not in packed or len(packed[relative]) > limit:
+                raise ValueError(f"missing or oversized {label}: {relative}")
+            return root / relative, packed[relative]
+        path = _corpus_file(root, relative, label)
+        return path, _read_bounded(path, limit, label)
+
+    return asset
 
 
 def _provider_bytes(value: Any, expected_size: int, label: str) -> bytes:
@@ -270,7 +318,7 @@ def validate_corpus(path: Path, max_analysis_memory_mib: int = DEFAULT_MAX_ANALY
     if (len(frames_raw) - 1) % stride != 0:
         raise ValueError("corpus must end on a selected low-rate source frame")
     root = manifest_path.parent
-    frames: list[dict[str, Any]] = []
+    asset = corpus_reader(root)
     index_seen: set[int] = set()
     previous_index = previous_time = None
     min_pixels = manifest.get("mask_minimum_pixels", {})
@@ -305,9 +353,8 @@ def validate_corpus(path: Path, max_analysis_memory_mib: int = DEFAULT_MAX_ANALY
         rel = entry.get("path")
         if not isinstance(rel, str) or not rel:
             raise ValueError(f"frame {index} has no path")
-        image_path = _corpus_file(root, rel, f"frame {index} path")
         image_limit = width * height * 3 + NETPBM_HEADER_LIMIT_BYTES
-        image_bytes = _read_bounded(image_path, image_limit, f"frame {index} image")
+        image_path, image_bytes = asset(rel, image_limit, f"frame {index} image")
         iw, ih, rgb = _parse_netpbm(image_bytes, image_path, b"P6", 3)
         if (iw, ih) != (width, height):
             raise ValueError(f"frame {index} dimensions do not match the manifest")
@@ -327,10 +374,8 @@ def validate_corpus(path: Path, max_analysis_memory_mib: int = DEFAULT_MAX_ANALY
             mask_rel = masks_raw[label]
             if not isinstance(mask_rel, str) or not mask_rel:
                 raise ValueError(f"frame {index} has invalid {label} mask path")
-            mask_path = _corpus_file(root, mask_rel, f"frame {index} {label} mask path")
-            mask_bytes = _read_bounded(
-                mask_path, width * height + NETPBM_HEADER_LIMIT_BYTES,
-                f"frame {index} {label} mask")
+            mask_path, mask_bytes = asset(
+                mask_rel, width * height + NETPBM_HEADER_LIMIT_BYTES, f"frame {index} {label} mask")
             data = _validate_mask_data(mask_bytes, mask_path, width, height, label,
                                        min_pixels.get(label, MASK_MIN_PIXELS_DEFAULT))
             masks[label] = data
@@ -608,10 +653,7 @@ def _edge_distance(edge: list[bool], width: int, height: int) -> list[float]:
     return dist
 
 
-def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
-                    mask: bytes, width: int, height: int) -> dict[str, float]:
-    # All edge sites and queries lie inside the mask bounds. A shortest
-    # chamfer path between two such points can stay inside their rectangle.
+def _mask_bounds(mask: bytes, width: int) -> tuple[int, int, int, int]:
     first = len(mask) - len(mask.lstrip(b"\0"))
     last = len(mask.rstrip(b"\0"))
     top, bottom = first // width, (last + width - 1) // width
@@ -624,6 +666,15 @@ def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
             right = max(right, end)
             if left == 0 and right == width:
                 break
+    return left, top, right, bottom
+
+
+def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
+                    mask: bytes, width: int, height: int) -> dict[str, float]:
+    # All edge sites and queries lie inside the mask bounds. A shortest
+    # chamfer path between two such points can stay inside their rectangle.
+    left, top, right, bottom = _mask_bounds(mask, width)
+
     def sites(edges: list[float]) -> list[bool]:
         if right - left == width:
             return [edges[i] >= EDGE_THRESHOLD and bool(mask[i])
@@ -670,8 +721,6 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
     abs_errors: list[float] = []
     delta_es: list[float] = []
     squared_sum = 0
-    ref_luma = [_luminance(reference, i) for i in range(width * height)]
-    cand_luma = [_luminance(candidate, i) for i in range(width * height)]
     for pixel in selected:
         off = pixel * 3
         a = tuple(reference[off:off + 3])
@@ -685,13 +734,29 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
     # Keep PSNR finite and bounded for JSON; the perfect-match flag distinguishes
     # an exact match from a finite score that reaches the same cap.
     psnr = 120.0 if mse == 0 else min(120.0, 10 * math.log10(255.0 * 255.0 / mse))
-    base_mask = [1.0 if value else 0.0 for value in mask]
+    # Only nonzero weights contribute to any SSIM window. Keep entire
+    # coarsest pooling cells so every scale includes the original neighbors,
+    # including partially filled cells on odd-sized right and bottom edges.
+    left, top, right, bottom = _mask_bounds(mask, width)
+    cell = 1 << (len(MS_SSIM_WEIGHTS) - 1)
+    left, top = left // cell * cell, top // cell * cell
+    right = min(width, ((right + cell - 1) // cell) * cell)
+    bottom = min(height, ((bottom + cell - 1) // cell) * cell)
+    rw, rh = right - left, bottom - top
+
+    def pixels():
+        for row in range(top * width, bottom * width, width):
+            yield from range(row + left, row + right)
+
+    r = [_luminance(reference, i) for i in pixels()]
+    c = [_luminance(candidate, i) for i in pixels()]
+    m = [float(bool(mask[i])) for i in pixels()]
     level_scores = []
-    rw, rh = width, height
-    r, c, m = ref_luma, cand_luma, base_mask
-    for _ in range(len(MS_SSIM_WEIGHTS)):
+    # The full frame determines how many scales exist, even for a one-pixel crop.
+    levels = min(len(MS_SSIM_WEIGHTS), (max(width, height) - 1).bit_length() + 1)
+    for level in range(levels):
         level_scores.append(_ssim_map_mean(r, c, m, rw, rh))
-        if rw == 1 and rh == 1:
+        if level + 1 == levels:
             break
         r, rw2, rh2 = _downsample(r, rw, rh)
         c, _, _ = _downsample(c, rw, rh)
@@ -711,6 +776,8 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
     if cand_edges is None:
         cand_edges = _edge_map(candidate, width, height)
     edges = edge_similarity(ref_edges, cand_edges, mask, width, height)
+    over_1 = sum(value >= 0.01 for value in abs_errors)
+    over_5 = sum(value >= 0.05 for value in abs_errors)
     return {
         "psnr_db": psnr,
         "psnr_perfect_match": mse == 0,
@@ -726,10 +793,10 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
         "pixel_abs_error_norm_mean": statistics.fmean(abs_errors),
         "pixel_abs_error_norm_p95": percentile(abs_errors, 95),
         "frame_max_pixel_error_norm": max(abs_errors),
-        "pixels_over_1pct_error_fraction": sum(value >= 0.01 for value in abs_errors) / len(abs_errors),
-        "pixels_over_1pct_error_count": sum(value >= 0.01 for value in abs_errors),
-        "pixels_over_5pct_error_fraction": sum(value >= 0.05 for value in abs_errors) / len(abs_errors),
-        "pixels_over_5pct_error_count": sum(value >= 0.05 for value in abs_errors),
+        "pixels_over_1pct_error_fraction": over_1 / len(abs_errors),
+        "pixels_over_1pct_error_count": over_1,
+        "pixels_over_5pct_error_fraction": over_5 / len(abs_errors),
+        "pixels_over_5pct_error_count": over_5,
         "active_pixel_count": len(selected),
         "edge_location": edges,
     }
@@ -751,7 +818,9 @@ def _critical_pixel_error_map(reference: bytes, candidate: bytes,
 
 
 def _union_mask(*masks: bytes) -> bytes:
-    return bytes(255 if any(mask[i] for mask in masks) else 0 for i in range(len(masks[0])))
+    # Validated binary masks use a full byte per pixel. Union entire buffers
+    # in native code and preserve trailing zero pixels in the conversion.
+    return _mask_union_bits(*masks).to_bytes(len(masks[0]), "little")
 
 
 def _temporal_pixel_errors(before: bytes, after: bytes, gt_before: bytes, gt_after: bytes,
@@ -1189,12 +1258,17 @@ def _server_jobs(contexts: list[dict[str, Any]], pass_count: int):
             yield pass_index, context, reset_history
 
 
-def _mask_union_pixel_count(*masks: bytes) -> int:
+def _mask_union_bits(*masks: bytes) -> int:
     combined = 0
     for mask in masks:
+        if len(mask) != len(masks[0]):
+            raise ValueError("mask dimensions differ")
         combined |= int.from_bytes(mask, "little")
-    # Authored masks are binary 0/255, so each selected pixel sets eight bits.
-    return combined.bit_count() // 8
+    return combined
+
+
+def _mask_union_pixel_count(*masks: bytes) -> int:
+    return _mask_union_bits(*masks).bit_count() // 8
 
 
 def _strict_pixel_map_comparison_count(contexts: list[dict[str, Any]],

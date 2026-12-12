@@ -393,7 +393,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            id<MTLSharedEvent> completion_event,
                            std::shared_ptr<MetalRifeModel> rife_model,
                            RifeMode rife_mode,
-                           MetalEngineKind engine_kind,
+                           std::shared_ptr<const FfxKernels> ffx_kernels,
                            std::uint64_t device_id)
     : device_(device), queue_(queue), explicit_ui_pipeline_(explicit_ui_pipeline),
       automatic_hud_pipeline_(automatic_hud_pipeline),
@@ -402,7 +402,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
       temporal_quality_pipeline_(temporal_quality_pipeline),
       temporal_history_commit_pipeline_(temporal_history_commit_pipeline),
       completion_event_(completion_event), rife_model_(std::move(rife_model)),
-      rife_mode_(rife_mode), engine_kind_(engine_kind), device_id_(device_id),
+      rife_mode_(rife_mode), ffx_kernels_(std::move(ffx_kernels)), device_id_(device_id),
       backend_identity_(std::make_shared<const std::uint8_t>(0)) {}
 
 std::string_view MetalBackend::backend_id() const noexcept { return kBackendId; }
@@ -465,7 +465,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     }
     const auto prev_srgb = transfer_is_srgb(prev_desc, submission.previous.color_metadata);
     const auto curr_srgb = transfer_is_srgb(curr_desc, submission.current.color_metadata);
-    if (engine_kind_ == MetalEngineKind::rife) {
+    if (!ffx_kernels_) {
         if (prev_desc.format != PixelFormat::rgba8_unorm ||
             (prev_desc.color_space != ColorSpace::srgb && prev_desc.color_space != ColorSpace::linear_srgb) ||
             prev_desc.alpha_mode != AlphaMode::opaque || !prev_srgb || !curr_srgb || *prev_srgb != *curr_srgb ||
@@ -493,6 +493,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         return reject_temporal(make_error(ErrorCode::unsupported_format, "Metal input textures must allow shader reads"));
     }
 
+    const auto scene_format = prev_native.pixelFormat;
     std::unique_lock history_lock(stream->automatic_history_mutex);
     const auto seen_reset_epoch = stream->temporal_async_reset_epoch.load(std::memory_order_acquire);
     const bool async_reset = seen_reset_epoch != stream->temporal_handled_reset_epoch;
@@ -515,8 +516,8 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             !stream->temporal_history_valid_buffer || stream->temporal_cut_group_count_x != gx ||
             stream->temporal_cut_group_count_y != gy;
         if (!stream->temporal_history[0] || !stream->temporal_history[1] || desc_changed || dim_changed || bufs_changed) {
-            auto h0 = make_private_resource(device_, MTLPixelFormatRGBA8Unorm, PixelFormat::rgba8_unorm, prev_desc.color_space, prev_desc.width, prev_desc.height, device_id_);
-            auto h1 = make_private_resource(device_, MTLPixelFormatRGBA8Unorm, PixelFormat::rgba8_unorm, prev_desc.color_space, prev_desc.width, prev_desc.height, device_id_);
+            auto h0 = make_private_resource(device_, scene_format, prev_desc.format, prev_desc.color_space, prev_desc.width, prev_desc.height, device_id_);
+            auto h1 = make_private_resource(device_, scene_format, prev_desc.format, prev_desc.color_space, prev_desc.width, prev_desc.height, device_id_);
             id<MTLBuffer> tb = [device_ newBufferWithLength:static_cast<NSUInteger>(tiles * sizeof(TemporalCutTileStats)) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> sb = [device_ newBufferWithLength:sizeof(TemporalCutSummary) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> vb = [device_ newBufferWithLength:sizeof(std::uint32_t) options:MTLResourceStorageModePrivate];
@@ -613,7 +614,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     std::uint32_t history_write_idx{};
     std::shared_ptr<MetalTextureResource> history_read_res, history_write_res;
     float mask_engage{1.0F}, mask_release{1.0F};
-    const bool auto_hud_reset = submission.reset_history || temporal_gpu_reset;
+    const bool auto_hud_reset = submission.reset_history || async_reset || temporal_gpu_reset;
     if (submission.hud_options.mode == HudMode::automatic_protection) {
         if (!ordered_timing(submission)) {
             return std::unexpected(make_error(ErrorCode::invalid_argument, "automatic HUD protection requires ordered source timing in one clock domain"));
@@ -623,10 +624,12 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         }
         const bool dim_changed = hud.width != prev_desc.width || hud.height != prev_desc.height;
         if (dim_changed || !hud.mask_history[0] || !hud.mask_history[1] || !hud.mask_history[2]) {
-            for (auto& slot : hud.mask_history) {
+            decltype(hud.mask_history) masks;
+            for (auto& slot : masks) {
                 slot = make_private_resource(device_, MTLPixelFormatR8Unorm, PixelFormat::r8_unorm, ColorSpace::unknown, prev_desc.width, prev_desc.height, device_id_);
                 if (!slot) return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not allocate automatic HUD mask history"));
             }
+            hud.mask_history = std::move(masks);
             hud.width = prev_desc.width;
             hud.height = prev_desc.height;
             hud.history_index = 0;
@@ -683,16 +686,17 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         aux_resources.push_back(history_write_res);
     }
 
-    id<MTLTexture> output_native = make_private_texture(device_, MTLPixelFormatRGBA8Unorm, prev_desc.width, prev_desc.height);
+    id<MTLTexture> output_native = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
     if (!output_native) return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not allocate the output texture"));
 
     const bool temporal_debug = submission.temporal_quality.debug_visualization != TemporalQualityDebugVisualization::disabled;
     const bool compose_hud = submission.hud_options.mode != HudMode::no_hud_knowledge && !temporal_debug;
     if ((compose_hud || temporal_plan.enabled) &&
         (!stream->pooled_rife_scene || !stream->pooled_temporal_scene ||
+         stream->pooled_rife_scene.pixelFormat != scene_format ||
          stream->pooled_scene_width != prev_desc.width || stream->pooled_scene_height != prev_desc.height)) {
-        id<MTLTexture> new_rife = make_private_texture(device_, MTLPixelFormatRGBA8Unorm, prev_desc.width, prev_desc.height);
-        id<MTLTexture> new_temporal = make_private_texture(device_, MTLPixelFormatRGBA8Unorm, prev_desc.width, prev_desc.height);
+        id<MTLTexture> new_rife = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
+        id<MTLTexture> new_temporal = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
         if (!new_rife || !new_temporal) {
             return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not allocate pooled intermediate textures"));
         }
@@ -730,12 +734,13 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     id<MTLCommandBuffer> first_cb = cb;
     std::shared_ptr<MetalRifeInvocation> retained_rife;
     auto commit_failed = [&] {
+        stream->temporal_async_reset_epoch.fetch_add(1, std::memory_order_release);
         const auto keep = retained_rife;
         [cb addCompletedHandler:^(id<MTLCommandBuffer>) { (void)keep; }];
         [cb commit];
         submission_lock.unlock();
     };
-    if (engine_kind_ == MetalEngineKind::rife) {
+    if (!ffx_kernels_) {
         std::string rife_error;
         MPSCommandBuffer* graph_cb = rife_model_->encode(cb, prev_native, curr_native, rife_scene_native,
             submission.interpolation, rife_mode_, !*prev_srgb, !*prev_srgb, retained_rife, rife_error);
@@ -748,14 +753,17 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
         }
     } else {
-        if (!stream->ffx_of_pipeline) {
-            auto ffx_create = FfxOpticalFlowPipeline::create(device_);
+        // A failed command buffer may never have initialized its depth and
+        // scene history. Recreate only this stream, retaining device kernels.
+        if (!stream->ffx_of_pipeline || async_reset) {
+            auto ffx_create = FfxOpticalFlowPipeline::create_stream(ffx_kernels_);
             if (!ffx_create) {
                 return std::unexpected(ffx_create.error());
             }
             stream->ffx_of_pipeline = std::move(*ffx_create);
+            stream->ffx_history_initialized = false;
         }
-        const bool reset_ffx = submission.reset_history ||
+        const bool reset_ffx = submission.reset_history || temporal_plan.force_reset ||
                                !stream->ffx_history_initialized ||
                                stream->ffx_last_width != prev_desc.width ||
                                stream->ffx_last_height != prev_desc.height ||
@@ -765,7 +773,8 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             submission.current.timing.timestamp_ns != unknown_timestamp_ns &&
             submission.current.timing.timestamp_ns > submission.previous.timing.timestamp_ns) {
             const double raw_dt = static_cast<double>(
-                submission.current.timing.timestamp_ns - submission.previous.timing.timestamp_ns) * 1e-9;
+                static_cast<std::uint64_t>(submission.current.timing.timestamp_ns) -
+                static_cast<std::uint64_t>(submission.previous.timing.timestamp_ns)) * 1e-9;
             dt_sec = static_cast<float>(std::clamp(raw_dt, 1.0 / 240.0, 1.0 / 10.0));
         }
         FfxOpticalFlowPipeline::Options ffx_opts{};
@@ -774,6 +783,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         if (auto ffx_res = stream->ffx_of_pipeline->encode_interpolate(
                 cb, prev_native, curr_native, rife_scene_native, dt_sec, reset_ffx, ffx_opts);
             !ffx_res) {
+            stream->ffx_of_pipeline.reset();
             return std::unexpected(ffx_res.error());
         }
         stream->ffx_history_initialized = true;
@@ -945,6 +955,7 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
     };
 
     std::shared_ptr<detail::MetalRifeModel> model;
+    std::shared_ptr<const detail::FfxKernels> kernels;
     if (*engine_kind == detail::MetalEngineKind::rife) {
         const auto model_path = detail::rife_model_weights_path();
         std::error_code ec;
@@ -962,12 +973,15 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
                 ". Convert the external checkpoint with tools/rife/convert_checkpoint.py or set FRAMEGEN_MODEL_WEIGHTS to a converted .fgweights file."));
         }
     } else {
-        auto ffx_res = detail::FfxOpticalFlowPipeline::create(native_device);
-        if (!ffx_res) return std::unexpected(ffx_res.error());
-        if (!(*ffx_res)->supports_metalfx_interpolator()) {
-            return std::unexpected(make_error(ErrorCode::backend_failure,
-                "FFX_METALFX requires MTLFXFrameInterpolator support (macOS 26.0+)"));
+        if (@available(macOS 26.0, *)) {
+            if ([MTLFXFrameInterpolatorDescriptor supportsDevice:native_device]) {
+                auto compiled = detail::FfxOpticalFlowPipeline::compile(native_device);
+                if (!compiled) return std::unexpected(compiled.error());
+                kernels = std::move(*compiled);
+            }
         }
+        if (!kernels) return std::unexpected(make_error(ErrorCode::backend_failure,
+            "FFX_METALFX requires MTLFXFrameInterpolator support (macOS 26.0+)"));
     }
 
     auto post_lib = compile_lib(detail::kPostprocessMetalShaderSource, "Metal postprocess shaders failed to compile: ");
@@ -995,7 +1009,7 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
     state->device_id = *dev_id;
     state->backend = std::make_shared<detail::MetalBackend>(
         native_device, queue, psos[0], psos[1], psos[2], psos[3], psos[4], psos[5],
-        event, std::move(model), *model_mode, *engine_kind, *dev_id);
+        event, std::move(model), *model_mode, std::move(kernels), *dev_id);
     return Device(std::move(state));
 }
 

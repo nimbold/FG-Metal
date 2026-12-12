@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -150,9 +151,15 @@ int main() {
         }
         id<MTLCommandQueue> q = [dev newCommandQueue];
 
-        auto pipe_res = FfxOpticalFlowPipeline::create(dev);
-        if (!pipe_res) {
-            std::fprintf(stderr, "FAIL: create pipeline: %s\n", pipe_res.error().message.c_str());
+        auto kernels = FfxOpticalFlowPipeline::compile(dev);
+        if (!kernels) {
+            std::fprintf(stderr, "FAIL: compile kernels: %s\n", kernels.error().message.c_str());
+            return 1;
+        }
+        auto pipe_res = FfxOpticalFlowPipeline::create_stream(*kernels);
+        auto other = FfxOpticalFlowPipeline::create_stream(*kernels);
+        if (!pipe_res || !other || (*pipe_res)->scd_output_buffer() == (*other)->scd_output_buffer()) {
+            std::fprintf(stderr, "FAIL: streams require separate scene history\n");
             return 1;
         }
         auto& pipe = *pipe_res;
@@ -225,6 +232,14 @@ int main() {
         }
 
         upload_scene(texB, 0, 0, false, 0, 0, true); // hard cut to black
+        // Seed another stream with black between the pan and cut. Sharing
+        // histogram storage would hide the cut on the first stream.
+        id<MTLCommandBuffer> black = [q commandBuffer];
+        if (!(*other)->encode_optical_flow(black, texB, texB, nil, true, opts)) return 1;
+        [black commit];
+        [black waitUntilCompleted];
+        if (black.status != MTLCommandBufferStatusCompleted ||
+            (*other)->fullres_motion_texture() == pipe->fullres_motion_texture()) return 1;
         if (!run_of(false)) return 1;
         if (scd[3] != 1u) {
             std::fprintf(stderr, "FAIL: Test 3 missed SCD on hard cut to black\n");
@@ -236,6 +251,41 @@ int main() {
             return 1;
         }
         std::printf("PASS: Test 3 (GPU SCD + automatic MV zeroing)\n");
+
+        // Re-enabling detection must seed from the supplied previous frame,
+        // even if the last enabled pair ended on a completely black frame.
+        opts.enable_scd = false;
+        upload_scene(texB, 0, 0, false, 0, 0);
+        if (!run_of(false)) return 1;
+        opts.enable_scd = true;
+        if (!run_of(false) || scd[3] != 0u) {
+            std::fprintf(stderr, "FAIL: stale histogram after re-enabling SCD\n");
+            return 1;
+        }
+
+        // 194 = 3 * 64 + 2. Only the remainder columns change.
+        {
+            constexpr int w = 194, h = 192;
+            auto first = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead);
+            auto last = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead);
+            std::vector<std::uint32_t> pixels(w * h, 0xff000000u);
+            const auto region = MTLRegionMake2D(0, 0, w, h);
+            [first replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:w * 4];
+            for (int y = 0; y < h; ++y) pixels[y * w + w - 1] = 0xffffffffu;
+            [last replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:w * 4];
+            auto sensitive = opts;
+            sensitive.scd_threshold = 0.001f;
+            for (int pass = 0; pass < 8; ++pass) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                if (!pipe->encode_optical_flow(cb, first, last, nil, true, sensitive)) return 1;
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || scd[3] != 1u) {
+                    std::fprintf(stderr, "FAIL: SCD missed right edge on pass %d\n", pass);
+                    return 1;
+                }
+            }
+        }
 
         // Test 4: Separable HUD stability pass
         id<MTLTexture> hudM   = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
@@ -395,8 +445,33 @@ int main() {
                     return 1;
                 }
                 id<MTLTexture> out_mtl = dev_res->native_texture(gen_res->texture);
-                if (!out_mtl || out_mtl.width != static_cast<NSUInteger>(W)) {
+                if (!out_mtl || out_mtl.width != static_cast<NSUInteger>(W) ||
+                    out_mtl.pixelFormat != texA.pixelFormat) {
                     std::fprintf(stderr, "FAIL: Test 6 invalid output texture\n");
+                    return 1;
+                }
+            }
+
+            // Reuse one stream at fixed dimensions while changing the native
+            // pixel format. Exercise both intermediate pools and history.
+            for (auto format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA8Unorm}) {
+                auto tex = make_shared_tex(dev, format, W, H, MTLTextureUsageShaderRead);
+                const int pitch = W * (format == MTLPixelFormatRGBA16Float ? 8 : 4);
+                std::vector<std::uint8_t> pixels(pitch * H);
+                [tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:pitch];
+                auto wrapped = dev_res->wrap_texture(tex, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+                if (!wrapped) return 1;
+                framegen::FrameSubmission sub{};
+                sub.previous.texture = sub.current.texture = *wrapped;
+                sub.previous.timing = {1, std::numeric_limits<std::int64_t>::min() + 1, 1};
+                sub.current.timing = {2, std::numeric_limits<std::int64_t>::max(), 1};
+                sub.reset_history = true;
+                sub.hud_options.mode = framegen::HudMode::automatic_protection;
+                sub.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+                auto result = fg_res->submit(sub);
+                if (!result || !result->completion->wait() ||
+                    dev_res->native_texture(result->texture).pixelFormat != format) {
+                    std::fprintf(stderr, "FAIL: wrong pooled output format %lu\n", static_cast<unsigned long>(format));
                     return 1;
                 }
             }
@@ -450,6 +525,16 @@ int main() {
             gm.depth_texture = gameDepth;
             gm.motion_vector_scale_x = 1.0f;
             gm.motion_vector_scale_y = 1.0f;
+
+            auto invalid = gm;
+            invalid.motion_texture = gameDepth;
+            auto probe = [q commandBuffer];
+            if (pipe->encode_interpolate_with_game_motion(probe, texA, texB, invalid, gameOut, 0.016f, true, opts) ||
+                pipe->encode_interpolate(probe, texA, texB, gameOut, NAN, true, opts) ||
+                pipe->encode_interpolate(probe, texA, texB, texA, 0.016f, true, opts)) {
+                std::fprintf(stderr, "FAIL: invalid interpolation inputs accepted\n");
+                return 1;
+            }
 
             for (int step = 0; step < 3; ++step) {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
