@@ -3,13 +3,18 @@
 #import <Metal/Metal.h>
 
 #include "ffx_optical_flow.hpp"
+#include "metal_backend.hpp"
+#include "metal_display_pacer.hpp"
 #include "framegen/api.h"
 #include "framegen/frame_generator.hpp"
 #include "framegen/metal.hpp"
 #include "framegen/metal_api.h"
 #include "../adapters/d3dmetal/upscaler_bridge.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -150,6 +155,31 @@ int main() {
             return 77;
         }
         id<MTLCommandQueue> q = [dev newCommandQueue];
+
+        // An uncapped update must wake an outstanding low-FPS wait.
+        // A second drawable caller shares the same pacer and EMA.
+        {
+            using namespace std::chrono_literals;
+            framegen::metal::MetalDisplayPacer display;
+            CAMetalLayer* layer = [CAMetalLayer layer];
+            layer.drawableSize = CGSizeMake(512, 512);
+            framegen::pacing::VrrPacerConfig config{};
+            config.cap_mode = framegen::pacing::FpsCapMode::explicit_fps;
+            config.explicit_fps = 0.5;
+            display.set_config(config);
+            display.pace_before_next_drawable(layer);
+            const auto start = std::chrono::steady_clock::now();
+            auto request = [&] { @autoreleasepool { display.pace_before_next_drawable(layer); } };
+            std::thread first(request), second(request);
+            std::this_thread::sleep_for(30ms);
+            display.set_config({});
+            first.join();
+            second.join();
+            if (std::chrono::steady_clock::now() - start > 1s || !std::isfinite(display.measured_fps())) {
+                std::fprintf(stderr, "FAIL: display pacer ignored cap change\n");
+                return 1;
+            }
+        }
 
         auto kernels = FfxOpticalFlowPipeline::compile(dev);
         if (!kernels) {
@@ -349,11 +379,54 @@ int main() {
         mae_lowc /= static_cast<double>(c_lowc);
         std::printf("INFO: Test 4 HUD MAE thin=%.5f solid=%.5f lowContrastMoving=%.5f\n",
                     mae_thin, mae_solid, mae_lowc);
-        if (mae_thin > 0.01 || mae_solid > 0.025 || mae_lowc > 0.001) {
+        if (mae_thin != 0.0 || mae_solid != 0.0 || mae_lowc > 0.001) {
             std::fprintf(stderr, "FAIL: Test 4 HUD MAE exceeded threshold\n");
             return 1;
         }
         std::printf("PASS: Test 4 (separable HUD stability)\n");
+
+        // An isolated HDR reticle at a partial tile, surrounded by motion.
+        // Neither its extended-range color nor its alpha may be quantized.
+        {
+            constexpr int width = 67, height = 65;
+            auto make = [&] {
+                return make_shared_tex(dev, MTLPixelFormatRGBA16Float, width, height,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            };
+            auto a = make(), b = make(), mid = make(), out = make();
+            constexpr std::uint16_t dot[] = {0x4000, 0x3801, 0x3400, 0x3a00};
+            const MTLRegion point = MTLRegionMake2D(width - 2, height - 2, 1, 1);
+            std::vector<std::uint16_t> pixels(width * height * 4);
+            for (auto tex : {a, mid, b}) {
+                if (tex == b) std::fill(pixels.begin(), pixels.end(), 0x3800);
+                [tex replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+                         withBytes:pixels.data() bytesPerRow:width * 8];
+                if (tex != mid) [tex replaceRegion:point mipmapLevel:0 withBytes:dot bytesPerRow:8];
+            }
+            // A second reticle fades out with constant RGB. Preserve its
+            // intermediate alpha rather than pinning the invisible endpoint.
+            const MTLRegion fade = MTLRegionMake2D(16, 16, 1, 1);
+            constexpr std::uint16_t invisible[] = {0x4000, 0x3801, 0x3400, 0};
+            constexpr std::uint16_t fading[] = {0x4000, 0x3801, 0x3400, 0x3600};
+            [a replaceRegion:fade mipmapLevel:0 withBytes:dot bytesPerRow:8];
+            [b replaceRegion:fade mipmapLevel:0 withBytes:invisible bytesPerRow:8];
+            [mid replaceRegion:fade mipmapLevel:0 withBytes:fading bytesPerRow:8];
+            auto cb = [q commandBuffer];
+            if (!pipe->encode_hud_stability(cb, a, b, mid, out, opts)) return 1;
+            [cb commit];
+            [cb waitUntilCompleted];
+            std::uint16_t value[4]{};
+            [out getBytes:value bytesPerRow:8 fromRegion:point mipmapLevel:0];
+            if (cb.status != MTLCommandBufferStatusCompleted || std::memcmp(dot, value, sizeof(dot))) {
+                std::fprintf(stderr, "FAIL: HDR reticle changed\n");
+                return 1;
+            }
+            [out getBytes:value bytesPerRow:8 fromRegion:fade mipmapLevel:0];
+            if (std::memcmp(fading, value, sizeof(fading))) {
+                std::fprintf(stderr, "FAIL: HUD fade snapped to endpoint\n");
+                return 1;
+            }
+        }
 
         // Test 5: End-to-end encode_interpolate (when MTLFXFrameInterpolator is supported)
         if (pipe->supports_metalfx_interpolator()) {
@@ -374,6 +447,14 @@ int main() {
                 if (cb.status != MTLCommandBufferStatusCompleted) {
                     std::fprintf(stderr, "FAIL: encode_interpolate CB status=%ld\n", static_cast<long>(cb.status));
                     return 1;
+                }
+                if (step == 0) {
+                    [interpOut getBytes:bOut.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                    [texA getBytes:bA.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                    if (bOut != bA) {
+                        std::fprintf(stderr, "FAIL: repeated frame changed\n");
+                        return 1;
+                    }
                 }
             }
             std::uint8_t px[4]{};
@@ -450,6 +531,95 @@ int main() {
                     std::fprintf(stderr, "FAIL: Test 6 invalid output texture\n");
                     return 1;
                 }
+            }
+
+            // Opposite masks for the same pair must follow the chosen UI
+            // endpoint even with temporal processing disabled.
+            auto mask = [&](std::uint8_t coverage) {
+                auto tex = make_shared_tex(dev, MTLPixelFormatR8Unorm, W, H, MTLTextureUsageShaderRead);
+                std::vector<std::uint8_t> data(W * H, coverage);
+                [tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:data.data() bytesPerRow:W];
+                return dev_res->wrap_texture(tex, framegen::ColorSpace::unknown, framegen::AlphaMode::opaque);
+            };
+            auto full = mask(255), empty = mask(0);
+            if (!full || !empty) return 1;
+            framegen::FrameSubmission masked{};
+            masked.previous.texture = *wrapA;
+            masked.current.texture = *wrapB;
+            masked.previous.timing = {11, 100000000, 1};
+            masked.current.timing = {12, 116666667, 1};
+            masked.previous.optional_inputs.ui_mask = *full;
+            masked.current.optional_inputs.ui_mask = *empty;
+            masked.hud_options.mode = framegen::HudMode::automatic_protection;
+            masked.interpolation = 0.5F;
+            for (int pass = 0; pass < 3; ++pass) {
+                masked.hud_options.ui_source = pass == 1 ? framegen::UiTemporalSource::current_frame
+                                                        : framegen::UiTemporalSource::previous_frame;
+                masked.hud_options.debug_visualization = pass == 2 ? framegen::HudDebugVisualization::disabled
+                    : framegen::HudDebugVisualization::stabilized_mask;
+                auto result = fg_res->submit(masked);
+                if (!result || !result->completion->wait()) return 1;
+                auto copy = [q commandBuffer];
+                auto blit = [copy blitCommandEncoder];
+                [blit copyFromTexture:dev_res->native_texture(result->texture) toTexture:hudOut];
+                [blit endEncoding];
+                [copy commit];
+                [copy waitUntilCompleted];
+                [hudOut getBytes:bOut.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                [texA getBytes:bA.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                if (copy.status != MTLCommandBufferStatusCompleted ||
+                    (pass == 2 ? bOut != bA : bOut[0] != (pass == 0 ? 255 : 0))) {
+                    std::fprintf(stderr, "FAIL: selected HUD mask pass %d\n", pass);
+                    return 1;
+                }
+            }
+
+            // A replay must compare the submitted endpoints again. Using
+            // the last current histogram compares black to itself instead.
+            auto black_tex = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+            std::vector<std::uint32_t> black_pixels(W * H, 0xff000000u);
+            [black_tex replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
+                           withBytes:black_pixels.data() bytesPerRow:W * 4];
+            auto dark = dev_res->wrap_texture(black_tex, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            if (!dark) return 1;
+            auto backend = dev_res->backend();
+            auto stream = std::dynamic_pointer_cast<framegen::metal::detail::MetalBackendStreamState>(
+                backend->create_stream_state());
+            if (!stream) return 1;
+            framegen::FrameSubmission cut{};
+            cut.backend_stream_state = stream;
+            cut.previous.texture = *wrapA;
+            cut.previous.timing = {1, 0, 1};
+            cut.current.texture = *dark;
+            cut.current.timing = {2, 16666667, 1};
+            cut.hud_options.mode = framegen::HudMode::automatic_protection;
+            for (int pass = 0; pass < 3; ++pass) {
+                if (pass == 2) {
+                    cut.previous.timing = {3, 33333334, 1};
+                    cut.current.timing = {4, 50000001, 1};
+                }
+                auto result = backend->submit(cut);
+                if (!result || !result->completion->wait()) return 1;
+                auto flags = static_cast<const std::uint32_t*>(stream->ffx_of_pipeline->scd_output_buffer().contents);
+                if (!flags || flags[3] != 1u) {
+                    std::fprintf(stderr, "FAIL: scene cut lost on pass %d\n", pass);
+                    return 1;
+                }
+            }
+
+            // Stale temporal fallback may render, but must never move the
+            // live HUD cursor backwards or replace the current histogram.
+            cut.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+            auto latest = backend->submit(cut);
+            if (!latest || !latest->completion->wait()) return 1;
+            auto stale = cut;
+            stale.previous.timing = {1, 0, 1};
+            stale.current.timing = {2, 16666667, 1};
+            auto fallback = backend->submit(stale);
+            if (!fallback || !fallback->completion->wait() || stream->hud.pair_curr_seq != 4 ||
+                stream->ffx_last_timing.sequence != 4) {
+                std::fprintf(stderr, "FAIL: stale request replaced active stream history\n");
+                return 1;
             }
 
             // Reuse one stream at fixed dimensions while changing the native

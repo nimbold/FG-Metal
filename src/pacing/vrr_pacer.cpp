@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <thread>
 
 namespace framegen::pacing {
@@ -55,7 +56,7 @@ VSyncPolicy effective_vsync_policy(const VrrPacerConfig& cfg) noexcept {
 void VrrFramePacer::reset() noexcept {
     has_deadline_ = false;
     has_last_present_ = false;
-    next_deadline_ns_ = 0;
+    last_slot_ns_ = 0;
     last_present_ns_ = 0;
     ema_period_sec_ = 0.0;
     measured_fps_ = 0.0;
@@ -66,31 +67,31 @@ std::int64_t VrrFramePacer::compute_wait_deadline_ns(
     if (!std::isfinite(target_fps) || target_fps <= 0.0 ||
         !std::isfinite(multiplier_scale) || multiplier_scale <= 0.0) {
         has_deadline_ = false;
-        next_deadline_ns_ = 0;
+        last_slot_ns_ = 0;
         return 0;
     }
 
     const double period_d = (1e9 / target_fps) * multiplier_scale;
-    const auto period_ns = static_cast<std::int64_t>(period_d);
-    if (period_ns <= 0) {
+    if (!(period_d >= 1.0 && period_d < 0x1p63)) {
         has_deadline_ = false;
-        next_deadline_ns_ = 0;
         return 0;
     }
-
-    if (!has_deadline_ || now_ns >= next_deadline_ns_ + period_ns) {
-        // First frame or hitch recovery: re-anchor cleanly without bursting.
-        next_deadline_ns_ = now_ns + period_ns;
+    const auto period = static_cast<std::int64_t>(period_d);
+    // Derive each slot from the last one so a changing cap cannot
+    // repeatedly reset pacing. Re-anchor on clock reversal or overflow.
+    if (!has_deadline_ || now_ns < last_slot_ns_ ||
+        last_slot_ns_ > std::numeric_limits<std::int64_t>::max() - period) {
         has_deadline_ = true;
+        last_slot_ns_ = now_ns;
         return 0;
     }
-
-    const std::int64_t deadline = next_deadline_ns_;
-    next_deadline_ns_ = deadline + period_ns;
-    if (now_ns > next_deadline_ns_) {
-        next_deadline_ns_ = now_ns + period_ns;
-    }
-    return (now_ns < deadline) ? deadline : 0;
+    const auto deadline = last_slot_ns_ + period;
+    // Preserve phase through normal wake-up jitter, but never schedule a
+    // catch-up interval shorter than three quarters of the target period.
+    const bool late = now_ns > deadline &&
+        std::uint64_t(now_ns) - std::uint64_t(deadline) > std::uint64_t(period / 4);
+    last_slot_ns_ = late ? now_ns : deadline;
+    return now_ns < deadline ? deadline : 0;
 }
 
 void VrrFramePacer::pace_now(double target_fps, double multiplier_scale,
@@ -102,9 +103,9 @@ void VrrFramePacer::pace_now(double target_fps, double multiplier_scale,
     }
 
     const std::int64_t margin = std::max<std::int64_t>(0, spin_margin_ns);
-    while (now + margin < deadline) {
+    while (deadline - now > margin) {
         const std::int64_t sleep_ns = std::min<std::int64_t>((deadline - now) - margin, 50'000'000LL);
-        if (sleep_ns >= 200'000LL) {
+        if (sleep_ns >= 50'000LL) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
         } else {
             break;
@@ -121,9 +122,13 @@ double VrrFramePacer::record_present_and_get_ema_fps(
     std::int64_t now_ns, double multiplier_scale) noexcept {
     if (has_last_present_ && now_ns > last_present_ns_ &&
         std::isfinite(multiplier_scale) && multiplier_scale > 0.0) {
-        const double dt = static_cast<double>(now_ns - last_present_ns_) * 1e-9;
+        const double dt = static_cast<double>(std::uint64_t(now_ns) - std::uint64_t(last_present_ns_)) * 1e-9;
         if (dt >= (1.0 / 500.0) && dt <= 0.5) {
             const double effective_dt = dt / multiplier_scale;
+            if (!std::isfinite(effective_dt) || effective_dt <= 1.0 / std::numeric_limits<double>::max()) {
+                last_present_ns_ = now_ns;
+                return measured_fps_;
+            }
             if (ema_period_sec_ <= 0.0) {
                 ema_period_sec_ = effective_dt;
             } else {

@@ -168,6 +168,7 @@ struct ExplicitUiParameters {
 struct AutomaticHudParameters {
     float interpolation, engagement_alpha, release_alpha;
     std::uint32_t current_ui, has_history, debug_visualization, reset_history, has_cut_summary;
+    std::uint32_t has_source_mask, has_ffx_cut;
 };
 
 std::shared_ptr<detail::MetalTextureResource> as_metal_resource(const Texture& texture) {
@@ -498,6 +499,13 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     const auto seen_reset_epoch = stream->temporal_async_reset_epoch.load(std::memory_order_acquire);
     const bool async_reset = seen_reset_epoch != stream->temporal_handled_reset_epoch;
     auto temporal_plan = stream->temporal_controller.begin(submission, prev_desc, async_reset);
+    if (temporal_plan.stale_submission) {
+        // Even a fallback dispatch writes GPU scratch and can resize history
+        // before commit. Keep those writes off the active stream entirely.
+        stream = std::make_shared<MetalBackendStreamState>();
+        stream->device_id = device_id_;
+        stream->backend_identity = backend_identity_;
+    }
 
     bool temporal_needs_init = false;
     std::uint32_t temporal_write_idx = 1U - stream->temporal_history_index;
@@ -590,21 +598,27 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         aux_resources.push_back(c_ui_res);
     }
 
-    if (temporal_plan.enabled && (submission.previous.optional_inputs.ui_mask || submission.current.optional_inputs.ui_mask)) {
+    // A source mask describes only its own endpoint. Temporal rejection
+    // may conservatively use the other endpoint, but compositing must not.
+    const bool source_mask = submission.hud_options.mode == HudMode::automatic_protection &&
+        (current_ui ? submission.current : submission.previous).optional_inputs.ui_mask;
+    if (source_mask || (temporal_plan.enabled &&
+                        (submission.previous.optional_inputs.ui_mask || submission.current.optional_inputs.ui_mask))) {
         const auto& pm = submission.previous.optional_inputs.ui_mask;
         const auto& cm = submission.current.optional_inputs.ui_mask;
         const Texture* sel = current_ui ? (cm ? &cm : &pm) : (pm ? &pm : &cm);
         const auto md = sel->descriptor();
         if (md.width != prev_desc.width || md.height != prev_desc.height || md.format != PixelFormat::r8_unorm) {
-            return std::unexpected(make_error(ErrorCode::unsupported_format, "temporal HUD masks must be matching single-channel R8 textures"));
+            return std::unexpected(make_error(ErrorCode::unsupported_format, "HUD masks must be matching single-channel R8 textures"));
         }
         temporal_hud_mask_res = as_metal_resource(*sel);
         if (!temporal_hud_mask_res || !temporal_hud_mask_res->belongs_to(device_)) {
-            return std::unexpected(make_error(ErrorCode::incompatible_resource, "temporal HUD mask is not owned by this Metal device"));
+            return std::unexpected(make_error(ErrorCode::incompatible_resource, "HUD mask is not owned by this Metal device"));
         }
         temporal_hud_mask_native = temporal_hud_mask_res->native_texture();
-        if ((temporal_hud_mask_native.usage & MTLTextureUsageShaderRead) == 0) {
-            return std::unexpected(make_error(ErrorCode::unsupported_format, "Metal temporal HUD masks must allow shader reads"));
+        if (temporal_hud_mask_native.usage != MTLTextureUsageUnknown &&
+            (temporal_hud_mask_native.usage & MTLTextureUsageShaderRead) == 0) {
+            return std::unexpected(make_error(ErrorCode::unsupported_format, "Metal HUD masks must allow shader reads"));
         }
         aux_resources.push_back(temporal_hud_mask_res);
     }
@@ -740,7 +754,11 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         [cb commit];
         submission_lock.unlock();
     };
-    if (!ffx_kernels_) {
+    if (temporal_plan.stale_submission && !temporal_debug) {
+        // The fallback pass samples the nearest source directly. It does
+        // not need inference, a motion pyramid or an intermediate copy.
+        rife_scene_native = select_temporal_current_source(submission) ? curr_native : prev_native;
+    } else if (!ffx_kernels_) {
         std::string rife_error;
         MPSCommandBuffer* graph_cb = rife_model_->encode(cb, prev_native, curr_native, rife_scene_native,
             submission.interpolation, rife_mode_, !*prev_srgb, !*prev_srgb, retained_rife, rife_error);
@@ -761,13 +779,19 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
                 return std::unexpected(ffx_create.error());
             }
             stream->ffx_of_pipeline = std::move(*ffx_create);
-            stream->ffx_history_initialized = false;
+            stream->ffx_last_timing = {};
         }
-        const bool reset_ffx = submission.reset_history || temporal_plan.force_reset ||
-                               !stream->ffx_history_initialized ||
-                               stream->ffx_last_width != prev_desc.width ||
-                               stream->ffx_last_height != prev_desc.height ||
-                               stream->ffx_last_format != prev_native.pixelFormat;
+        // The GPU histogram describes the last submitted current frame.
+        // Replays, seeks and gaps must seed it from this pair's previous
+        // texture, even when dimensions and the Metal format still match.
+        const auto& last = stream->ffx_last_timing;
+        const auto& start = submission.previous.timing;
+        const bool timed = ordered_timing(submission);
+        const bool reset_ffx = submission.reset_history || temporal_plan.force_reset || !timed ||
+            last.clock_domain != start.clock_domain || last.sequence != start.sequence ||
+            last.timestamp_ns != start.timestamp_ns ||
+            !same_texture_descriptor(prev_desc, stream->ffx_last_descriptor) ||
+            !same_color_metadata(submission.previous.color_metadata, stream->ffx_last_color);
         float dt_sec = 1.0F / 60.0F;
         if (submission.previous.timing.timestamp_ns != unknown_timestamp_ns &&
             submission.current.timing.timestamp_ns != unknown_timestamp_ns &&
@@ -786,10 +810,9 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             stream->ffx_of_pipeline.reset();
             return std::unexpected(ffx_res.error());
         }
-        stream->ffx_history_initialized = true;
-        stream->ffx_last_width = prev_desc.width;
-        stream->ffx_last_height = prev_desc.height;
-        stream->ffx_last_format = prev_native.pixelFormat;
+        stream->ffx_last_timing = timed ? submission.current.timing : FrameTiming{};
+        stream->ffx_last_descriptor = curr_desc;
+        stream->ffx_last_color = submission.current.color_metadata;
     }
 
     if (temporal_plan.enabled && temporal_needs_init) {
@@ -867,7 +890,8 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             const AutomaticHudParameters ap{
                 submission.interpolation, mask_engage, mask_release, current_ui ? 1U : 0U,
                 has_mask_history ? 1U : 0U, static_cast<std::uint32_t>(submission.hud_options.debug_visualization),
-                auto_hud_reset ? 1U : 0U, temporal_plan.enabled ? 1U : 0U};
+                auto_hud_reset ? 1U : 0U, temporal_plan.enabled ? 1U : 0U,
+                source_mask ? 1U : 0U, stream->ffx_of_pipeline ? 1U : 0U};
             [enc setTexture:prev_native atIndex:0];
             [enc setTexture:curr_native atIndex:1];
             [enc setTexture:history_read_res->native_texture() atIndex:2];
@@ -875,6 +899,9 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             [enc setTexture:output_native atIndex:4];
             [enc setTexture:history_write_res->native_texture() atIndex:5];
             [enc setBuffer:(temporal_plan.enabled ? stream->temporal_cut_summary_buffer : stream->dummy_cut_buffer) offset:0 atIndex:1];
+            [enc setTexture:temporal_hud_mask_native atIndex:6];
+            [enc setBuffer:(stream->ffx_of_pipeline ? stream->ffx_of_pipeline->scd_output_buffer() : stream->dummy_cut_buffer)
+                    offset:0 atIndex:2];
             [enc setBytes:&ap length:sizeof(ap) atIndex:0];
             dispatch_2d(enc, automatic_hud_pipeline_, output_native.width, output_native.height);
         }
@@ -904,7 +931,9 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     if (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) {
         if (advance_mask_history) {
             hud.history_index = history_write_idx;
-            hud.history_valid = true;
+            // A supplied mask bypasses inference. Do not prime the next
+            // pair with a zero-confidence history or learn authored colors.
+            hud.history_valid = !source_mask;
             hud.pair_has_prior_history = has_mask_history;
             hud.pair_clock_domain = submission.current.timing.clock_domain;
             hud.pair_prev_seq = submission.previous.timing.sequence;

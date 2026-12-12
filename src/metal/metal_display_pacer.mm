@@ -6,6 +6,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace framegen::metal {
@@ -50,6 +51,7 @@ MetalDisplayPacer::MetalDisplayPacer() noexcept
 void MetalDisplayPacer::set_config(const pacing::VrrPacerConfig& cfg) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     config_ = cfg;
+    settings_changed_.notify_all();
 }
 
 pacing::VrrPacerConfig MetalDisplayPacer::config() const noexcept {
@@ -61,6 +63,7 @@ void MetalDisplayPacer::refresh_display_rate() noexcept {
     const double hz = query_main_display_refresh_hz();
     std::lock_guard<std::mutex> lock(mutex_);
     refresh_hz_ = hz;
+    settings_changed_.notify_all();
 }
 
 double MetalDisplayPacer::display_refresh_hz() const noexcept {
@@ -89,15 +92,28 @@ void MetalDisplayPacer::pace_before_next_drawable(CAMetalLayer* layer, double mu
     const CGSize sz = layer.drawableSize;
     if (sz.width < 64.0 || sz.height < 64.0) return;
 
-    pacing::VrrPacerConfig cfg{};
-    double hz = 60.0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cfg = config_;
-        hz = refresh_hz_;
+    // Serialize the deadline and EMA together without blocking settings
+    // updates while a drawable waits for its presentation slot.
+    std::lock_guard<std::mutex> pacing_lock(pace_mutex_);
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        const double cap = pacing::effective_fps_cap(config_, refresh_hz_);
+        const auto margin = std::max<std::int64_t>(config_.spin_margin_ns, 0);
+        // Preview without consuming a slot. A settings update can cancel
+        // even a very long sleep and recompute against the same last slot.
+        auto preview = pacer_;
+        const auto now = steady_now_ns();
+        const auto deadline = preview.compute_wait_deadline_ns(now, cap, multiplier_scale);
+        // Bound the non-interruptible tail even for an extreme spin setting.
+        const auto tail = std::min<std::int64_t>(margin, 2'000'000);
+        if (deadline <= now || deadline - now <= tail) {
+            lock.unlock();
+            pacer_.pace_now(cap, multiplier_scale, tail);
+            break;
+        }
+        const auto sleep_ns = std::min<std::int64_t>(deadline - now - tail, 1'000'000'000);
+        settings_changed_.wait_for(lock, std::chrono::nanoseconds(sleep_ns));
     }
-    const double cap = pacing::effective_fps_cap(cfg, hz);
-    pacer_.pace_now(cap, multiplier_scale, cfg.spin_margin_ns);
     const double ema = pacer_.record_present_and_get_ema_fps(steady_now_ns(), multiplier_scale);
     measured_fps_.store(ema, std::memory_order_relaxed);
 }

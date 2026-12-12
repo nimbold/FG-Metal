@@ -318,34 +318,32 @@ inline uint sad4(uint a, uint b) {
     return uint(d.x) + uint(d.y) + uint(d.z) + uint(d.w);
 }
 
+// Each half-word collects at most 32 byte differences (8160).
+// Accumulate both partial sums in one register without cross-lane carry.
+inline uint packedSad4(uint a, uint b) {
+    uint d = as_type<uint>(absdiff(as_type<uchar4>(a), as_type<uchar4>(b)));
+    return (d & 0x00ff00ffu) + ((d >> 8u) & 0x00ff00ffu);
+}
+
 inline uint4 qsad4(uint a0, uint a1, uint ref4) {
     uint w0 = a0;
     uint w1 = (a0 >> 8u)  | (a1 << 24u);
     uint w2 = (a0 >> 16u) | (a1 << 16u);
     uint w3 = (a0 >> 24u) | (a1 << 8u);
-    return uint4(sad4(w0, ref4), sad4(w1, ref4), sad4(w2, ref4), sad4(w3, ref4));
+    return uint4(packedSad4(w0, ref4), packedSad4(w1, ref4), packedSad4(w2, ref4), packedSad4(w3, ref4));
 }
 
 // -----------------------------------------------------------------------------
-// 5. Compute Optical Flow v5 (8x8 blocks, 2x2 blocks per 64-thread threadgroup)
+// 5. One SIMD group per 8x8 block, 16x16 search around the prediction.
 // -----------------------------------------------------------------------------
-constant int kCompareSize = 8;
-constant int kThreadCount = 64;
-constant int kSearchRadiusX = 8;
-constant int kSearchRadiusY = 8;
-constant int kBlockCount = 2;
-constant int kSearchBufferSizeX = (kCompareSize + kSearchRadiusX * 2) / 4; // 6
-constant int kSearchBufferSizeY = (kCompareSize + kSearchRadiusY * 2);     // 24
-constant int kBankBreaker = 1;
-
 inline uint encodeSearchCoord(int2 coord) {
     uint2 absCoord = uint2(abs(coord - 8));
     return (absCoord.y << 12u) | (absCoord.x << 8u) | (uint(coord.y) << 4u) | uint(coord.x);
 }
 
 inline int2 decodeSearchCoord(uint bits) {
-    int dx = int(bits & 0xFu) - kSearchRadiusX;
-    int dy = int((bits >> 4u) & 0xFu) - kSearchRadiusY;
+    int dx = int(bits & 0xFu) - 8;
+    int dy = int((bits >> 4u) & 0xFu) - 8;
     return int2(dx, dy);
 }
 
@@ -359,109 +357,67 @@ kernel void ffx_of_compute_v5(
     uint2 groupId  [[threadgroup_position_in_grid]],
     uint  localIdx [[thread_index_in_threadgroup]])
 {
-    threadgroup uint pixels[kCompareSize][kCompareSize / 4];
-    threadgroup uint searchBuffer[kSearchBufferSizeY * kSearchBufferSizeX];
-    threadgroup uint sadMapBuffer[4][kSearchRadiusY * 2][(kSearchRadiusX * 2) / 4 + kBankBreaker];
-    threadgroup uint sWaveSad[2];
-    threadgroup uint sWaveMin[2];
-
-    const int2 iSearchId = int2(int(localIdx & 0x3u), int((localIdx >> 2u) & 0xFu));
-    const int iLaneToBlockId = int(((localIdx >> 1u) & 1u) | (((localIdx >> 5u) & 1u) << 1u));
-    const int2 iPxPos = int2(groupId << 4u) + iSearchId * int2(4, 1);
-
-    const int ofW = int(outOF.get_width());
-    const int ofH = int(outOF.get_height());
-
-    const bool isCut = (params.sceneChanged != 0u) || (params.useGpuScd != 0u && scdOutput[3] != 0u);
-    if (isCut) {
-        if ((iSearchId.y & 0x7) == 0 && (iSearchId.x & 0x1) == 0) {
-            int2 ofPos = iPxPos >> 3;
-            if (ofPos.x < ofW && ofPos.y < ofH) {
-                outOF.write(int4(0, 0, 0, 0), uint2(ofPos));
-            }
-        }
+    // The first 16 lanes each hold four reference pixels. All 32 lanes
+    // test four horizontal offsets in each of two bands of eight rows.
+    const int2 base = int2(groupId) * 8;
+    const bool cut = params.sceneChanged || (params.useGpuScd && scdOutput[3]);
+    if (cut) {
+        if (localIdx == 0u) outOF.write(int4(0), groupId);
         return;
     }
+    const int2 source = base + int2((localIdx & 1u) * 4u, localIdx >> 1u);
+    const uint reference = localIdx < 16u ? loadPackedLuma4(firstLuma, source) : 0u;
+    const int2 prediction = params.level + 1u == params.numLevels ? int2(0) : inOF.read(groupId).xy;
+    // Zero displacement wins ties at full resolution. At coarser levels
+    // the prediction has the lowest possible coordinate rank.
+    const int2 first = params.level == 0u ? int2(0) : prediction;
+    const uint zeroSad = simd_sum(localIdx < 16u ?
+        sad4(reference, loadPackedLuma4(secondLuma, source + first)) : 0u);
+    if (zeroSad == 0u) {
+        if (localIdx == 0u) outOF.write(int4(first, 0, 0), groupId);
+        return;
+    }
+    const int2 origin = base + prediction - 8;
+    threadgroup uint search[24 * 6];
+    for (uint i = localIdx; i < 24u * 6u; i += 32u)
+        search[i] = loadPackedLuma4(secondLuma, origin + int2((i % 6u) * 4u, i / 6u));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const bool bUsePrediction = (params.level != params.numLevels - 1u);
-    const uint packedLuma_4blocks = loadPackedLuma4(firstLuma, iPxPos);
-    const uint prevPackedLuma_4blocks = loadPackedLuma4(secondLuma, iPxPos);
-    const uint sad_4blocks = sad4(packedLuma_4blocks, prevPackedLuma_4blocks);
-
-    const int2 ofGroupOffset = int2(groupId << 1u);
-    const int2 pixelGroupOffset = int2(groupId << 4u);
-    const int inOfW = int(inOF.get_width());
-    const int inOfH = int(inOF.get_height());
-
-    for (int by = 0; by < kBlockCount; by++) {
-        for (int bx = 0; bx < kBlockCount; bx++) {
-            int2 blockId = int2(bx, by);
-            int2 ofPos = ofGroupOffset + blockId;
-
-            int2 currentVector = int2(0, 0);
-            if (bUsePrediction) {
-                int2 cOfPos = clamp(ofPos, int2(0), int2(inOfW - 1, inOfH - 1));
-                currentVector = inOF.read(uint2(cOfPos)).xy;
-            }
-
-            if (iLaneToBlockId == by * 2 + bx) {
-                pixels[iSearchId.y & 0x7][iSearchId.x & 0x1] = packedLuma_4blocks;
-            }
-
-            int2 shiftedBase = pixelGroupOffset + blockId * 8 + currentVector - int2(kSearchRadiusX, kSearchRadiusY);
-            for (int id = int(localIdx); id < kSearchBufferSizeX * kSearchBufferSizeY; id += kThreadCount) {
-                int sx = id % kSearchBufferSizeX;
-                int sy = id / kSearchBufferSizeX;
-                searchBuffer[id] = loadPackedLuma4(secondLuma, shiftedBase + int2(sx * 4, sy));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint4 qsad = uint4(0u);
-            for (int dy = 0; dy < kCompareSize; dy++) {
-                int rowOffset = (iSearchId.y + dy) * kSearchBufferSizeX + iSearchId.x;
-                uint a0 = searchBuffer[rowOffset + 0];
-                uint a1 = searchBuffer[rowOffset + 1];
-                uint a2 = searchBuffer[rowOffset + 2];
-                qsad += qsad4(a0, a1, pixels[dy][0]);
-                qsad += qsad4(a1, a2, pixels[dy][1]);
-            }
-
-            sadMapBuffer[0][iSearchId.y][iSearchId.x] = (qsad.x << 16u) | encodeSearchCoord(int2(iSearchId.x * 4 + 0, iSearchId.y));
-            sadMapBuffer[1][iSearchId.y][iSearchId.x] = (qsad.y << 16u) | encodeSearchCoord(int2(iSearchId.x * 4 + 1, iSearchId.y));
-            sadMapBuffer[2][iSearchId.y][iSearchId.x] = (qsad.z << 16u) | encodeSearchCoord(int2(iSearchId.x * 4 + 2, iSearchId.y));
-            sadMapBuffer[3][iSearchId.y][iSearchId.x] = (qsad.w << 16u) | encodeSearchCoord(int2(iSearchId.x * 4 + 3, iSearchId.y));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint min01 = min(sadMapBuffer[0][iSearchId.y][iSearchId.x], sadMapBuffer[1][iSearchId.y][iSearchId.x]);
-            uint min23 = min(sadMapBuffer[2][iSearchId.y][iSearchId.x], sadMapBuffer[3][iSearchId.y][iSearchId.x]);
-            uint min0123 = simd_min(min(min01, min23));
-            uint waveId = localIdx >> 5u;
-            if (simd_is_first()) {
-                sWaveMin[waveId] = min0123;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            min0123 = min(min0123, sWaveMin[waveId ^ 1u]);
-
-            int2 minSadCoord = decodeSearchCoord(min0123);
-            int2 newVector = currentVector + minSadCoord;
-
-            uint blockSadSum = (iLaneToBlockId == (bx + by * 2)) ? sad_4blocks : 0u;
-            blockSadSum = simd_sum(blockSadSum);
-            if (simd_is_first()) {
-                sWaveSad[waveId] = blockSadSum;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            blockSadSum += sWaveSad[waveId ^ 1u];
-
-            if (params.level == 0u && blockSadSum <= (min0123 >> 16u)) {
-                newVector = int2(0, 0);
-            }
-
-            if (ofPos.x < ofW && ofPos.y < ofH && localIdx == 0u) {
-                outOF.write(int4(newVector.x, newVector.y, 0, 0), uint2(ofPos));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Pure pans and correctly predicted blocks often match exactly on
+    // the center row. Its rank beats every other row for equal SAD.
+    const uint dx = localIdx & 15u;
+    uint center = 0u;
+    for (uint row = 0; row < 8; ++row) {
+        uint idx = (8u + row) * 6u + (dx >> 2u) + (localIdx >> 4u);
+        uint shift = (dx & 3u) * 8u;
+        uint window = search[idx] >> shift;
+        if (shift) window |= search[idx + 1] << (32u - shift);
+        center += sad4(window, simd_shuffle(reference, ushort(2 * row + (localIdx >> 4u))));
+    }
+    center += simd_shuffle_xor(center, 16u);
+    uint best = simd_min((center << 16u) | encodeSearchCoord(int2(dx, 8)));
+    if ((best >> 16u) == 0u) {
+        if (localIdx == 0u) outOF.write(int4(prediction + decodeSearchCoord(best), 0, 0), groupId);
+        return;
+    }
+    for (int band = 0; band < 16; band += 8) {
+        int x = int(localIdx & 3u);
+        int y = int(localIdx >> 2u) + band;
+        uint4 costs = 0u;
+        for (int row = 0; row < 8; ++row) {
+            int idx = (y + row) * 6 + x;
+            costs += qsad4(search[idx], search[idx + 1], simd_broadcast(reference, ushort(2 * row)));
+            costs += qsad4(search[idx + 1], search[idx + 2], simd_broadcast(reference, ushort(2 * row + 1)));
         }
+        costs = (costs & 0xffffu) + (costs >> 16u);
+        for (int k = 0; k < 4; ++k)
+            best = min(best, (costs[k] << 16u) | encodeSearchCoord(int2(x * 4 + k, y)));
+    }
+    best = simd_min(best);
+    if (localIdx == 0u) {
+        int2 result = params.level == 0u && zeroSad <= (best >> 16u)
+            ? int2(0) : prediction + decodeSearchCoord(best);
+        outOF.write(int4(result, 0, 0), groupId);
     }
 }
 
@@ -489,17 +445,20 @@ kernel void ffx_of_filter_v5(
         }
     }
 
-    uint ret = 0xFFFFFFFFu;
-    for (int i = 0; i < 9; i++) {
-        uint tmp = 0u;
-        for (int j = 0; j < 9; j++) {
-            int2 delta = tmpMV[i] - tmpMV[j];
-            tmp += uint(delta.x * delta.x + delta.y * delta.y);
+    // Minimizing sum_j |v_i - v_j|^2 is equivalent to minimizing
+    // |9*v_i - sum_j v_j|^2. Keep the original first-index tie break.
+    int2 total = int2(0);
+    for (int i = 0; i < 9; ++i) total += tmpMV[i];
+    uint best = 0xffffffffu;
+    uint minIdx = 0;
+    for (uint i = 0; i < 9; ++i) {
+        int2 d = 9 * tmpMV[i] - total;
+        uint score = uint(d.x * d.x + d.y * d.y);
+        if (score < best) {
+            best = score;
+            minIdx = i;
         }
-        ret = min((tmp << 4u) | uint(i), ret);
     }
-
-    uint minIdx = ret & 0xFu;
     outOF.write(int4(tmpMV[minIdx].x, tmpMV[minIdx].y, 0, 0), gid);
 }
 
@@ -620,8 +579,8 @@ kernel void fg_hud_stability_blend(
     uint2 lid  [[thread_position_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]])
 {
-    threadgroup uint  tileA[kHudPadW * kHudPadH];
-    threadgroup uint  tileB[kHudPadW * kHudPadH];
+    threadgroup half4 tileA[kHudPadW * kHudPadH];
+    threadgroup half4 tileB[kHudPadW * kHudPadH];
     threadgroup half2 dcTile[kHudWinW * kHudWinH];
     threadgroup half4 horiz[kHudTileW * kHudWinH];
 
@@ -635,10 +594,8 @@ kernel void fg_hud_stability_blend(
         int tx = int(i) % kHudPadW;
         int ty = int(i) / kHudPadW;
         int2 p = clamp(origin + int2(tx, ty), int2(0), int2(w - 1, h - 1));
-        half4 ca = clamp(prevColor.read(uint2(p)), half4(0.0h), half4(1.0h));
-        half4 cb = clamp(currColor.read(uint2(p)), half4(0.0h), half4(1.0h));
-        tileA[i] = pack_half_to_unorm4x8(ca);
-        tileB[i] = pack_half_to_unorm4x8(cb);
+        tileA[i] = prevColor.read(uint2(p));
+        tileB[i] = currColor.read(uint2(p));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -647,14 +604,14 @@ kernel void fg_hud_stability_blend(
         int wx = int(i) % kHudWinW;
         int wy = int(i) / kHudWinW;
         int pIdx = (wy + 1) * kHudPadW + (wx + 1);
-        half3 pa = unpack_unorm4x8_to_half(tileA[pIdx]).rgb;
-        half3 pb = unpack_unorm4x8_to_half(tileB[pIdx]).rgb;
+        half3 pa = tileA[pIdx].rgb;
+        half3 pb = tileB[pIdx].rgb;
         half d = max3h(abs(pb - pa));
         half c = 0.0h;
         for (int k = 0; k < 4; k++) {
-            half3 na = unpack_unorm4x8_to_half(tileA[pIdx + offsets[k]]).rgb;
-            half3 nb = unpack_unorm4x8_to_half(tileB[pIdx + offsets[k]]).rgb;
-            c = max(c, max(max3h(abs(na - pa)), max3h(abs(nb - pb))));
+            half3 na = tileA[pIdx + offsets[k]].rgb;
+            half3 nb = tileB[pIdx + offsets[k]].rgb;
+            c = max(c, min(max3h(abs(na - pa)), max3h(abs(nb - pb))));
         }
         dcTile[i] = half2(d, c);
     }
@@ -683,8 +640,8 @@ kernel void fg_hud_stability_blend(
     const int cy = int(lid.y) + kHudHalo;
     const int selfIdx = cy * kHudPadW + cx;
 
-    const half3 selfA = unpack_unorm4x8_to_half(tileA[selfIdx]).rgb;
-    const half3 selfB = unpack_unorm4x8_to_half(tileB[selfIdx]).rgb;
+    const half3 selfA = tileA[selfIdx].rgb;
+    const half3 selfB = tileB[selfIdx].rgb;
     const half4 interpSample = interpColor.read(gid);
     const half3 interpRGB = interpSample.rgb;
 
@@ -692,20 +649,32 @@ kernel void fg_hud_stability_blend(
     const half thinEdgeMin  = half(params.thinEdgeMin);
 
     bool isThinHUD = false;
+    uint matching = 0u;
     const half selfDelta = max3h(abs(selfB - selfA));
+    // Outside both stability thresholds neither branch can contribute.
+    // An opacity fade can keep RGB constant for the entire transition.
+    if (tileA[selfIdx].a != tileB[selfIdx].a ||
+        selfDelta > max(thinDeltaMax, half(params.absDeltaMax))) {
+        outColor.write(interpSample, gid);
+        return;
+    }
     if (selfDelta <= thinDeltaMax) {
         bool hasStaticNeighbor = false;
+        half weakestEdge = 1.0h;
         half sharedEdge = 0.0h;
         for (int k = 0; k < 4; k++) {
-            const half3 na = unpack_unorm4x8_to_half(tileA[selfIdx + offsets[k]]).rgb;
-            const half3 nb = unpack_unorm4x8_to_half(tileB[selfIdx + offsets[k]]).rgb;
+            const half3 na = tileA[selfIdx + offsets[k]].rgb;
+            const half3 nb = tileB[selfIdx + offsets[k]].rgb;
             const half nd = max3h(abs(nb - na));
             hasStaticNeighbor = hasStaticNeighbor || (nd <= thinDeltaMax);
             const half ea = max3h(abs(na - selfA));
             const half eb = max3h(abs(nb - selfB));
+            matching += uint(max(ea, eb) == 0.0h);
+            weakestEdge = min(weakestEdge, min(ea, eb));
             sharedEdge = max(sharedEdge, min(ea, eb));
         }
-        isThinHUD = hasStaticNeighbor && (sharedEdge >= thinEdgeMin);
+        isThinHUD = (hasStaticNeighbor && sharedEdge >= thinEdgeMin) ||
+                    (selfDelta == 0.0h && weakestEdge >= thinEdgeMin);
     }
 
     half sumD = 0.0h;
@@ -727,8 +696,12 @@ kernel void fg_hud_stability_blend(
         wRegion = 1.0h - smoothstep(half(params.ratioLow), half(params.ratioHigh), ratio);
     }
 
-    half wFinal = isThinHUD ? 1.0h : wRegion;
-    half3 stableRGB = isThinHUD ? selfB : 0.5h * (selfA + selfB);
-    half3 outRGB = mix(interpRGB, stableRGB, wFinal);
-    outColor.write(half4(outRGB, interpSample.a), gid);
+    // A junction or the inside rim of a solid glyph can have no
+    // direct contrast. Require persistent edge evidence in the 5x5 window.
+    if (isThinHUD || (selfDelta == 0.0h && matching >= 2u && maxC >= half(params.contrastFloor))) {
+        outColor.write(tileB[selfIdx], gid);
+    } else {
+        half3 stableRGB = 0.5h * selfA + 0.5h * selfB;
+        outColor.write(half4(mix(interpRGB, stableRGB, wRegion), interpSample.a), gid);
+    }
 }

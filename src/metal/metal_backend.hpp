@@ -99,10 +99,9 @@ public:
     std::uint32_t pooled_scene_height{};
 
     std::unique_ptr<FfxOpticalFlowPipeline> ffx_of_pipeline;
-    bool ffx_history_initialized{false};
-    std::uint32_t ffx_last_width{0};
-    std::uint32_t ffx_last_height{0};
-    MTLPixelFormat ffx_last_format{MTLPixelFormatInvalid};
+    FrameTiming ffx_last_timing{};
+    TextureDescriptor ffx_last_descriptor{};
+    FrameColorMetadata ffx_last_color{};
 };
 
 class MetalBackend final : public FrameGenerationBackend {

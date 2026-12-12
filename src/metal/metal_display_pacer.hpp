@@ -10,6 +10,7 @@
 #include "framegen/vrr_pacer.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 namespace framegen::metal {
@@ -37,6 +38,8 @@ public:
 private:
     mutable std::mutex mutex_{};
     pacing::VrrPacerConfig config_{};
+    std::mutex pace_mutex_{};
+    std::condition_variable settings_changed_;
     pacing::VrrFramePacer pacer_{};
     double refresh_hz_{60.0};
     std::atomic<double> measured_fps_{0.0};

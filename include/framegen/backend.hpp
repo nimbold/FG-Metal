@@ -110,6 +110,8 @@ struct FrameAuxiliaryInputs {
     Texture depth;
     Texture ui_texture;
     FrameColorMetadata ui_color_metadata;
+    // Automatic HUD protection uses the selected endpoint's matching R8
+    // mask when present. 0 retains the generated scene, 255 copies the source.
     Texture ui_mask;
     Texture reactive_mask;
     std::optional<std::array<float, 16>> camera_to_world;

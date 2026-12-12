@@ -9,6 +9,7 @@ struct ExplicitUiParameters {
 struct AutomaticHudParameters {
     float interpolation, engagement_alpha, release_alpha;
     uint current_ui, has_history, debug_visualization, reset_history, has_cut_summary;
+    uint has_source_mask, has_ffx_cut;
 };
 
 struct TemporalCutTileStats {
@@ -72,6 +73,15 @@ kernel void framegen_explicit_ui(
     output.write(float4(clamp(display, 0.0f, 1.0f), 1.0f), pos);
 }
 
+inline float4 hud_result(float4 gen, float4 source, float raw, float confidence, uint debug) {
+    if (debug == 1) return float4(raw, raw, raw, 1.0f);
+    if (debug == 2) return float4(confidence, confidence, confidence, 1.0f);
+    if (debug == 3) return float4(mix(gen.rgb, float3(0.05f, 1.0f, 0.1f), confidence * 0.7f), 1.0f);
+    if (debug == 4) return float4(float3(1.0f - confidence), 1.0f);
+    if (confidence == 0.0f) return gen;
+    return confidence == 1.0f ? source : mix(gen, source, confidence);
+}
+
 kernel void framegen_automatic_hud(
     texture2d<float, access::read> previous [[texture(0)]],
     texture2d<float, access::read> current [[texture(1)]],
@@ -79,20 +89,36 @@ kernel void framegen_automatic_hud(
     texture2d<float, access::read> generated_scene [[texture(3)]],
     texture2d<float, access::write> output [[texture(4)]],
     texture2d<float, access::write> stabilized_mask [[texture(5)]],
+    texture2d<float, access::read> source_mask [[texture(6)]],
+    device const uint* ffx_cut [[buffer(2)]],
     constant AutomaticHudParameters& params [[buffer(0)]],
     device const uint* cut_summary_words [[buffer(1)]],
     uint2 pos [[thread_position_in_grid]]) {
     const uint w = output.get_width(), h = output.get_height();
     if (pos.x >= w || pos.y >= h) return;
+    const float4 gen = generated_scene.read(pos);
+    if (params.has_source_mask) {
+        const float coverage = source_mask.read(pos).r;
+        const float4 source = params.current_ui ? current.read(pos) : previous.read(pos);
+        // Leave inferred history intact for other requests for this pair.
+        output.write(hud_result(gen, source, coverage, coverage, params.debug_visualization), pos);
+        return;
+    }
+    const float4 a = previous.read(pos), b = current.read(pos);
+    if (a.a != b.a) {
+        // A fading layer is no longer a stationary opaque stroke.
+        stabilized_mask.write(float4(0), pos);
+        output.write(hud_result(gen, gen, 0.0f, 0.0f, params.debug_visualization), pos);
+        return;
+    }
     uint2 l, r, u, d;
     cross_coords(pos, w, h, l, r, u, d);
-
-    const float4 a = previous.read(pos), b = current.read(pos);
     const float3 al = previous.read(l).rgb, ar = previous.read(r).rgb, au = previous.read(u).rgb, ad = previous.read(d).rgb;
     const float3 bl = current.read(l).rgb, br = current.read(r).rgb, bu = current.read(u).rgb, bd = current.read(d).rgb;
 
     const float change = rgb_dist(a.rgb, b.rgb);
-    const float nb_motion = 0.25f * (rgb_dist(al, bl) + rgb_dist(ar, br) + rgb_dist(au, bu) + rgb_dist(ad, bd));
+    const float4 drift = float4(rgb_dist(al, bl), rgb_dist(ar, br), rgb_dist(au, bu), rgb_dist(ad, bd));
+    const float nb_motion = 0.25f * (drift.x + drift.y + drift.z + drift.w);
     const float screen_stability = 1.0f - smoothstep(0.012f, 0.105f, change);
 
     const float c_luma = luminance(0.5f * (a.rgb + b.rgb));
@@ -104,27 +130,28 @@ kernel void framegen_automatic_hud(
     const float motion_disagree = smoothstep(0.018f, 0.09f, nb_motion - change);
     const float sharp = smoothstep(0.045f, 0.19f, edge);
 
-    const bool reset = params.reset_history != 0 || (params.has_cut_summary != 0 && cut_summary_words[4] != 0);
+    const bool reset = params.reset_history != 0 || (params.has_cut_summary != 0 && cut_summary_words[4] != 0) ||
+                       (params.has_ffx_cut != 0 && ffx_cut[3] != 0);
     const bool has_hist = params.has_history != 0 && !reset;
     const float prior = has_hist ? previous_mask.read(pos).r : 0.0f;
-    const float recurring = smoothstep(0.025f, 0.12f, change) * smoothstep(0.24f, 0.62f, prior);
-    const float raw = clamp(max(screen_stability * sharp * 0.22f,
-        max(text_struct * (0.12f + 0.66f * screen_stability),
-            max(motion_disagree * sharp * 0.32f, recurring * 0.7f))), 0.0f, 1.0f);
+    // Center-to-neighbor contrast catches symmetric strokes and dots
+    // whose opposite neighbors cancel. Require evidence in both frames.
+    const float4 edges = min(
+        float4(rgb_dist(a.rgb, al), rgb_dist(a.rgb, ar), rgb_dist(a.rgb, au), rgb_dist(a.rgb, ad)),
+        float4(rgb_dist(b.rgb, bl), rgb_dist(b.rgb, br), rgb_dist(b.rgb, bu), rgb_dist(b.rgb, bd)));
+    const bool stroke = any((edges < 0.04f) & (drift <= 0.012f)) && any(edges >= 0.20f);
+    const bool anchor = change == 0.0f && (stroke || all(edges >= 0.20f));
+    // Prior confidence may decay, but must never generate its own evidence.
+    const float raw = anchor ? 1.0f : screen_stability * max(sharp * 0.16f,
+        max(text_struct * 0.65f, motion_disagree * sharp * 0.25f));
 
     const float stabilized = reset ? raw : (raw >= prior ? mix(prior, raw, params.engagement_alpha) : mix(prior, raw, params.release_alpha));
     const float nb_prior = has_hist ? 0.25f * (previous_mask.read(l).r + previous_mask.read(r).r +
                                                previous_mask.read(u).r + previous_mask.read(d).r) : 0.0f;
-    const float confidence = clamp(smoothstep(0.12f, 0.72f, stabilized) * 0.84f + smoothstep(0.12f, 0.72f, nb_prior) * 0.16f, 0.0f, 1.0f);
+    const float confidence = anchor ? 1.0f : clamp(smoothstep(0.12f, 0.72f, stabilized) * 0.84f + smoothstep(0.12f, 0.72f, nb_prior) * 0.16f, 0.0f, 1.0f);
     stabilized_mask.write(float4(stabilized, 0.0f, 0.0f, 1.0f), pos);
 
-    const float4 gen = generated_scene.read(pos);
-    float4 res = mix(gen, params.current_ui != 0 ? b : a, confidence);
-    if (params.debug_visualization == 1) res = float4(raw, raw, raw, 1.0f);
-    else if (params.debug_visualization == 2) res = float4(confidence, confidence, confidence, 1.0f);
-    else if (params.debug_visualization == 3) res = float4(mix(gen.rgb, float3(0.05f, 1.0f, 0.1f), confidence * 0.7f), 1.0f);
-    else if (params.debug_visualization == 4) res = float4(float3(1.0f - confidence), 1.0f);
-    output.write(res, pos);
+    output.write(hud_result(gen, params.current_ui ? b : a, raw, confidence, params.debug_visualization), pos);
 }
 
 kernel void framegen_temporal_cut_tiles(

@@ -136,6 +136,7 @@ struct FfxOpticalFlowPipeline::Impl {
     id<MTLBuffer> scd_scratch{nil};
     id<MTLBuffer> scd_output{nil};
     bool scd_initialized{false};
+    bool reset_interpolator{true};
     bool dummy_depth_initialized{false};
     id<MTLFXFrameInterpolator> mfx_interpolator API_AVAILABLE(macos(26.0)) {nil};
 
@@ -256,6 +257,9 @@ Result<std::shared_ptr<const FfxKernels>> FfxOpticalFlowPipeline::compile(id<MTL
     if (auto r = make_pso("ffx_of_scd_commit", kernels->pso_scd_commit); !r) return std::unexpected(r.error());
     if (auto r = make_pso("ffx_of_fill_depth", kernels->pso_fill_depth); !r) return std::unexpected(r.error());
     if (auto r = make_pso("ffx_of_compute_v5", kernels->pso_compute_v5); !r) return std::unexpected(r.error());
+    if (kernels->pso_compute_v5.threadExecutionWidth != 32u) {
+        return std::unexpected(Error{ErrorCode::backend_failure, "FFX block search requires 32-lane SIMD groups"});
+    }
     if (auto r = make_pso("ffx_of_filter_v5", kernels->pso_filter_v5); !r) return std::unexpected(r.error());
     if (auto r = make_pso("ffx_of_scale_v5", kernels->pso_scale_v5); !r) return std::unexpected(r.error());
     if (auto r = make_pso("ffx_of_export_rg16f", kernels->pso_export_rg16f); !r) return std::unexpected(r.error());
@@ -361,6 +365,7 @@ Result<void> FfxOpticalFlowPipeline::ensure_resources(
     impl_->height = height;
     impl_->color_format = color_format;
     impl_->scd_initialized = false;
+    impl_->reset_interpolator = true;
     return {};
 }
 
@@ -396,12 +401,16 @@ Result<void> FfxOpticalFlowPipeline::encode_optical_flow(
         [blit endEncoding];
     }
 
-    impl_->encode_pyramid(command_buffer, prev_color, impl_->luma_prev);
+    // Alias the pyramid only within this encoding. A recycled texture
+    // pointer across submissions says nothing about its current pixels.
+    const bool repeated = prev_color == curr_color;
+    const auto& previous = repeated ? impl_->luma_curr : impl_->luma_prev;
+    impl_->encode_pyramid(command_buffer, prev_color, previous);
     if (do_reset && opts.enable_scd) {
-        impl_->encode_scd(command_buffer, impl_->luma_prev[0], opts.scd_threshold, true);
+        impl_->encode_scd(command_buffer, previous[0], opts.scd_threshold, true);
     }
 
-    impl_->encode_pyramid(command_buffer, curr_color, impl_->luma_curr);
+    if (!repeated) impl_->encode_pyramid(command_buffer, curr_color, impl_->luma_curr);
     if (opts.enable_scd) {
         impl_->encode_scd(command_buffer, impl_->luma_curr[0], opts.scd_threshold, false);
     }
@@ -416,30 +425,28 @@ Result<void> FfxOpticalFlowPipeline::encode_optical_flow(
 
         [enc setComputePipelineState:impl_->kernels->pso_compute_v5];
         [enc setTexture:impl_->luma_curr[ulvl] atIndex:0];
-        [enc setTexture:impl_->luma_prev[ulvl] atIndex:1];
+        [enc setTexture:previous[ulvl] atIndex:1];
         // Read predictions from the scaled level. The filter writes back
         // only after this dispatch has finished consuming those predictions.
         [enc setTexture:impl_->of_pong[ulvl]   atIndex:2];
         [enc setTexture:impl_->of_ping[ulvl]   atIndex:3];
         [enc setBytes:&params length:sizeof(params) atIndex:0];
         [enc setBuffer:impl_->scd_output offset:0 atIndex:1];
-        const NSUInteger lw = impl_->luma_curr[ulvl].width;
-        const NSUInteger lh = impl_->luma_curr[ulvl].height;
-        [enc dispatchThreadgroups:MTLSizeMake((lw + 15u) / 16u, (lh + 15u) / 16u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+        const NSUInteger ofw = impl_->of_ping[ulvl].width;
+        const NSUInteger ofh = impl_->of_ping[ulvl].height;
+        [enc dispatchThreadgroups:MTLSizeMake(ofw, ofh, 1u)
+            threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
         [enc setComputePipelineState:impl_->kernels->pso_filter_v5];
         [enc setTexture:impl_->of_ping[ulvl] atIndex:0];
         [enc setTexture:impl_->of_pong[ulvl] atIndex:1];
-        const NSUInteger ofw = impl_->of_pong[ulvl].width;
-        const NSUInteger ofh = impl_->of_pong[ulvl].height;
         [enc dispatchThreadgroups:MTLSizeMake((ofw + 7u) / 8u, (ofh + 7u) / 8u, 1u)
             threadsPerThreadgroup:MTLSizeMake(8u, 8u, 1u)];
 
         if (lvl > 0) {
             [enc setComputePipelineState:impl_->kernels->pso_scale_v5];
             [enc setTexture:impl_->luma_curr[ulvl]     atIndex:0];
-            [enc setTexture:impl_->luma_prev[ulvl]     atIndex:1];
+            [enc setTexture:previous[ulvl]                   atIndex:1];
             [enc setTexture:impl_->of_pong[ulvl]       atIndex:2];
             [enc setTexture:impl_->of_pong[ulvl - 1u]  atIndex:3];
             [enc setBytes:&params length:sizeof(params) atIndex:0];
@@ -579,6 +586,19 @@ Result<void> FfxOpticalFlowPipeline::interpolate(
             impl_->encode_dummy_depth_if_needed(command_buffer);
             if (auto r = encode_optical_flow(command_buffer, prev_color, curr_color, nil, reset_history, opts); !r)
                 return r;
+            // Keep SCD and the public motion field current, but bypass
+            // synthesis for a repeated source. MetalFX did not consume this
+            // pair, so its temporal state must restart on the next real pair.
+            if (prev_color == curr_color) {
+                impl_->reset_interpolator = true;
+                id<MTLBlitCommandEncoder> copy = [command_buffer blitCommandEncoder];
+                if (!copy) return fail(ErrorCode::backend_failure, "Cannot copy repeated frame");
+                [copy copyFromTexture:curr_color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(w, h, 1) toTexture:out_color destinationSlice:0
+                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [copy endEncoding];
+                return {};
+            }
             estimated.motion_texture = impl_->mv_fullres;
             estimated.depth_texture = impl_->dummy_depth;
         }
@@ -599,8 +619,9 @@ Result<void> FfxOpticalFlowPipeline::interpolate(
         impl_->mfx_interpolator.motionVectorScaleX = game_inputs.motion_vector_scale_x;
         impl_->mfx_interpolator.motionVectorScaleY = game_inputs.motion_vector_scale_y;
         impl_->mfx_interpolator.depthReversed      = game_inputs.depth_reversed ? YES : NO;
-        impl_->mfx_interpolator.shouldResetHistory = reset_history ? YES : NO;
+        impl_->mfx_interpolator.shouldResetHistory = (reset_history || impl_->reset_interpolator) ? YES : NO;
         [impl_->mfx_interpolator encodeToCommandBuffer:command_buffer];
+        impl_->reset_interpolator = false;
 
         if (opts.enable_hud_stability) {
             return encode_hud_stability(

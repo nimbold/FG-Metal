@@ -374,6 +374,8 @@ typedef struct framegen_optional_inputs {
     framegen_image_t motion_vectors;
     framegen_image_t depth;
     framegen_image_t ui_texture;
+    // Automatic HUD protection uses the selected endpoint's matching R8
+    // mask when present. 0 retains the generated scene, 255 copies the source.
     framegen_image_t ui_mask;
     framegen_image_t reactive_mask;
     float camera_to_world[16];

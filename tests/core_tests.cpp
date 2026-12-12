@@ -568,6 +568,13 @@ void test_temporal_quality_controller_history_ordering_and_recovery() {
     CHECK(!stale.advance_history);
     controller.commit(first, descriptor, stale);
 
+    auto restarted = first;
+    restarted.previous.timing.clock_domain = restarted.current.timing.clock_domain = 99;
+    const auto new_epoch = controller.begin(restarted, descriptor, false);
+    CHECK(!new_epoch.stale_submission && new_epoch.advance_history && new_epoch.force_reset);
+    controller.commit(restarted, descriptor, new_epoch);
+    CHECK(controller.begin(restarted, descriptor, false).reuse_cached_output);
+
     first.reset_history = true;
     const auto explicit_reset = controller.begin(first, descriptor, false);
     CHECK(!explicit_reset.stale_submission);

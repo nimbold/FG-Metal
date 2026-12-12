@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 namespace {
 
@@ -86,6 +87,21 @@ int main() {
             std::fprintf(stderr, "FAIL: Test 3 hitch recovery\n");
             return 1;
         }
+        pacer.reset();
+        (void)pacer.compute_wait_deadline_ns(t, 60.0);
+        const auto stalled = t + 2 * period_60 - 1;
+        if (pacer.compute_wait_deadline_ns(stalled, 60.0) != 0 ||
+            pacer.compute_wait_deadline_ns(stalled + 1, 60.0) != stalled + period_60 ||
+            pacer.compute_wait_deadline_ns(stalled + period_60, 120.0) != stalled + period_60 + period_60 / 2 ||
+            pacer.compute_wait_deadline_ns(stalled + period_60 + period_60 / 2, 60.0) !=
+                stalled + 2 * period_60 + period_60 / 2 ||
+            pacer.compute_wait_deadline_ns(t, 120.0) != 0 ||
+            pacer.compute_wait_deadline_ns(t, std::numeric_limits<double>::min()) != 0 ||
+            pacer.compute_wait_deadline_ns(INT64_MAX - 1, 60.0) != 0 ||
+            pacer.compute_wait_deadline_ns(INT64_MIN, 60.0) != 0) {
+            std::fprintf(stderr, "FAIL: Test 3 deadline recovery or cap transition\n");
+            return 1;
+        }
         // Multiplier scale 1.5 at 60 fps -> 25 ms period
         pacer.reset();
         (void)pacer.compute_wait_deadline_ns(t, 60.0, 1.5);
@@ -133,6 +149,15 @@ int main() {
         }
         if (std::fabs(pacer.measured_fps() - 120.0) > 1.0) {
             std::fprintf(stderr, "FAIL: Test 4 120Hz EMA=%.3f\n", pacer.measured_fps());
+            return 1;
+        }
+        pacer.reset();
+        pacer.record_present_and_get_ema_fps(INT64_MIN);
+        pacer.record_present_and_get_ema_fps(0);
+        pacer.record_present_and_get_ema_fps(500'000'000, 0x1p1023);
+        pacer.record_present_and_get_ema_fps(516'666'667);
+        if (!std::isfinite(pacer.measured_fps()) || std::fabs(pacer.measured_fps() - 60.0) > 0.5) {
+            std::fprintf(stderr, "FAIL: Test 4 extreme scale poisoned EMA\n");
             return 1;
         }
     }

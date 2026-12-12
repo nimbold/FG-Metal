@@ -81,7 +81,9 @@ TemporalQualityPlan TemporalQualityController::begin(
         current.sequence > current_sequence_ && current.timestamp_ns > current_timestamp_ns_;
     const bool target_is_new = !has_state_ || plan.target_timestamp_ns > last_target_timestamp_ns_;
     const bool duplicate_target = has_state_ && same_pair && plan.target_timestamp_ns == last_target_timestamp_ns_;
-    const bool stale_submission = has_state_ && !submission.reset_history &&
+    // Sequence numbers and timestamp epochs are local to a clock domain.
+    const bool stale_submission = has_state_ && previous.clock_domain == clock_domain_ &&
+        !submission.reset_history &&
         (plan.target_timestamp_ns < last_target_timestamp_ns_ ||
          current.sequence < current_sequence_ || current.timestamp_ns < current_timestamp_ns_);
 
