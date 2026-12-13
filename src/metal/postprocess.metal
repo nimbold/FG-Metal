@@ -9,7 +9,7 @@ struct ExplicitUiParameters {
 struct AutomaticHudParameters {
     float interpolation, engagement_alpha, release_alpha;
     uint current_ui, has_history, debug_visualization, reset_history, has_cut_summary;
-    uint has_source_mask, has_ffx_cut;
+    uint has_source_mask, has_ffx_cut, release_moving;
 };
 
 struct TemporalCutTileStats {
@@ -28,7 +28,7 @@ struct TemporalCutReduceParameters { uint tile_count, force_reset; };
 struct TemporalQualityParameters {
     float interpolation, history_time_scale;
     uint policy, debug_visualization, force_reset, force_real_fallback;
-    uint advance_history, reuse_cached_output, current_source, scene_is_srgb, has_hud_mask;
+    uint advance_history, reuse_cached_output, current_source, scene_is_srgb, has_hud_mask, recover_motion;
 };
 
 inline float3 decode_srgb(float3 v) {
@@ -119,6 +119,13 @@ kernel void framegen_automatic_hud(
     const float change = rgb_dist(a.rgb, b.rgb);
     const float4 drift = float4(rgb_dist(al, bl), rgb_dist(ar, br), rgb_dist(au, bu), rgb_dist(ad, bd));
     const float nb_motion = 0.25f * (drift.x + drift.y + drift.z + drift.w);
+    // The HUD history must not paint an old endpoint over a moving actor.
+    // Authored masks and unchanged strokes retain their existing paths.
+    if (params.release_moving && change >= 0.105f && nb_motion >= 0.06f) {
+        stabilized_mask.write(float4(0), pos);
+        output.write(hud_result(gen, gen, 0.0f, 0.0f, params.debug_visualization), pos);
+        return;
+    }
     const float screen_stability = 1.0f - smoothstep(0.012f, 0.105f, change);
 
     const float c_luma = luminance(0.5f * (a.rgb + b.rgb));
@@ -264,6 +271,7 @@ kernel void framegen_temporal_quality(
     texture2d<float, access::write> output [[texture(4)]],
     texture2d<float, access::write> history_output [[texture(5)]],
     texture2d<float, access::read> hud_mask [[texture(6)]],
+    texture2d<float, access::read> motion [[texture(7)]],
     device const TemporalCutSummary* cut_summary [[buffer(0)]],
     device uint* history_valid_state [[buffer(1)]],
     constant TemporalQualityParameters& params [[buffer(2)]],
@@ -324,6 +332,32 @@ kernel void framegen_temporal_quality(
     else if (params.policy == 1) res = mix(nearest, g, smoothstep(0.20f, 0.76f, conf));
     else if (params.policy == 2) res = mix(src_blend, g, smoothstep(0.20f, 0.76f, conf));
     else if (params.policy == 3 && conf < 0.34f) res = nearest;
+    // For live color-only input MetalFX can hold an endpoint even though
+    // backward flow shows translation. Recover only where both projected
+    // patches agree, including their neighbors, and flow remains coherent.
+    if (params.recover_motion && has_history && !hold_real && !params.reuse_cached_output &&
+        rgb_dist(a.rgb, b.rgb) > 0.06f &&
+        min(rgb_dist(res.rgb, a.rgb), rgb_dist(res.rgb, b.rgb)) < 0.025f) {
+        float2 v = motion.read(p).xy;
+        float magnitude = length(v);
+        if (magnitude >= 2.0f && magnitude <= 96.0f) {
+            // Round the full displacement once so odd pixel translations
+            // still compare the same feature in A and B.
+            int2 delta = int2(round(v));
+            int2 pb = int2(p) - delta / 2, pa = pb + delta;
+            if (all(min(pa, pb) >= 1) && all(max(pa, pb) < int2(w, h) - 1) &&
+                length(motion.read(uint2(pb)).xy - v) <= max(1.0f, 0.12f * magnitude)) {
+                float3 wa = previous.read(uint2(pa)).rgb, wb = current.read(uint2(pb)).rgb;
+                float residual = rgb_dist(wa, wb);
+                for (int i = 0; i < 4; ++i) {
+                    int2 q = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
+                    residual += rgb_dist(previous.read(uint2(pa + q)).rgb, current.read(uint2(pb + q)).rgb);
+                }
+                float weight = 1.0f - smoothstep(0.04f, 0.20f, residual);
+                res.rgb = mix(res.rgb, 0.5f * (wa + wb), weight);
+            }
+        }
+    }
     res.a = 1.0f;
     history_output.write(res, p);
 

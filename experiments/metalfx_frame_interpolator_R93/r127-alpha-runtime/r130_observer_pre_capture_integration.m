@@ -3217,7 +3217,7 @@ static BOOL r156RunTerminalLossHistoryReentry(void) {
         r108FrameWidth = 64;
         r108FrameHeight = 64;
         processCapturedFrame(491, 0, MTLPixelFormatBGRA8Unorm, nil, device,
-            @"R156_EPOCH_BOUNDARY", YES, onEpoch, 3);
+            @"R156_EPOCH_BOUNDARY", YES, onEpoch, 3, 0);
         const BOOL epochInvalidatedProvider = r127GenerationEpochProcessed == onEpoch &&
             realFrameProvider == nil && previousCaptureColor == nil &&
             previousCaptureSequence == 0 && ![provider historyValid];

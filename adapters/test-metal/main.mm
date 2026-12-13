@@ -337,9 +337,9 @@ bool encode_test_patterns(id<MTLDevice> device,
                       std::memory_order_relaxed)));
         }
     }];
-    // CAMetalDisplayLink supplies both the present-call deadline and the
-    // estimated visible time. The GPU wait is queued; the CPU never waits.
-    [command_buffer presentDrawable:drawable atTime:target_presentation_timestamp];
+    // The display link owns presentation timing. Its target timestamp is
+    // for diagnostics only. Timed presentation is invalid for this drawable.
+    [command_buffer presentDrawable:drawable];
     [command_buffer commit];
 }
 
@@ -454,7 +454,7 @@ int main(int argc, const char* argv[]) {
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        FrameGenAppDelegate* app_delegate = [[FrameGenAppDelegate alloc] init];
+        __attribute__((objc_precise_lifetime)) FrameGenAppDelegate* app_delegate = [[FrameGenAppDelegate alloc] init];
         NSApp.delegate = app_delegate;
 
         NSRect content_rect = NSMakeRect(0, 0, 960, 540);
@@ -464,14 +464,14 @@ int main(int argc, const char* argv[]) {
                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        window.title = @"FrameGen Metal RIFE preview";
+        window.title = @"FG-Metal preview";
         [window center];
 
         MTKView* view = [[MTKView alloc] initWithFrame:content_rect device:native_device];
         view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
         view.clearColor = MTLClearColorMake(0.015, 0.02, 0.03, 1.0);
         NSError* display_error = nil;
-        OutputViewDelegate* view_delegate = [[OutputViewDelegate alloc]
+        __attribute__((objc_precise_lifetime)) OutputViewDelegate* view_delegate = [[OutputViewDelegate alloc]
             initWithDevice:native_device
                    adapter:&adapter
                      frame:&generated.texture

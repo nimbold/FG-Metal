@@ -320,10 +320,27 @@ typedef struct {
                        atNs:(uint64_t)ns
                runtimeEpoch:(uint64_t)epoch;
 
+/// Single-lock, read-only preflight: returns YES iff the pump is enabled for
+/// `epoch` (not source-only), holds an unfilled INTERNAL placeholder for
+/// `(a, b)` in that epoch, and `nowNs` has not already passed the item's
+/// presentation deadline. Does not mutate pump state.
+- (BOOL)hasPendingPlaceholderForA:(uint64_t)a
+                                b:(uint64_t)b
+                     runtimeEpoch:(uint64_t)epoch
+                            nowNs:(uint64_t)nowNs;
+
 // --- consumer side -------------------------------------------------------
 
-/// Starts the slot sequence at `ns`. Idempotent: later calls are ignored.
+/// Primes the slot sequence from `ns`, including R217 startup buffering. Idempotent: later calls are ignored.
 - (void)primeAtNs:(uint64_t)ns;
+
+#ifdef FGMETAL_R217
+/// Reserve the pending pair for generation once. Fenced by the ON epoch.
+- (BOOL)beginGenerationForA:(uint64_t)a b:(uint64_t)b runtimeEpoch:(uint64_t)epoch nowNs:(uint64_t)ns;
+
+/// Wait for the deferred head only. Never hold the observer runtime lock here.
+- (BOOL)waitForDeferredMidpoint;
+#endif
 
 /// The instant the next slot opens. Zero until primed.
 @property (atomic, readonly) uint64_t nextSlotNs;
@@ -338,12 +355,10 @@ typedef struct {
                          outMissed:(R123DisplayItem * _Nullable * _Nullable)outMissed;
 
 /// How far behind its own capture the most recent SOURCE frame was displayed.
-/// Diagnostic only; the schedule uses `sourcePeriodNs`.
+/// Diagnostic only.
 @property (atomic, readonly) uint64_t measuredSourceDelayNs;
 
-/// The SOURCE period measured from capture instants. This is what places the
-/// next SOURCE frame relative to its own capture, so the logical display delay
-/// is one source frame and does not drift with missed midpoints.
+/// Latest clamped SOURCE interval. Diagnostic only for the R217 output clock.
 @property (atomic, readonly) uint64_t sourcePeriodNs;
 
 - (NSUInteger)depth;

@@ -62,12 +62,54 @@ static inline R127LogClass r127ClassifyLogLine(const char *line) {
     if (r127LineStartsWith(line, "R123_SLOT_MISSED ") ||
         r127LineStartsWith(line, "R123_SLOT_IDLE ")) return R127LogResidual;
 
+    // Carry only the two bounded R155 OFF-contract completion/final rows into
+    // this candidate's classifier so they survive an exhausted unknown sample.
+    if (r127LineStartsWith(line, "R130_RUNTIME_DISABLE=COMPLETE ") ||
+        r127LineStartsWith(line, "R127_RUNTIME_STATE=FINAL "))
+        return R127LogAlways;
+
+    if (r127LineStartsWith(line, "R217_BACKEND=") ||
+        r127LineStartsWith(line, "R217_SUMMARY ") ||
+        r127LineStartsWith(line, "R217_INTERVAL ") ||
+        r127LineStartsWith(line, "R217_COVERAGE ") ||
+        r127LineStartsWith(line, "R184_SOULS_PROTECT=SUMMARY "))
+        return R127LogAlways;
+
+    // These exact R164 lifecycle, bounded bypass, terminal summary, and
+    // log-encoding failure records are process- or cap-bounded. Do not broaden
+    // this to all R164 lines so any future per-frame R164 diagnostic stays
+    // subject to normal bounded sampling.
+    if (r127LineStartsWith(line, "R164_HUD_PROTECT=STATE ") ||
+        r127LineStartsWith(line, "R164_HUD_PROTECT=SUMMARY ") ||
+        r127LineStartsWith(line, "R164_HUD_PROTECT=BYPASS ") ||
+        r127LineStartsWith(line, "R164_HUD_PROTECT=SUMMARY_ENCODE_FAILED") ||
+        r127LineStartsWith(line, "R164_HUD_PROTECT_LOG_FAILED") ||
+        r127LineStartsWith(line, "R169_LETTERBOX_PROTECT=STATE ") ||
+        r127LineStartsWith(line, "R169_LETTERBOX_PROTECT=SUMMARY ") ||
+        r127LineStartsWith(line, "R169_LETTERBOX_PROTECT=BYPASS ") ||
+        r127LineStartsWith(line, "R169_LETTERBOX_PROTECT=SUMMARY_ENCODE_FAILED") ||
+        r127LineStartsWith(line, "R169_LETTERBOX_PROTECT_LOG_FAILED"))
+        return R127LogAlways;
+
+    // These exact R157 lifecycle records are process/arm/group bounded. Do not
+    // broaden this to all R157 lines: rejected and ignored arm requests stay
+    // under the existing bounded anomaly/unknown sampling policies.
+    if (r127LineStartsWith(line, "R157_CAPTURE_CONTROL=READY ") ||
+        r127LineStartsWith(line, "R157_CAPTURE_CONTROL=DISABLED ") ||
+        r127LineStartsWith(line, "R157_CAPTURE_ARM=ACCEPTED ") ||
+        r127LineStartsWith(line, "R157_CAPTURE=ABORT ") ||
+        r127LineStartsWith(line, "R157_CAPTURE=DISARMED ") ||
+        r127LineStartsWith(line, "R157_CAPTURE=SUMMARY ") ||
+        r127LineStartsWith(line, "R157_CAPTURE_GROUP=WRITTEN "))
+        return R127LogAlways;
+
     // These R127 final/periodic diagnostics must survive after the capped
     // sample budget for unfamiliar prefixes is spent. Other legacy records
     // containing SUMMARY may still be per-frame and use their normal caps.
     if (r127LineStartsWith(line, "R123_PUMP_SUMMARY=COMPLETE") ||
         r127LineStartsWith(line, "R127_RUNTIME_SUMMARY=") ||
-        r127LineStartsWith(line, "R127_LATENCY_")) return R127LogAlways;
+        r127LineStartsWith(line, "R127_LATENCY_") ||
+        r127LineStartsWith(line, "R171_STAGE_BREADCRUMBS ")) return R127LogAlways;
 
     // R134 critical-path records are bounded at the source rather than here:
     // at most kR134PairLogLimit pair records per process, one timeline record

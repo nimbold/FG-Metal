@@ -367,7 +367,7 @@ static BOOL r133CaptureReadyForFGForSequence(uint64_t sequence);
 static BOOL r133ProducerCopySucceededForSequence(uint64_t sequence);
 static void r133NoteCaptureSyncSignal(uint64_t sequence, BOOL encoded);
 static BOOL r135SyncEnabled(void);
-static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer);
+static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer, NSDictionary *record);
 static BOOL r135SyncArmForSequence(uint64_t sequence, id<MTLDevice> device,
                                    id<MTLCommandBuffer> commandBuffer);
 static id<MTLSharedEvent> r135SyncEncodeWaitForSequence(
@@ -626,7 +626,7 @@ static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
                                  NSString *condition,
                                  BOOL generationOnly,
                                  uint64_t generationEpoch,
-                                 uint64_t sourcePresentOrdinal);
+                                 uint64_t sourcePresentOrdinal, uint64_t presentHookNs);
 
 // ---------------------------------------------------------------------------
 // R119 Phase 0 -- evidence-directory isolation.
@@ -648,33 +648,10 @@ static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
 // is set. A refusal disables diagnostics rather than writing, so the failure is
 // loud and non-destructive instead of silent and destructive.
 // ---------------------------------------------------------------------------
-static const char *const kR119EvidenceDirectory =
-    "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r119-live-throughput";
-// R121's own directory. This is the only directory inside the corpus the R121
-// build may write to. R120 is now somebody else's corpus and is refused by the
-// same guard that R120 used to protect R119. The constant is not kept as a
-// reference because protection is derived, not enumerated: anything under the
-// corpus root that is not this round's own directory is protected.
-static const char *const kR121EvidenceDirectory =
-    "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r121-presentation-occupancy";
-// R122's own directory. R121 is now somebody else's corpus and is refused by the
-// same derived rule that R121 used to protect R120. The R121 constant above is
-// retained only because the self-test names it as a protected probe target.
 static const char *const kR122EvidenceDirectory =
     "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r122-overlapped-gpu-capacity";
-// R123's own directory. R122 is now somebody else's corpus and is refused by the
-// same derived rule that R122 used to protect R121. The R122 constant above is
-// retained only because the self-test names it as a protected probe target.
 static const char *const kR124EvidenceDirectory =
     "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r124-drawable-retirement";
-// R125's own directory. R124 is now somebody else's corpus and is refused by the
-// same derived rule that R124 used to protect R123. The R124 constant above is
-// retained only because the self-test names it as a protected probe target.
-static const char *const kR125EvidenceDirectory =
-    "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r125-retention-control";
-// R126's own directory. R125 is now somebody else's corpus and is refused by the
-// same derived rule that R125 used to protect R124. The R125 constant above is
-// retained only because the self-test names it as a protected probe target.
 static const char *const kR127EvidenceDirectory =
     "/Users/nima/Documents/Code/FG-Metal/experiments/metalfx_frame_interpolator_R93/evidence/r127-alpha-runtime";
 // Root of the historical corpus. Anything under it that is not this round's own
@@ -918,10 +895,30 @@ static uint64_t r125TitleStalls900Ms;
 static NSNumber *r125PointerKey(const void *pointer);
 static const void *r125PointerField(NSDictionary *record, NSString *key);
 static NSDictionary *trackedRecordForDrawable(id<CAMetalDrawable> drawable);
-static const NSUInteger kCaptureLimit = 120;
 static NSUInteger captureAttempts;
 static NSUInteger captureSuccesses;
+static __thread BOOL isInternalPresentationCall;
 static dispatch_queue_t captureProcessingQueue;
+#ifdef FGMETAL_R217
+#import "FfxMetalFXLiveProvider.h"
+#import "R164HudProtect.h"
+static FfxMetalFXLiveProvider *r217Provider;
+static R164HudProtectContext *r217Hud;
+static BOOL r217Ready, r217HasHistory;
+static char r217QueueKey;
+static BOOL r217InternalMetalCall(void) {
+    return isInternalPresentationCall || dispatch_get_specific(&r217QueueKey) != NULL;
+}
+static void r217Summary(void);
+static void r217Prepare(id<MTLDevice> device, NSUInteger width, NSUInteger height, MTLPixelFormat format);
+#endif
+static uint64_t r171NextDrawableEnterCount;
+static uint64_t r171NextDrawableInFlight;
+static uint64_t r171NextDrawableNilCount;
+static uint64_t r171CommitEnterCount;
+static uint64_t r171CommitInFlight;
+static uint64_t r171PresentEnterCount;
+static void r171EmitStageBreadcrumbs(const char *reason);
 static MetalFXFrameInterpolationProvider *realFrameProvider;
 static id<MTLCommandQueue> outputReadbackQueue;
 static id<MTLTexture> previousCaptureColor;
@@ -954,8 +951,6 @@ static uint64_t r116GateEncodeFailures;
 static uint32_t r116GateTagNext = 1;
 static uint32_t r116GateTagExpected;
 static id<MTLDevice> r108PipelineDevice;
-static ColorStats previousMainShape;
-static ColorStats previousMarkerShape;
 static uint64_t previousCaptureSequence;
 static uint64_t previousCapturePresentOrdinal;
 static BOOL realProviderInitialized;
@@ -1026,7 +1021,6 @@ static uint64_t r102SuccessfulTupleCount;
 static uint64_t r102FallbackCount;
 static uint64_t r102StaleCallbackCount;
 static uint64_t r102DuplicateInternalDispatchCount;
-static uint64_t r102WrongPairDispatchCount;
 
 // ---------------------------------------------------------------------------
 // R115 re-armable tuple lifecycle.
@@ -1191,7 +1185,6 @@ static uint64_t presentationAttempts;
 static uint64_t internalPresentationFallbacks;
 static __thread BOOL isInternalDrawableAcquisition;
 static id<MTLRenderPipelineState> internalPresentationPipeline;
-static __thread BOOL isInternalPresentationCall;
 static NSMutableDictionary<NSValue *, NSMutableArray<NSDictionary *> *> *r105PassesByCommandBuffer;
 static NSMutableDictionary<NSValue *, NSDictionary *> *r105ProducersByCommandBuffer;
 static NSMutableArray<NSDictionary *> *r105RecentCommittedBuffers;
@@ -1216,7 +1209,6 @@ static uint64_t r105InventoryTriggerSequence;
 static const NSUInteger kR105MaxFrames = 72;
 static const NSUInteger kR105MaxPasses = 4096;
 static const NSUInteger kR105MaxCommandBuffers = 64;
-static const NSUInteger kR105MaxWindowBuffers = 12;
 static const uint64_t kR105CommandWindowNs = 100000000ULL;
 static const uint64_t kR105InventoryStartSequence = 96;
 static const uint64_t kR105TitleSampleStartSequence = 120;
@@ -1654,7 +1646,11 @@ static void r127EmitLatencySummaries(uint64_t sourcePeriodNs) {
         (unsigned long long)nonpositive, (unsigned long long)clockMismatches,
         (unsigned long long)missingSource, (unsigned long long)missingSourceHook,
         (unsigned long long)overwrittenSourceTimes, R127_LATENCY_CAPACITY);
+#ifdef FGMETAL_R217
+    r127EmitLatencySummary("source-drawable-acquired-to-physical-display",
+#else
     r127EmitLatencySummary("source-availability-to-physical-display",
+#endif
                            R127LatencySourceAvailable, sourcePeriodNs);
     r127EmitLatencySummary("original-source-present-hook-to-physical-display",
                            R127LatencySourcePresentHook, sourcePeriodNs);
@@ -1918,7 +1914,9 @@ static void r127ObserveWsiDisplay(id<CAMetalDrawable> drawable, const char *kind
                                   uint64_t sourcePresentOrdinal,
                                   uint64_t internalPresentId, uint64_t wsiPresentId,
                                   uint64_t epoch, BOOL fromPump);
-static void r127PollRuntimeRequests(uint64_t sourceSequence);
+static void r127PollRuntimeRequestsFromThread(uint64_t sourceSequence, BOOL allowEnable);
+static void r127TryCompleteDisable(uint64_t sourceSequence);
+static void r127MaybePollRuntimeRequestsFromPump(uint64_t nowNs);
 static BOOL r123EnsureStarted(BOOL forEnable);
 
 static BOOL r108SequenceSelectedForCapture(uint64_t sequence) {
@@ -2227,7 +2225,7 @@ static uint64_t r122MaxPairs(void) {
 // arrives while the slot is occupied is *skipped*, never queued. An unbounded
 // queue would turn a capacity experiment into a latency experiment and would
 // also make "backlog" unmeasurable, because the backlog would be the queue.
-static uint32_t r122GenerationSlot;          // 0 = free, 1 = occupied
+static uint32_t r122GenerationSlot;          // outstanding generation jobs
 static uint64_t r122PairsAttempted;
 static uint64_t r122PairsGenerated;
 static uint64_t r122PairsSkippedBusy;
@@ -2367,16 +2365,22 @@ static BOOL r122CaptureSelected(void) {
 }
 
 static BOOL r122TryAcquireGenerationSlot(void) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&r122GenerationSlot, &expected, 1, NO,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return YES;
+#ifdef FGMETAL_R217
+    // One active GPU submission and one waiting source. Never block the producer.
+    const uint32_t limit = 2;
+#else
+    const uint32_t limit = 1;
+#endif
+    uint32_t count = __atomic_load_n(&r122GenerationSlot, __ATOMIC_ACQUIRE);
+    while (count < limit) {
+        if (__atomic_compare_exchange_n(&r122GenerationSlot, &count, count + 1, NO,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return YES;
     }
     return NO;
 }
 
 static void r122ReleaseGenerationSlot(void) {
-    __atomic_store_n(&r122GenerationSlot, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&r122GenerationSlot, 1, __ATOMIC_RELEASE);
 }
 
 static void r122MaybeEmitSummary(void) {
@@ -2519,12 +2523,19 @@ static uint64_t r123MaxDetailedSlots(void) {
 }
 
 static uint64_t r123HalfPeriodNs(void) {
+#ifdef FGMETAL_R217
+    if (__atomic_load_n(&r217Ready, __ATOMIC_ACQUIRE)) {
+        const double cap = r217Provider.outputCap;
+        if (cap > 0) return (uint64_t)llround(1e9 / cap);
+    }
+#endif
     static uint64_t cached;
-    if (cached == 0) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *value = getenv("FGMETAL_R123_HALF_PERIOD_NS");
         cached = value ? strtoull(value, NULL, 10) : 16666667ULL;
         if (cached == 0) cached = 16666667ULL;
-    }
+    });
     return cached;
 }
 
@@ -2544,7 +2555,6 @@ static uint64_t r123SummaryEmitted;
 static uint64_t r123SourceSuppressed;
 static uint64_t r123PresentFailures;
 static uint64_t r123DrawableFailures;
-static uint64_t r123SourceDroppedByPump;
 // R126: command-buffer completions that arrived on FG-Metal's own presentation
 // queue and were therefore refused entry to the SOURCE capture path. Evidence
 // only -- it exists to prove the gate is exercised, not to steer anything.
@@ -2565,6 +2575,8 @@ static pthread_mutex_t r127RuntimeLock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t r127RuntimeMode = R127RuntimeModeOff;
 static uint64_t r127RuntimeEpoch = 1;
 static BOOL r127RuntimeControlReady;
+static uint64_t r127LastControlPollNs;
+static const uint64_t kR127PumpControlPollIntervalNs = 100000000ULL;
 static R123DisplayItem *r127PumpItemInFlight;
 static id<MTLTexture> r127CachedSourceTexture;
 static uint64_t r127CachedSourceSequence;
@@ -2997,6 +3009,9 @@ static char r127LastDisplayedKind[16] = "NONE";
 // drawable lock, and nothing ever acquires a drawable lock or r127RuntimeLock
 // while holding it, so the wait-for graph stays acyclic.
 static pthread_mutex_t r127DisplayLock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef FGMETAL_R217
+#include "R217Intervals.inc"
+#endif
 static uint64_t r127TransitionRequestId;
 static uint64_t r127TransitionEpoch;
 static uint64_t r127TransitionBoundarySequence;
@@ -3111,6 +3126,9 @@ static void r127ObserveWsiDisplay(id<CAMetalDrawable> drawable, const char *kind
         BOOL orderViolation = NO;
         BOOL boundary = NO;
         pthread_mutex_lock(&r127DisplayLock);
+#ifdef FGMETAL_R217
+        if (fromPump) r217Measure(R217Display, epoch, pairB, presentationHostNs);
+#endif
         const BOOL isNewestPhysicalEvent = presented.presentedTime >= r127LastDisplayedTime;
         const BOOL positionMatchesTime = isNewestPhysicalEvent
             ? position > r127LastPhysicalOrderPosition
@@ -3298,6 +3316,7 @@ static BOOL r151TerminalizePendingCommittedSources(const char *reason,
         const int marked = R127SourceOwnershipMarkLost(&r127SourceOwnership,
             record.sequence, record.sourcePresentOrdinal);
         assert(marked);
+        (void)marked;
         r130ResolvedSourcePresentOrdinal = record.sourcePresentOrdinal;
         if (r127CachedSourceSequence == record.sequence) {
             r127CachedSourceTexture = nil;
@@ -3713,6 +3732,7 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
             BOOL marked = R127SourceOwnershipMarkDispatched(&r127SourceOwnership, itemPairB);
             pthread_mutex_unlock(&r127SourceOwnershipLock);
             assert(marked);
+            (void)marked;
             r130ResolvedSourcePresentOrdinal = sourceOrdinal;
             r130LastSourcePresentOrdinalDispatched = sourceOrdinal;
         }
@@ -3748,6 +3768,16 @@ static void r123PresentItem(R123DisplayItem *item, uint64_t slotNs) {
         boundary = !itemIsInternal && r127TransitionEpoch == itemEpoch &&
             r127TransitionBoundarySequence == itemPairB;
         boundaryRequestId = r127TransitionRequestId;
+#ifdef FGMETAL_R217
+        const uint64_t issueNs = r105NowNs();
+        if (liveMode == R127RuntimeModeGenerating)
+            r217TrackDispatch(itemEpoch, itemIsInternal, itemPairA, itemPairB);
+        r217Measure(R217Dispatch, itemEpoch, itemPairB, issueNs);
+        if (!itemIsInternal && issueNs >= item.enqueueNs)
+            r217Measure(R217SourceAge, itemEpoch, itemPairB, issueNs - item.enqueueNs);
+        r217Measure(R217DrawableWait, itemEpoch, itemPairB, ndReturnNs - ndEnterNs);
+        r217Measure(R217CopyWait, itemEpoch, itemPairB, copyWakeNs - commitNs);
+#endif
         CAMetalLayer *presentLayer = (CAMetalLayer *)drawable.layer;
         if (presentLayer.presentsWithTransaction) {
             [CATransaction begin];
@@ -4012,6 +4042,22 @@ static void r123EmitSummary(const char *reason) {
         (unsigned long long)__atomic_load_n(&r127UnclassifiedLogSuppressed, __ATOMIC_RELAXED));
     r136EmitMissSummary(reason);
     r127EmitLatencySummaries([r123Pump sourcePeriodNs]);
+#ifdef FGMETAL_R217
+    r217Summary();
+#endif
+    r171EmitStageBreadcrumbs(reason);
+}
+
+static void r171EmitStageBreadcrumbs(const char *reason) {
+    logLine("R171_STAGE_BREADCRUMBS reason=%s nextDrawableEnter=%llu nextDrawableInFlight=%llu "
+            "nextDrawableNil=%llu commitEnter=%llu commitInFlight=%llu presentEnter=%llu",
+        reason ?: "unknown",
+        (unsigned long long)__atomic_load_n(&r171NextDrawableEnterCount, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r171NextDrawableInFlight, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r171NextDrawableNilCount, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r171CommitEnterCount, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r171CommitInFlight, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&r171PresentEnterCount, __ATOMIC_RELAXED));
 }
 
 static void r127MaybeEmitPeriodicSummary(void) {
@@ -4113,6 +4159,10 @@ static void r127MaybeEmitPeriodicSummary(void) {
     r133EmitProbeSummary("periodic");
     r134EmitTimeline("periodic");
     r136EmitMissSummary("periodic");
+    r171EmitStageBreadcrumbs("periodic");
+#ifdef FGMETAL_R217
+    r217Summary();
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -4764,6 +4814,9 @@ static void *r123PumpMain(void *context) {
             const BOOL traceActive = r137Enabled();
             const uint64_t summaryBeginNs = traceActive ? r105NowNs() : 0;
             r127MaybeEmitPeriodicSummary();
+            r127MaybePollRuntimeRequestsFromPump(r105NowNs());
+            if (r127RuntimeModeSnapshot() == R127RuntimeModeSourceOnlyDrain)
+                r127TryCompleteDisable(0);
             const uint64_t summaryEndNs = traceActive ? r105NowNs() : 0;
             if (traceActive && summaryEndNs > summaryBeginNs + 1000000ULL) {
                 r137TracePoint(R137EventPumpSummaryDelay, 0, 0, 0, 0, 0,
@@ -4825,6 +4878,9 @@ static void *r123PumpMain(void *context) {
                 // A short sleep is re-entered rather than trusted, because
                 // nanosleep may return early on a signal.
                 uint64_t remainingNs = slotNs - now;
+                if (remainingNs > 50000000ULL && r127RuntimeControlReady &&
+                    r127RuntimeModeSnapshot() != R127RuntimeModeOff)
+                    remainingNs = 50000000ULL;
                 struct timespec request;
                 request.tv_sec = (time_t)(remainingNs / 1000000000ULL);
                 request.tv_nsec = (long)(remainingNs % 1000000000ULL);
@@ -4901,6 +4957,11 @@ static void *r123PumpMain(void *context) {
                         item.readyNs, item.runtimeEpoch);
                     r123PresentItem(item, slotNs);
                 } else if (outcome == R123TickIdle) {
+#ifdef FGMETAL_R217
+                    // Resolution also needs the runtime lock. Wait only after
+                    // releasing it, then revalidate ownership on the next tick.
+                    if ([r123Pump waitForDeferredMidpoint]) continue;
+#endif
                     const uint64_t idleNs = r105NowNs();
                     const R123DiagnosticSnapshot snapshot = r123Pump
                         ? [r123Pump diagnosticSnapshotAtNs:idleNs]
@@ -4925,6 +4986,8 @@ static void *r123PumpMain(void *context) {
                             (unsigned long long)slotNs);
                     }
                 }
+                if (r127RuntimeModeSnapshot() == R127RuntimeModeSourceOnlyDrain)
+                    r127TryCompleteDisable(0);
             }
         }
     }
@@ -5302,6 +5365,10 @@ static void r132ReleaseStage(uint64_t sequence, uint64_t sourcePresentOrdinal) {
 }
 
 static void r132ResetEstimatorHistoryOnQueue(void) {
+#ifdef FGMETAL_R217
+    [r217Provider invalidateHistory];
+    __atomic_store_n(&r217HasHistory, NO, __ATOMIC_RELEASE);
+#endif
     if (realFrameProvider) [realFrameProvider invalidateHistory];
     previousCaptureColor = nil;
     previousCaptureDepth = nil;
@@ -5540,6 +5607,47 @@ static void r133DrainPendingLocked(R133ActionList *actions,
 // Executes a decided action list in order. Gap resets and estimator work are
 // both queued on the one serial capture queue, so a reset can never overtake
 // the frame it must precede.
+#ifdef FGMETAL_R217
+// Both presentation and completion finalize ordinals here. Enqueue under the
+// estimator lock so a descheduled caller cannot be overtaken after unlocking.
+// Only the worker takes the runtime lock, always before the ownership lock.
+static void r217EnqueueActionsLocked(R133ActionList *actions, BOOL testSink) {
+    if (testSink) return;
+    for (NSUInteger i = 0; i < actions->count; ++i) {
+        const R133Action *action = &actions->items[i];
+        // The next ordinal itself identifies a gap. Never queue a delayed
+        // reset that could erase a newer seed after a stalled submission.
+        if (!action->dispatch) continue;
+        const R132EstimatorStageEntry snapshot = action->snapshot;
+        const BOOL held = action->generationSlotHeld;
+        if (!snapshot.generationOnly) {
+            R132EstimatorStageEntry *entry = r132FindStageLocked(snapshot.sequence);
+            if (entry && entry->sourcePresentOrdinal == snapshot.sourcePresentOrdinal)
+                r132ClearStageEntryLocked(entry);
+            continue;
+        }
+        dispatch_async(captureProcessingQueue, ^{
+            @autoreleasepool {
+                pthread_mutex_lock(&r127RuntimeLock);
+                pthread_mutex_lock(&r127SourceOwnershipLock);
+                BOOL valid = snapshot.captureEpoch == r127RuntimeEpochSnapshot() &&
+                    R127SourceOwnershipRead(&r127SourceOwnership, snapshot.sequence) != R127SourceOwnerLost;
+                pthread_mutex_unlock(&r127SourceOwnershipLock);
+                if (!valid) ++r127StaleCallbackRejections;
+                pthread_mutex_unlock(&r127RuntimeLock);
+                if (valid) processCapturedFrame(snapshot.sequence, snapshot.drawableID,
+                    snapshot.sourceFormat, snapshot.texture, snapshot.device,
+                    snapshot.condition, YES, snapshot.captureEpoch,
+                    snapshot.sourcePresentOrdinal, snapshot.presentHookNs);
+                r132ReleaseStage(snapshot.sequence, snapshot.sourcePresentOrdinal);
+                if (held) r122ReleaseGenerationSlot();
+            }
+        });
+    }
+    actions->count = 0;
+}
+#endif
+
 static void r133ExecuteActions(R133ActionList *actions, BOOL testSink) {
     if (!actions) return;
     for (NSUInteger i = 0; i < actions->count; ++i) {
@@ -5597,7 +5705,8 @@ static void r133ExecuteActions(R133ActionList *actions, BOOL testSink) {
                 processCapturedFrame(snapshot.sequence, snapshot.drawableID,
                     snapshot.sourceFormat, snapshot.texture, snapshot.device,
                     snapshot.condition, snapshot.generationOnly,
-                    snapshot.captureEpoch, snapshot.sourcePresentOrdinal);
+                    snapshot.captureEpoch, snapshot.sourcePresentOrdinal,
+                    snapshot.presentHookNs);
                 r132ReleaseStage(snapshot.sequence, snapshot.sourcePresentOrdinal);
                 if (generationSlotHeld) r122ReleaseGenerationSlot();
                 if (r122OverlapEnabled()) r122MaybeEmitSummary();
@@ -5672,15 +5781,24 @@ static void r132PublishPresentation(uint64_t sequence,
         if (!testSink && !captureProcessingQueue) {
             ++r132EstimatorStageRefusalCount;
         } else if (entry->copyComplete && !entry->copyFailed) {
-            if (entry->generationOnly && !testSink) {
-                __atomic_add_fetch(&r122PairsAttempted, 1, __ATOMIC_RELAXED);
-                generationSlotHeld = r122TryAcquireGenerationSlot();
-                if (!generationSlotHeld) {
-                    __atomic_add_fetch(&r122PairsSkippedBusy, 1, __ATOMIC_RELAXED);
-                    r122MaybeEmitSummary();
+#ifdef FGMETAL_R217
+            // With a longer grace window a ready capture must wait behind
+            // earlier unresolved ordinals, just like a late completion.
+            if (r133PendingCount && !testSink) {
+                pending = YES;
+            } else
+#endif
+            {
+                if (entry->generationOnly && !testSink) {
+                    __atomic_add_fetch(&r122PairsAttempted, 1, __ATOMIC_RELAXED);
+                    generationSlotHeld = r122TryAcquireGenerationSlot();
+                    if (!generationSlotHeld) {
+                        __atomic_add_fetch(&r122PairsSkippedBusy, 1, __ATOMIC_RELAXED);
+                        r122MaybeEmitSummary();
+                    }
                 }
+                ready = !entry->generationOnly || testSink || generationSlotHeld;
             }
-            ready = !entry->generationOnly || testSink || generationSlotHeld;
         } else if (entry->copyCommitted && !entry->copyFailed) {
             // Capture availability is a separate fact from ownership. The copy
             // is committed and owned by the GPU; its completion may legitimately
@@ -5722,10 +5840,10 @@ static void r132PublishPresentation(uint64_t sequence,
             R133PendingOrdinal *slot = &r133Pending[r133PendingCount++];
             slot->ordinal = sourcePresentOrdinal;
             slot->sequence = sequence;
-            slot->resolved = NO;
-            slot->captureOk = NO;
+            slot->resolved = entry->copyComplete;
+            slot->captureOk = entry->copyComplete && !entry->copyFailed;
             slot->presentHookNs = presentNs;
-            slot->captureCompleteNs = 0;
+            slot->captureCompleteNs = entry->copyCompleteNs;
             if (r133PendingCount > r133PendingPeak)
                 r133PendingPeak = r133PendingCount;
         } else {
@@ -5778,6 +5896,9 @@ static void r132PublishPresentation(uint64_t sequence,
         R133Action *action = &actions.items[actions.count++];
         action->gapReset = YES;
     }
+#ifdef FGMETAL_R217
+    r217EnqueueActionsLocked(&actions, testSink);
+#endif
     pthread_mutex_unlock(&r132EstimatorLock);
 
     *outActions = actions;
@@ -5907,7 +6028,8 @@ static NSDictionary *r133SourceRecordForCommandBuffer(
     NSDictionary *found = nil;
     if (!commandBuffer) return nil;
     pthread_mutex_lock(&stateLock);
-    for (NSDictionary *record in drawablesByTexture.allValues) {
+    for (id key in drawablesByTexture) {
+        NSDictionary *record = drawablesByTexture[key];
         if (record[@"producerCommandBuffer"] == commandBuffer) {
             found = [record copy];
             break;
@@ -6216,6 +6338,9 @@ static BOOL r133CaptureDidCompleteStateLocked(
         }
     }
     r133DrainPendingLocked(actions, NO, 0);
+#ifdef FGMETAL_R217
+    r217EnqueueActionsLocked(actions, testSink);
+#endif
     pthread_mutex_unlock(&r132EstimatorLock);
     // Completion updates the capture-availability record for every live
     // sequence, including one whose copy was never staged into the estimator
@@ -6239,10 +6364,9 @@ static void r133CaptureDidComplete(uint64_t sequence, uintptr_t commandBuffer,
 // buffer, after every title render pass and before commit. This is Option B:
 // the same bounded copy, scheduled earlier, with no extra command buffer, no
 // drawable retention and no title-thread wait.
-static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer) {
+static void r133CommitCaptureForCommandBuffer(id<MTLCommandBuffer> commandBuffer, NSDictionary *record) {
     if (!r133CaptureEnabled() || !commandBuffer) return;
     if (!isSelectedProcess() || isInternalPresentationCall) return;
-    NSDictionary *record = r133SourceRecordForCommandBuffer(commandBuffer);
     if (!record) return;
     const uint64_t sequence = [record[@"sequence"] unsignedLongLongValue];
     if (!sequence) return;
@@ -8866,7 +8990,11 @@ static void r136OnMiss(const R123DisplayItem *missed,
     const uint64_t lastAbort = __atomic_load_n(&r136LastCopyAbortNs, __ATOMIC_RELAXED);
     const BOOL recentAbort = lastAbort && nowNs > lastAbort &&
         nowNs - lastAbort < 250000000ULL;
+#ifdef FGMETAL_R217
+    const BOOL historyValid = __atomic_load_n(&r217HasHistory, __ATOMIC_ACQUIRE);
+#else
     const BOOL historyValid = realFrameProvider ? [realFrameProvider historyValid] : NO;
+#endif
     const int64_t readyMinusSlot = recB.mfxEndNs
         ? (int64_t)(recB.mfxEndNs - slotNs) : 0;
 
@@ -9180,12 +9308,12 @@ static void r132ClearCachedSource(uint64_t sequence) {
     pthread_mutex_unlock(&r127RuntimeLock);
 }
 
-static void r123ResolveInternal(uint64_t a, uint64_t b, id<MTLTexture> texture,
+static BOOL r123ResolveInternal(uint64_t a, uint64_t b, id<MTLTexture> texture,
                                 uint64_t internalPresentId, uint64_t epoch) {
-    if (!r123PumpEnabled() || !texture) return;
-    const uint64_t ns = r105NowNs();
+    if (!r123PumpEnabled() || !texture) return NO;
     NSUInteger depth = 0;
     pthread_mutex_lock(&r127RuntimeLock);
+    const uint64_t ns = r105NowNs();
     const BOOL current = r127RuntimeModeSnapshot() == R127RuntimeModeGenerating &&
         r127RuntimeEpochSnapshot() == epoch;
     const BOOL filled = current && r123Pump &&
@@ -9216,6 +9344,7 @@ static void r123ResolveInternal(uint64_t a, uint64_t b, id<MTLTexture> texture,
                        internalPresentId, ns);
         r136OnLateDiscard(a, b, texture);
     }
+    return filled;
 }
 
 static uint32_t r127RuntimeModeSnapshot(void) {
@@ -9247,12 +9376,16 @@ static BOOL r127TakeControlFile(const char *path, char *contents, size_t capacit
         path, getpid(), (unsigned long long)claimId);
     if (written <= 0 || (size_t)written >= sizeof(claimed) ||
         rename(path, claimed) != 0) return NO;
-    const int fd = open(claimed, O_RDONLY);
-    ssize_t readCount = fd >= 0 ? read(fd, contents, capacity - 1) : -1;
+    const int fd = open(claimed, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat info;
+    ssize_t count = -1;
+    if (fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_uid == geteuid() && info.st_size > 0 && (uint64_t)info.st_size < capacity)
+        count = read(fd, contents, capacity);
     if (fd >= 0) close(fd);
     (void)unlink(claimed);
-    if (readCount <= 0) return NO;
-    contents[readCount < (ssize_t)capacity ? (size_t)readCount : capacity - 1] = '\0';
+    if (count <= 0 || count != info.st_size || memchr(contents, 0, count)) return NO;
+    contents[count] = 0;
     return YES;
 }
 
@@ -9364,24 +9497,58 @@ static const char *r127RuntimeEnableRefusalReason(void) {
     if (r124TestMode() != R124TestNone) return "r124-test-arm-active";
     if (r123PresentDisabled()) return "pump-presentation-disabled";
     if (!selectedHarnessLayer) return "selected-layer-unavailable";
+#ifdef FGMETAL_R217
+    if (!__atomic_load_n(&r217Ready, __ATOMIC_ACQUIRE)) return "ffx-backend-not-ready";
+#endif
     return NULL;
 }
 
-static void r127PollRuntimeRequests(uint64_t sourceSequence) {
+static BOOL r127ParseControl(const char *input, char command[24], uint64_t *requestId) {
+    const char *space = " \t\n\r";
+    input += strspn(input, space);
+    size_t length = strcspn(input, space);
+    if (!length || length >= 24) return NO;
+    memcpy(command, input, length);
+    command[length] = 0;
+    if (strcmp(command, "ON") && strcmp(command, "OFF") && strcmp(command, "SUMMARY")) return NO;
+    input += length;
+    input += strspn(input, space);
+    if (*input < '0' || *input > '9') return NO;
+    char *end;
+    errno = 0;
+    uint64_t value = strtoull(input, &end, 10);
+    if (errno || !value || end[strspn(end, space)]) return NO;
+    *requestId = value;
+    return YES;
+}
+
+static pthread_mutex_t r127ControlLock = PTHREAD_MUTEX_INITIALIZER;
+static void r127ApplyTransition(const char *command, uint64_t requestId,
+                                uint64_t sourceSequence, BOOL allowEnable, uint64_t failureEpoch);
+
+static void r127ApplyControl(uint64_t sourceSequence, BOOL allowEnable) {
     if (!r127RuntimeControlReady) return;
-    r127ArmFaultFile();
+    if (allowEnable)
+        __atomic_store_n(&r127LastControlPollNs, r105NowNs(), __ATOMIC_RELAXED);
+    if (allowEnable)
+        r127ArmFaultFile();
     char contents[96] = {0};
     if (!r127TakeControlFile(kR127RuntimeControlPath, contents, sizeof(contents))) return;
     char command[24] = {0};
-    unsigned long long requestValue = 0;
-    char trailing = '\0';
-    const int fields = sscanf(contents, " %23s %llu %c", command, &requestValue, &trailing);
-    if (fields != 2 || requestValue == 0) {
-        logLine("R127_RUNTIME_CONTROL=REJECTED value=%s reason=expected-command-and-positive-request-id",
-            contents);
+    uint64_t requestId;
+    if (!r127ParseControl(contents, command, &requestId)) {
+        logLine("R127_RUNTIME_CONTROL=REJECTED reason=expected-command-and-positive-request-id");
         return;
     }
-    const uint64_t requestId = (uint64_t)requestValue;
+#ifdef FGMETAL_R217
+    static uint64_t lastTransition;
+    if (!strcmp(command, "ON") && requestId <= lastTransition) {
+        logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu reason=stale-enable",
+                (unsigned long long)requestId);
+        return;
+    }
+    if (strcmp(command, "SUMMARY") && requestId > lastTransition) lastTransition = requestId;
+#endif
     if (strcmp(command, "SUMMARY") == 0) {
         uint32_t finalMode = 0;
         uint64_t finalEpoch = 0, stale = 0, physicalViolations = 0;
@@ -9425,35 +9592,58 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
         return;
     }
 
-    if (strcmp(command, "ON") == 0 &&
-        r127RuntimeModeSnapshot() == R127RuntimeModeOff) {
-        const char *reason = r127RuntimeEnableRefusalReason();
-        if (reason) {
+    if (strcmp(command, "ON") == 0) {
+        if (!allowEnable) {
             logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=ON "
-                    "reason=%s sourcePath=TITLE-DIRECT",
-                (unsigned long long)requestId, reason);
-            return;
-        }
-        if (!r123EnsureStarted(YES)) {
-            logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=ON "
-                    "reason=pump-worker-not-ready sourcePath=TITLE-DIRECT",
+                    "reason=pump-thread-enable-disallowed sourcePath=TITLE-DIRECT",
                 (unsigned long long)requestId);
             return;
         }
+        if (r127RuntimeModeSnapshot() == R127RuntimeModeOff) {
+            const char *reason = r127RuntimeEnableRefusalReason();
+            if (reason) {
+                logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=ON "
+                        "reason=%s sourcePath=TITLE-DIRECT",
+                    (unsigned long long)requestId, reason);
+                return;
+            }
+            if (!r123EnsureStarted(YES)) {
+                logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=ON "
+                        "reason=pump-worker-not-ready sourcePath=TITLE-DIRECT",
+                    (unsigned long long)requestId);
+                return;
+            }
+        }
     }
 
+    r127ApplyTransition(command, requestId, sourceSequence, allowEnable, 0);
+}
+
+static void r127ApplyTransition(const char *command, uint64_t requestId,
+                                uint64_t sourceSequence, BOOL allowEnable, uint64_t failureEpoch) {
     uint32_t mode = R127RuntimeModeOff;
     uint64_t epoch = 0;
     uint64_t beforeSequence = 0, beforeWsi = 0;
     char beforeKind[16] = "NONE";
     uint64_t queueDepthBefore = 0, discardedInternal = 0, discardedSource = 0;
     uint64_t staleCount = 0;
-    BOOL activated = NO, beganDrain = NO, retryDrain = NO;
-    pthread_mutex_lock(&r127RuntimeLock);
-    mode = r127RuntimeModeSnapshot();
-    if (strcmp(command, "ON") == 0 && mode == R127RuntimeModeOff) {
+    BOOL activated = NO, beganDrain = NO, retryDrain = NO, rejectedPumpEnable = NO;
+    // Physical-display state is published under r127DisplayLock (strict leaf
+    // lock); snapshot it before acquiring r127RuntimeLock.
+    if (strcmp(command, "ON") == 0 || strcmp(command, "OFF") == 0)
         r127DisplaySnapshot(&beforeSequence, &beforeWsi, beforeKind,
                             sizeof(beforeKind));
+    pthread_mutex_lock(&r127RuntimeLock);
+    mode = r127RuntimeModeSnapshot();
+    if (failureEpoch && (mode != R127RuntimeModeGenerating ||
+                         failureEpoch != r127RuntimeEpochSnapshot())) {
+        pthread_mutex_unlock(&r127RuntimeLock);
+        return;
+    }
+    staleCount = r127StaleCallbackRejections;
+    if (strcmp(command, "ON") == 0 && !allowEnable) {
+        rejectedPumpEnable = YES;
+    } else if (strcmp(command, "ON") == 0 && mode == R127RuntimeModeOff) {
         queueDepthBefore = r123Pump ? [r123Pump depth] : 0;
         // The current source was directly dispatched while OFF until this
         // request is read. Ignore any older producer/copy completion that
@@ -9491,8 +9681,6 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
         activated = YES;
     } else if (strcmp(command, "OFF") == 0 &&
                mode == R127RuntimeModeGenerating) {
-        r127DisplaySnapshot(&beforeSequence, &beforeWsi, beforeKind,
-                            sizeof(beforeKind));
         queueDepthBefore = r123Pump ? [r123Pump depth] : 0;
         R123RuntimeEpochResult result = r127AdvanceRuntimeEpochLocked(
             R127RuntimeModeSourceOnlyDrain);
@@ -9520,8 +9708,6 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
         r127TransitionEpoch = r127RuntimeEpochSnapshot();
         r127TransitionBoundarySequence = 0;
         retryDrain = YES;
-    } else {
-        staleCount = r127StaleCallbackRejections;
     }
     pthread_mutex_unlock(&r127RuntimeLock);
 
@@ -9542,7 +9728,7 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
             (unsigned long)(r123Pump ? [r123Pump depth] : 0),
             (unsigned long long)discardedInternal,
             (unsigned long long)discardedSource,
-            (unsigned long long)r127StaleCallbackRejections);
+            (unsigned long long)staleCount);
     } else if (beganDrain) {
         logLine("R127_RUNTIME_DISABLE=FLUSH_STARTED requestId=%llu epoch=%llu "
                 "boundarySequence=%llu lastDisplayedKind=%s lastDisplayedSequence=%llu "
@@ -9562,6 +9748,10 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
             (unsigned long long)r127RuntimeEpochSnapshot(),
             (unsigned long long)sourceSequence,
             (unsigned long)(r123Pump ? [r123Pump depth] : 0));
+    } else if (rejectedPumpEnable) {
+        logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=ON "
+                "reason=pump-thread-enable-disallowed sourcePath=TITLE-DIRECT",
+            (unsigned long long)requestId);
     } else if (strcmp(command, "ON") != 0 && strcmp(command, "OFF") != 0) {
         logLine("R127_RUNTIME_CONTROL=REJECTED requestId=%llu command=%s "
                 "reason=unknown-command", (unsigned long long)requestId, command);
@@ -9571,6 +9761,34 @@ static void r127PollRuntimeRequests(uint64_t sourceSequence) {
             (unsigned long long)requestId, command, mode,
             (unsigned long long)staleCount);
     }
+    if (beganDrain || retryDrain)
+        r127TryCompleteDisable(sourceSequence);
+}
+
+static void r127PollRuntimeRequestsFromThread(uint64_t sourceSequence, BOOL allowEnable) {
+    // Serialize claim through transition. A contending poll leaves the file
+    // intact for the next tick instead of blocking presentation.
+    if (pthread_mutex_trylock(&r127ControlLock) != 0) return;
+    r127ApplyControl(sourceSequence, allowEnable);
+    pthread_mutex_unlock(&r127ControlLock);
+}
+
+static void r127PollRuntimeRequests(uint64_t sourceSequence) {
+    r127PollRuntimeRequestsFromThread(sourceSequence, YES);
+}
+
+static void r127MaybePollRuntimeRequestsFromPump(uint64_t nowNs) {
+    if (!r127RuntimeControlReady ||
+        r127RuntimeModeSnapshot() == R127RuntimeModeOff)
+        return;
+    uint64_t lastNs = __atomic_load_n(&r127LastControlPollNs, __ATOMIC_RELAXED);
+    if (lastNs != 0 && (nowNs <= lastNs ||
+                        nowNs - lastNs < kR127PumpControlPollIntervalNs))
+        return;
+    if (!__atomic_compare_exchange_n(&r127LastControlPollNs, &lastNs, nowNs,
+                                     NO, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    r127PollRuntimeRequestsFromThread(0, NO);
 }
 
 static void r127TryCompleteDisable(uint64_t sourceSequence) {
@@ -9593,6 +9811,18 @@ static void r127TryCompleteDisable(uint64_t sourceSequence) {
         r127DisableRequestCutoffSequence = 0;
         r127LatestSuppressedSequence = 0;
         r127LastQueuedSourceSequence = 0;
+#ifdef FGMETAL_R217
+        // The final counters must include the drain, even on short sessions.
+        // Serialize the reset with capture callbacks and before any later ON.
+        if (captureProcessingQueue) dispatch_async(captureProcessingQueue, ^{
+            @autoreleasepool {
+                r132ResetEstimatorHistoryOnQueue();
+                r217Summary();
+                // Sort the bounded samples off the pump and title threads.
+                r127EmitLatencySummaries([r123Pump sourcePeriodNs]);
+            }
+        });
+#endif
         logLine("R130_RUNTIME_DISABLE=COMPLETE requestId=%llu epoch=%llu boundary=%llu frontier=WSI-DISPATCH pendingReservations=0",
             (unsigned long long)requestId, (unsigned long long)epoch,
             (unsigned long long)sourceSequence);
@@ -9758,6 +9988,7 @@ static uint64_t r127RecordTitleSourceDispatch(id<CAMetalDrawable> drawable,
 // not retained: the caller returns, D3DMetal releases it, and the frame is
 // displayed later from the FG-owned copy.
 static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
+    __atomic_add_fetch(&r171PresentEnterCount, 1, __ATOMIC_RELAXED);
     if (!r123PumpEnabled() || isInternalPresentationCall ||
         !isSelectedProcess() || !drawable ||
         !isSelectedLayer((CAMetalLayer *)drawable.layer)) return NO;
@@ -9852,6 +10083,9 @@ static BOOL r123TrySuppressSourcePresent(id<CAMetalDrawable> drawable) {
                 r127LastQueuedSourceSequence = sequence;
                 r127LatestSuppressedSequence = sequence;
                 r127EnableBoundaryResolved = YES;
+#ifdef FGMETAL_R217
+                r217Measure(R217Source, epoch, sequence, now);
+#endif
                 [r123Pump primeAtNs:now];
                 committed = YES;
             } else {
@@ -10703,6 +10937,8 @@ static void r125AuditRegistry(void) {
 static void r120PaceSourceAcquire(uint64_t callId);
 
 static id hookNextDrawable(id self, SEL selector) {
+    __atomic_add_fetch(&r171NextDrawableEnterCount, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&r171NextDrawableInFlight, 1, __ATOMIC_RELAXED);
     CAMetalLayer *layer = (CAMetalLayer *)self;
     BOOL selected = NO;
     if (isSelectedProcess()) {
@@ -10753,7 +10989,16 @@ static id hookNextDrawable(id self, SEL selector) {
     // Blocking acquisition bounds the SOURCE frame rate at its source, touches no
     // present, no frontier and no tuple state, and leaves the R116-validated
     // display path byte-for-byte unchanged.
-    if (selected) r120PaceSourceAcquire(0);
+    if (selected && !isInternalDrawableAcquisition && !isInternalPresentationCall) {
+#ifdef FGMETAL_R217
+        if (r127RuntimeCanGenerate()) {
+            [r217Provider paceSourceBeforeNextDrawable:layer];
+        } else
+#endif
+        {
+            r120PaceSourceAcquire(0);
+        }
+    }
 
     if (selected && r110PresentationEnabled()) r110RefreshTupleTarget();
 
@@ -10808,6 +11053,11 @@ static id hookNextDrawable(id self, SEL selector) {
         !isInternalDrawableAcquisition && !isInternalPresentationCall;
     if (r130Ticketed) r130BeginTitleAcquisition();
     id<CAMetalDrawable> drawable = ((id (*)(id, SEL))originalNextDrawable)(self, selector);
+    if (!drawable) __atomic_add_fetch(&r171NextDrawableNilCount, 1, __ATOMIC_RELAXED);
+#ifdef FGMETAL_R217
+    if (r130Ticketed && drawable)
+        r217Prepare(layer.device, drawable.texture.width, drawable.texture.height, drawable.texture.pixelFormat);
+#endif
     if (r130Ticketed && !drawable) r130RegisterTitleAcquisition(0, nil);
     uint64_t orderingReturnNs = (r110OrderingOnly || r110PresentationEnabled()) && selected
         ? r105NowNs() : 0;
@@ -10871,6 +11121,9 @@ static id hookNextDrawable(id self, SEL selector) {
         // title's own acquisition point, and hand it to the pump.
         r124MaybePreAcquireReplacement();
         uint64_t r130Sequence = retainDrawableForCorrelation(drawable);
+#ifdef FGMETAL_R217
+        if (r127RuntimeCanGenerate()) r127SetSourceTime(r130Sequence, NO, fgmetalMediaNow());
+#endif
         if (r130Ticketed) r130RegisterTitleAcquisition(r130Sequence, drawable);
         // R122: arming happens on the acquisition path -- the frame boundary --
         // so the run starts at a frame edge and never mid-present.
@@ -10880,6 +11133,7 @@ static id hookNextDrawable(id self, SEL selector) {
         r103EndSourceOperation(acquisitionLease, "nextDrawable", frontierCallId);
     if (selected && drawable && r114LatchEnabled())
         r114MaybeArm(drawableSequence, layer);
+    __atomic_sub_fetch(&r171NextDrawableInFlight, 1, __ATOMIC_RELAXED);
     return drawable;
 }
 
@@ -12065,8 +12319,9 @@ static void r102ForwardSourceTicket(R102DeferredSourceTicket *ticket,
     // tuple, so it cannot extend a lifecycle.
     if (r115ContinuousEnabled() && ticket.internalDispatched &&
         [ticket.drawable respondsToSelector:@selector(addPresentedHandler:)]) {
+        const uint64_t ticketId = ticket.ticketId;
         [ticket.drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-            r116NotePresentationTime(ticket.ticketId, NO, presented.presentedTime,
+            r116NotePresentationTime(ticketId, NO, presented.presentedTime,
                                      presented.presentedTime > 0.0);
             // R121 drawable accounting: this is the second and only other exit
             // for a SOURCE drawable. Without it the deferred-B drawables are
@@ -14721,6 +14976,10 @@ static void r110ScheduleOutputDiagnostic(id<MTLTexture> midpoint,
     });
 }
 
+#ifdef FGMETAL_R217
+#include "R217Generation.inc"
+#endif
+
 static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
                                  MTLPixelFormat sourceFormat,
                                  id<MTLTexture> sourceTexture,
@@ -14728,7 +14987,7 @@ static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
                                  NSString *condition,
                                  BOOL generationOnly,
                                  uint64_t generationEpoch,
-                                 uint64_t sourcePresentOrdinal) {
+                                 uint64_t sourcePresentOrdinal, uint64_t presentHookNs) {
     if (r123PumpEnabled()) {
         pthread_mutex_lock(&r127RuntimeLock);
         const uint64_t minimumSequence = r127MinimumSourceSequence;
@@ -14772,6 +15031,10 @@ static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
             previousCaptureSource = nil;
             previousCaptureSequence = 0;
             previousCapturePresentOrdinal = 0;
+#ifdef FGMETAL_R217
+            [r217Provider invalidateHistory];
+            __atomic_store_n(&r217HasHistory, NO, __ATOMIC_RELEASE);
+#endif
             r127GenerationEpochProcessed = generationEpoch;
             logLine("R127_GENERATION_EPOCH=RESET epoch=%llu mode=%u "
                     "providerHistory=INVALIDATED sourceHistory=EMPTY",
@@ -14799,6 +15062,13 @@ static void processCapturedFrame(uint64_t sequence, NSUInteger drawableID,
             (unsigned long)sourceTexture.usage, sourceTexture.framebufferOnly);
         return;
     }
+#ifdef FGMETAL_R217
+    // R217 owns the whole generation pass. Never run the R110 estimator,
+    // allocate its scratch, or silently substitute it on SDK failure.
+    r217Generate(sourceTexture, sequence, sourcePresentOrdinal, presentHookNs,
+                 generationEpoch, r118GenerationEntryNs);
+    return;
+#endif
     if (previousCaptureSource && !r132HistoryIsAdjacent(
             previousCaptureSequence, previousCapturePresentOrdinal,
             sequence, sourcePresentOrdinal)) {
@@ -16035,7 +16305,7 @@ static void captureRealDrawable(id<MTLCommandQueue> queue,
                             processCapturedFrame(sourceSequence, drawableID,
                                 source.pixelFormat, captureTexture, device,
                                 conditionLabel, r122GenerationOnly,
-                                generationEpoch, 0);
+                                generationEpoch, 0, 0);
                             if (r122GenerationOnly) {
                                 r122ReleaseGenerationSlot();
                                 if (r122OverlapEnabled()) r122MaybeEmitSummary();
@@ -16915,26 +17185,25 @@ static void r105RecordCommittedCommandBuffer(id<MTLCommandBuffer> commandBuffer,
     }
 }
 
-static NSDictionary *r110SourceRecordForCommandBuffer(
-    id<MTLCommandBuffer> commandBuffer) {
-    NSDictionary *found = nil;
-    pthread_mutex_lock(&stateLock);
-    for (NSDictionary *record in drawablesByTexture.allValues) {
-        if (record[@"producerCommandBuffer"] == commandBuffer) {
-            found = [record copy];
-            break;
-        }
-    }
-    pthread_mutex_unlock(&stateLock);
-    return found;
-}
-
 static void hookCommandBufferCommit(id self, SEL selector) {
+#ifdef FGMETAL_R217
+    if (r217InternalMetalCall()) {
+        IMP original = originalFor(self, selector);
+        if (original) ((void (*)(id, SEL))original)(self, selector);
+        return;
+    }
+#endif
+    __atomic_add_fetch(&r171CommitEnterCount, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&r171CommitInFlight, 1, __ATOMIC_RELAXED);
     BOOL selected = isSelectedProcess();
     id<MTLCommandBuffer> commandBuffer = (id<MTLCommandBuffer>)self;
-    NSDictionary *sourceRecord = selected && r110PresentationEnabled() &&
-        !isInternalPresentationCall
-        ? r110SourceRecordForCommandBuffer(commandBuffer) : nil;
+    // Capture and presentation must agree on the producer identity even
+    // when another thread retires its drawable during this commit.
+    const BOOL observe = selected && !isInternalPresentationCall;
+    const BOOL present = observe && r110PresentationEnabled();
+    NSDictionary *producer = observe && (present || r133CaptureEnabled())
+        ? r133SourceRecordForCommandBuffer(commandBuffer) : nil;
+    NSDictionary *sourceRecord = present ? producer : nil;
     if (selected && !r110OrderingOnly) {
         r105EncodeDepthDiagnostic(commandBuffer);
     }
@@ -16942,7 +17211,7 @@ static void hookCommandBufferCommit(id self, SEL selector) {
     // command buffer, after every title render pass and before commit. From
     // this point the copy is scheduled and owned by the GPU, which is the only
     // prerequisite FG presentation is allowed to rely on.
-    if (selected) r133CommitCaptureForCommandBuffer(commandBuffer);
+    if (producer) r133CommitCaptureForCommandBuffer(commandBuffer, producer);
     IMP original = originalFor(self, selector);
     uint64_t originalCommitEntryNs = selected ? r105NowNs() : 0;
     if (original) ((void (*)(id, SEL))original)(self, selector);
@@ -16975,6 +17244,7 @@ static void hookCommandBufferCommit(id self, SEL selector) {
         r105RecordCommittedCommandBuffer(commandBuffer,
             originalCommitEntryNs, commitReturnNs);
     }
+    __atomic_sub_fetch(&r171CommitInFlight, 1, __ATOMIC_RELAXED);
 }
 
 static void reportCorrelation(id<MTLCommandBuffer> commandBuffer,
@@ -17195,6 +17465,9 @@ static void inspectRenderPass(id<MTLCommandBuffer> commandBuffer,
 static id hookRenderCommandEncoder(id self, SEL selector, MTLRenderPassDescriptor *descriptor) {
     IMP original = originalFor(self, selector);
     id encoder = original ? ((id (*)(id, SEL, id))original)(self, selector, descriptor) : nil;
+#ifdef FGMETAL_R217
+    if (r217InternalMetalCall()) return encoder;
+#endif
     if (encoder && isSelectedProcess()) {
         id<MTLCommandBuffer> commandBuffer = (id<MTLCommandBuffer>)self;
         r105CaptureRenderPass(commandBuffer, encoder, descriptor);
@@ -17263,7 +17536,15 @@ static void *pollClasses(void *unused) {
     return NULL;
 }
 
-__attribute__((constructor)) static void observerInit(void) {
+#ifndef FGMETAL_OBSERVER_UNIT_TEST
+__attribute__((constructor))
+#endif
+static void observerInit(void) {
+#ifdef FGMETAL_R217
+    // Wine helpers also inherit the staged environment. Only the selected
+    // game may install hooks or consume/clear its runtime control files.
+    if (!isSelectedProcess()) return;
+#endif
     r110WsiDispatchLock = [[NSRecursiveLock alloc] init];
     // R119 Phase 0: resolve the evidence directory and run the isolation self
     // test before anything can write. This is the first thing the library does
@@ -17271,6 +17552,9 @@ __attribute__((constructor)) static void observerInit(void) {
     // game has drawn a single frame.
     fgmetalEvidenceSelfTest();
     r127PrepareRuntimeControl();
+#ifdef FGMETAL_R217
+    logLine("R217_BACKEND=LOADED pid=%d engine=FFX_METALFX default=OFF", getpid());
+#endif
     logLine("R122_EVIDENCE_DIRECTORY pid=%d source=%s path=%s writable=%d protected=%d "
             "override=%s allowLegacy=%s own=%s",
         getpid(), gFGMetalEvidenceDirectorySource, fgmetalEvidenceDirectory(),

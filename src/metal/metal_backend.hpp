@@ -6,7 +6,7 @@
 
 #import <Metal/Metal.h>
 
-#include "framegen/backend.hpp"
+#include "framegen/metal.hpp"
 #include "../quality/temporal_quality_controller.hpp"
 
 #include <array>
@@ -117,7 +117,7 @@ public:
                  std::shared_ptr<MetalRifeModel> rife_model,
                  RifeMode rife_mode,
                  std::shared_ptr<const FfxKernels> ffx_kernels,
-                 std::uint64_t device_id);
+                 std::uint64_t device_id, FfxOptions options = {});
 
     [[nodiscard]] std::string_view backend_id() const noexcept override;
     [[nodiscard]] std::uint64_t device_id() const noexcept override;
@@ -138,6 +138,7 @@ private:
     std::shared_ptr<MetalRifeModel> rife_model_;
     RifeMode rife_mode_;
     std::shared_ptr<const FfxKernels> ffx_kernels_;
+    const FfxOptions ffx_options_;
     std::uint64_t device_id_;
     std::shared_ptr<const std::uint8_t> backend_identity_;
     std::uint64_t next_event_value_{1};

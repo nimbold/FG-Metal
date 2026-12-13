@@ -102,6 +102,58 @@ int main() {
             return 1;
         }
 
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.drawableSize = CGSizeMake(512, 512);
+        [provider paceSourceBeforeNextDrawable:layer];
+        [provider paceSourceBeforeNextDrawable:layer];
+        if (provider.outputCap <= 0 || provider.measuredOutputFps <= 0 ||
+            provider.measuredOutputFps > provider.outputCap * 1.1) {
+            std::fprintf(stderr, "FAIL (%s): invalid 2x acquisition pacing\n", arch);
+            return 1;
+        }
+        const FGMetalSourceTime start{1, 100000000, 8}, end{2, 134000000, 8};
+        uint64_t gpuNs = 0;
+        __block int passes = 0;
+        FGMetalOutputPass pass = ^(id<MTLCommandBuffer> cb, id<MTLTexture> out) {
+            if (cb.status == MTLCommandBufferStatusNotEnqueued && out) ++passes;
+        };
+        auto timed = [provider generateFrom:texA to:texB startTime:start endTime:end
+                               encodeOutput:pass gpuNs:&gpuNs error:&err];
+        if (!timed || passes != 1 || !provider.historyValid ||
+            [provider generateFrom:texA to:texB startTime:start endTime:end
+                      encodeOutput:pass gpuNs:nullptr error:&err] ||
+            !provider.historyValid || passes != 1) {
+            std::fprintf(stderr, "FAIL (%s): timed pair or duplicate rejection\n", arch);
+            return 1;
+        }
+
+        // Hold a real submission at a GPU event, then verify bounded return,
+        // rejection during quarantine and recovery after the event is signaled.
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        if (!gate) return 1;
+        const FGMetalSourceTime next{3, 168000000, 8};
+        dispatch_semaphore_t released = dispatch_semaphore_create(0);
+        auto blocked = [provider generateFrom:texB to:texA startTime:end endTime:next
+            encodeOutput:^(id<MTLCommandBuffer> pending, id<MTLTexture>) {
+                [pending encodeWaitForEvent:gate value:1];
+                [pending addCompletedHandler:^(id<MTLCommandBuffer>) {
+                    dispatch_semaphore_signal(released);
+                }];
+            } gpuNs:nullptr error:&err];
+        bool timedOut = !blocked && err.code == FGMetalLiveGpuTimeout && !provider.historyValid;
+        err = nil;
+        auto retry = [provider generateFrom:texB to:texA startTime:end endTime:next
+                               encodeOutput:pass gpuNs:nullptr error:&err];
+        gate.signaledValue = 1;
+        if (!timedOut || retry || err.code != FGMetalLiveGpuTimeout || passes != 1 ||
+            dispatch_semaphore_wait(released, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) ||
+            ![provider generateFrom:texB to:texA startTime:end endTime:next
+                      encodeOutput:pass gpuNs:nullptr error:&err] || passes != 2) {
+            std::fprintf(stderr, "FAIL (%s): Metal timeout quarantine or recovery\n", arch);
+            return 1;
+        }
+
         // Read back center pixel via blit to confirm valid non-zero output
         MTLTextureDescriptor *rbDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm

@@ -3,7 +3,10 @@
 
 #import <MetalFX/MetalFX.h>
 
-#include "ffx_optical_flow.hpp"
+#include "framegen/metal.hpp"
+#include "framegen/frame_generator.hpp"
+#include <cmath>
+#include <optional>
 #include "metal_display_pacer.hpp"
 
 #include <memory>
@@ -21,14 +24,14 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
 } // namespace
 
 @implementation FfxMetalFXLiveProvider {
-    id<MTLDevice> _device;
-    id<MTLCommandQueue> _queue;
+    framegen::metal::Device _adapter;
+    std::optional<framegen::FrameGenerator> _generator;
     std::mutex _streamMutex;
-    MTLPixelFormat _format;
-    NSUInteger _width;
-    NSUInteger _height;
+    FGMetalOutputPass _outputPass;
+    std::shared_ptr<framegen::GpuCompletion> _quarantined;
+    FGMetalSourceTime _last;
     BOOL _historyValid;
-    std::unique_ptr<framegen::metal::detail::FfxOpticalFlowPipeline> _pipeline;
+    BOOL _lastWasTimed;
     framegen::metal::MetalDisplayPacer _displayPacer;
 }
 
@@ -57,97 +60,129 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
         return nil;
     }
 
-    auto pipe_res = framegen::metal::detail::FfxOpticalFlowPipeline::create(device);
-    if (!pipe_res) {
-        if (error) *error = make_ns_error(3, pipe_res.error().message.c_str());
+    // Pin the backend even in a host process configured for a different SDK
+    // engine. A single device owns compiled kernels across OFF/ON epochs.
+    __weak FfxMetalFXLiveProvider *weakSelf = self;
+    framegen::metal::FfxOptions opts{};
+    opts.stabilize_before_automatic_hud = true;
+    opts.recover_moving_midpoints = true;
+    opts.encode_output = ^(id<MTLCommandBuffer> cb, id<MTLTexture> texture) {
+        FfxMetalFXLiveProvider *owner = weakSelf;
+        if (owner && owner->_outputPass) owner->_outputPass(cb, texture);
+    };
+    auto adapter = framegen::metal::Device::create_ffx(device, opts);
+    if (!adapter) {
+        if (error) *error = make_ns_error(3, adapter.error().message.c_str());
         return nil;
     }
-    if (auto r = (*pipe_res)->ensure_resources(
-            static_cast<std::uint32_t>(width),
-            static_cast<std::uint32_t>(height),
-            MTLPixelFormatBGRA8Unorm);
-        !r) {
-        if (error) *error = make_ns_error(4, r.error().message.c_str());
+    _adapter = std::move(*adapter);
+    auto generator = framegen::FrameGenerator::create(_adapter.backend());
+    if (!generator) {
+        if (error) *error = make_ns_error(4, generator.error().message.c_str());
         return nil;
     }
-
-    _queue = [device newCommandQueue];
-    if (!_queue) {
-        if (error) *error = make_ns_error(5, "Failed to create MTLCommandQueue");
-        return nil;
-    }
-
-    _format = MTLPixelFormatBGRA8Unorm;
-    _device = device;
-    _width = width;
-    _height = height;
-    _historyValid = NO;
-    _pipeline = std::move(*pipe_res);
+    _generator.emplace(std::move(*generator));
     return self;
 }
 
-- (nullable id<MTLTexture>)interpolatePreviousColor:(id<MTLTexture>)previousColor
-                                       currentColor:(id<MTLTexture>)currentColor
-                                          deltaTime:(float)deltaTime
-                                              error:(NSError * _Nullable * _Nullable)error {
+- (id<MTLTexture>)interpolatePreviousColor:(id<MTLTexture>)previous
+                             currentColor:(id<MTLTexture>)current
+                                deltaTime:(float)delta
+                                    error:(NSError **)error {
+    // Untimed callers cannot prove continuity. Use an isolated submission.
+    if (!std::isfinite(delta) || delta <= 0 || delta > 60) {
+        if (error) *error = make_ns_error(5, "Invalid frame interval");
+        return nil;
+    }
+    const FGMetalSourceTime a{1, 1, 1}, b{2, 1 + (uint64_t)llround(delta * 1e9), 1};
+    return [self submitPrevious:previous to:current startTime:a endTime:b timed:NO
+                 encodeOutput:nil gpuNs:nullptr error:error];
+}
+
+- (id<MTLTexture>)generateFrom:(id<MTLTexture>)previous
+                           to:(id<MTLTexture>)current
+                    startTime:(FGMetalSourceTime)a
+                      endTime:(FGMetalSourceTime)b
+                 encodeOutput:(FGMetalOutputPass)encodeOutput
+                        gpuNs:(uint64_t *)gpuNs
+                        error:(NSError **)error {
+    return [self submitPrevious:previous to:current startTime:a endTime:b timed:YES
+                 encodeOutput:encodeOutput gpuNs:gpuNs error:error];
+}
+
+- (id<MTLTexture>)submitPrevious:(id<MTLTexture>)previous
+                           to:(id<MTLTexture>)current
+                    startTime:(FGMetalSourceTime)a
+                      endTime:(FGMetalSourceTime)b
+                         timed:(BOOL)timed
+                 encodeOutput:(FGMetalOutputPass)encodeOutput
+                        gpuNs:(uint64_t *)gpuNs
+                        error:(NSError **)error {
     std::scoped_lock lock(_streamMutex);
-    if (!previousColor || !currentColor || !_pipeline || currentColor.device != _device ||
-        previousColor.device != _device || previousColor.pixelFormat != currentColor.pixelFormat ||
-        previousColor.width != currentColor.width || previousColor.height != currentColor.height ||
-        currentColor.width < 64 || currentColor.height < 64 ||
-        (currentColor.pixelFormat != MTLPixelFormatRGBA8Unorm &&
-         currentColor.pixelFormat != MTLPixelFormatBGRA8Unorm &&
-         currentColor.pixelFormat != MTLPixelFormatRGBA16Float)) {
-        if (error) *error = make_ns_error(7, "Invalid textures or uninitialized provider");
+    if (gpuNs) *gpuNs = 0;
+    if (_quarantined) {
+        if (!_quarantined->is_complete()) {
+            if (error) *error = make_ns_error(FGMetalLiveGpuTimeout, "Previous Metal submission is still pending");
+            return nil;
+        }
+        _quarantined.reset();
+    }
+    if (!a.ordinal || !b.ordinal || b.ordinal != a.ordinal + 1 || !a.epoch ||
+        a.epoch != b.epoch || b.timestampNs <= a.timestampNs || b.timestampNs > INT64_MAX ||
+        (timed && _lastWasTimed && _historyValid && (a.epoch < _last.epoch ||
+         (a.epoch == _last.epoch && b.ordinal <= _last.ordinal)))) {
+        if (error) *error = make_ns_error(6, "Stale or unordered live frame pair");
         return nil;
     }
-
-    // Returned textures can outlive the next call, including GPU consumers
-    // on a different queue. Only private pipeline scratch may be reused.
-    const NSUInteger w = currentColor.width;
-    const NSUInteger h = currentColor.height;
-    MTLTextureDescriptor *outDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:currentColor.pixelFormat
-                                                           width:w height:h mipmapped:NO];
-    outDesc.storageMode = MTLStorageModePrivate;
-    outDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> output = [_device newTextureWithDescriptor:outDesc];
-    if (!output) {
-        if (error) *error = make_ns_error(8, "Failed to allocate output texture");
+    auto wrap = [&](id<MTLTexture> tex) {
+        return _adapter.wrap_texture(tex, tex.pixelFormat == MTLPixelFormatRGBA16Float
+            ? framegen::ColorSpace::linear_srgb : framegen::ColorSpace::srgb,
+            framegen::AlphaMode::opaque);
+    };
+    auto prev = wrap(previous), curr = wrap(current);
+    if (!prev || !curr) {
+        if (error) *error = make_ns_error(7, (!prev ? prev.error() : curr.error()).message.c_str());
         return nil;
     }
-
-    id<MTLCommandBuffer> cb = [_queue commandBuffer];
-    if (!cb) {
-        if (error) *error = make_ns_error(9, "Failed to allocate MTLCommandBuffer");
-        return nil;
-    }
-
-    framegen::metal::detail::FfxOpticalFlowPipeline::Options opts{};
-    opts.enable_scd = true;
-    opts.enable_hud_stability = true;
-
-    const bool reset = !_historyValid || w != _width || h != _height || currentColor.pixelFormat != _format;
+    framegen::FrameSubmission pair{};
+    pair.previous.texture = *prev;
+    pair.current.texture = *curr;
+    pair.previous.timing = {a.ordinal, (int64_t)a.timestampNs, a.epoch};
+    pair.current.timing = {b.ordinal, (int64_t)b.timestampNs, b.epoch};
+    pair.reset_history = !timed || !_lastWasTimed || !_historyValid || a.epoch != _last.epoch ||
+        a.ordinal != _last.ordinal || a.timestampNs != _last.timestampNs;
+    // A reset with temporal quality enabled forces an endpoint fallback.
+    // Untimed isolated callers must still get an interpolated frame.
+    if (timed) pair.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+    pair.hud_options.mode = framegen::HudMode::automatic_protection;
     _historyValid = NO;
-    if (auto r = _pipeline->encode_interpolate(
-            cb, previousColor, currentColor, output, deltaTime, reset, opts);
-        !r) {
-        if (error) *error = make_ns_error(10, r.error().message.c_str());
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    _outputPass = ^(id<MTLCommandBuffer> cb, id<MTLTexture> output) {
+        if (encodeOutput) encodeOutput(cb, output);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(finished); }];
+    };
+    auto result = _generator->submit(pair);
+    _outputPass = nil;
+    if (!result) {
+        if (error) *error = make_ns_error(8, result.error().message.c_str());
         return nil;
     }
-
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) {
-        if (error) *error = cb.error ? cb.error : make_ns_error(11, "Metal command buffer execution failed");
+    // The FFX path uses one command buffer. Keep its resources alive on a
+    // timeout and prohibit reuse until Metal reports a terminal state.
+    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC))) {
+        _quarantined = result->completion;
+        if (error) *error = make_ns_error(FGMetalLiveGpuTimeout, "Metal completion exceeded 500 ms");
         return nil;
     }
-
-    _width = w;
-    _height = h;
-    _format = currentColor.pixelFormat;
+    if (result->completion->poll_status() != framegen::GpuCompletionStatus::complete) {
+        if (error) *error = make_ns_error(9, "Metal frame generation failed");
+        return nil;
+    }
+    if (gpuNs) *gpuNs = result->completion->gpu_execution_time_ns().value_or(0);
+    _lastWasTimed = timed;
+    _last = b;
     _historyValid = YES;
-    return output;
+    return _adapter.native_texture(result->texture);
 }
 
 - (void)invalidateHistory {
@@ -172,6 +207,16 @@ NSError *make_ns_error(NSInteger code, const char *msg) {
 - (void)paceBeforeNextDrawable:(CAMetalLayer *)layer {
     _displayPacer.apply_sync_policy(layer, YES);
     _displayPacer.pace_before_next_drawable(layer, 1.0);
+}
+
+- (void)paceSourceBeforeNextDrawable:(CAMetalLayer *)layer {
+    // The display pump owns displaySyncEnabled. Reserve
+    // two output intervals per game frame without a second display-side wait.
+    _displayPacer.pace_before_next_drawable(layer, 2.0);
+}
+
+- (double)outputCap {
+    return framegen::pacing::effective_fps_cap(_displayPacer.config(), _displayPacer.display_refresh_hz());
 }
 
 - (double)measuredOutputFps {

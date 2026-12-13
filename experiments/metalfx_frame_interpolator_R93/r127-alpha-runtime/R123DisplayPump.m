@@ -3,6 +3,10 @@
 #include <pthread.h>
 
 @interface R123DisplayItem ()
+#ifdef FGMETAL_R217
+@property (nonatomic) uint64_t deferredFromNs;
+@property (nonatomic) BOOL generationStarted;
+#endif
 @property (nonatomic) BOOL sourceReservationHeld;
 @property (nonatomic) BOOL sourceReservationCommitted;
 @property (nonatomic) BOOL sourceDispatched;
@@ -82,6 +86,13 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     uint64_t _lastSourcePresentOrdinalEnqueued;
     uint64_t _lastCaptureNs;
     uint64_t _sourcePeriodNs;
+#ifdef FGMETAL_R217
+    uint64_t _filteredPeriodNs;
+    uint64_t _readyBudgetNs;
+    uint64_t _wakeOverheadNs;
+    pthread_cond_t _midpointChanged;
+    uint64_t _deferredSlotNs;
+#endif
     uint64_t _nextSlotNs;
     uint64_t _measuredSourceDelayNs;
     uint64_t _claimedAtNs;
@@ -93,6 +104,9 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     self = [super init];
     if (self) {
         pthread_mutex_init(&_lock, NULL);
+#ifdef FGMETAL_R217
+        pthread_cond_init(&_midpointChanged, NULL);
+#endif
         _maxDepth = maxDepth > 0 ? maxDepth : 8;
         // Every committed SOURCE owns one slot independently of queue state.
         // The claimed/in-flight item remains in this bound after it is unlinked.
@@ -110,6 +124,9 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         cursor.next = nil;
         cursor = next;
     }
+#ifdef FGMETAL_R217
+    pthread_cond_destroy(&_midpointChanged);
+#endif
     pthread_mutex_destroy(&_lock);
 }
 
@@ -128,11 +145,44 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     if (_depth > _maxDepthSeen) _maxDepthSeen = _depth;
 }
 
+#ifdef FGMETAL_R217
+// A deferred head owns a deadline, not a fixed sleep. Both early completion
+// and cancellation revoke that deadline under the same lock as the waiter.
+- (void)finishHeadWaitLockedAtNs:(uint64_t)ns {
+    if (!_deferredSlotNs) return;
+    _nextSlotNs = MAX(_deferredSlotNs, MIN(ns, _nextSlotNs));
+    _deferredSlotNs = 0;
+    pthread_cond_signal(&_midpointChanged);
+}
+
+// Called by the sole presentation worker with no observer locks held.
+// Recompute remaining time on spurious wakes without extending the budget.
+- (BOOL)waitForDeferredMidpoint {
+    pthread_mutex_lock(&_lock);
+    const BOOL waiting = _deferredSlotNs != 0;
+    while (_deferredSlotNs) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) break;
+        const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+        if (now >= _nextSlotNs) break;
+        const uint64_t left = _nextSlotNs - now;
+        struct timespec remaining = {left / 1000000000ULL, left % 1000000000ULL};
+        if (pthread_cond_timedwait_relative_np(&_midpointChanged, &_lock, &remaining) != 0)
+            break;
+    }
+    pthread_mutex_unlock(&_lock);
+    return waiting;
+}
+#endif
+
 - (void)unlinkLocked:(R123DisplayItem *)target {
     R123DisplayItem *previous = nil;
     R123DisplayItem *cursor = _head;
     while (cursor) {
         if (cursor == target) {
+#ifdef FGMETAL_R217
+            if (cursor == _head) [self finishHeadWaitLockedAtNs:0];
+#endif
             if (previous) previous.next = cursor.next;
             else _head = cursor.next;
             if (_tail == cursor) _tail = previous;
@@ -207,6 +257,9 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         cursor = next;
     }
     if (!_head) _tail = nil;
+#ifdef FGMETAL_R217
+    [self finishHeadWaitLockedAtNs:0];
+#endif
     _runtimeEpoch = epoch;
     _sourceOnly = keepSources;
     _lastSourceEnqueued = keepSources && _tail && _tail.kind == R123ItemKindSource
@@ -474,7 +527,20 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         if (period < _halfPeriodNs) period = _halfPeriodNs;
         if (period > 4 * _halfPeriodNs) period = 4 * _halfPeriodNs;
         _sourcePeriodNs = period;
+#ifdef FGMETAL_R217
+        // Track sustained slower rendering without following individual
+        // frame spikes. Opposite deviations mostly cancel in this filter.
+        uint64_t prior = _filteredPeriodNs ?: 2 * _halfPeriodNs;
+        _filteredPeriodNs = (15 * prior + period) / 16;
+#endif
     }
+#ifdef FGMETAL_R217
+    if (!_lastCaptureNs) {
+        _filteredPeriodNs = 2 * _halfPeriodNs;
+        _readyBudgetNs = _halfPeriodNs + _halfPeriodNs / 2;
+        _wakeOverheadNs = 0;
+    }
+#endif
     _lastCaptureNs = reservation.enqueueNs;
     pthread_mutex_unlock(&_lock);
     return YES;
@@ -671,6 +737,9 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         }
         _claimedItem.next = nil;
     }
+#ifdef FGMETAL_R217
+    [self finishHeadWaitLockedAtNs:0];
+#endif
     _head = nil;
     _tail = nil;
     _claimedItem = nil;
@@ -770,6 +839,16 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     return NO;
 }
 
+// The worker may wake late. Validate the deadline under the same lock
+// on submission, HUD encoding and final publication, even before unlink.
+- (BOOL)canResolveLocked:(R123DisplayItem *)item atNs:(uint64_t)nowNs {
+    if (item.enqueueNs && nowNs >= item.enqueueNs &&
+        nowNs - item.enqueueNs >= 4ULL * _halfPeriodNs) return NO;
+    if (item != _head || !_nextSlotNs || nowNs < _nextSlotNs) return YES;
+    const uint64_t grace = [self midpointGraceLocked];
+    return grace && item.enqueueNs && (nowNs < item.enqueueNs || nowNs - item.enqueueNs < grace);
+}
+
 - (BOOL)resolveInternalForA:(uint64_t)a
                           b:(uint64_t)b
            internalPresentId:(uint64_t)internalPresentId
@@ -794,11 +873,99 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     while (cursor) {
         if (cursor.kind == R123ItemKindInternal && !cursor.ready &&
             cursor.seqA == a && cursor.seqB == b) {
+#ifdef FGMETAL_R217
+            if (![self canResolveLocked:cursor atNs:ns]) {
+                pthread_mutex_unlock(&_lock);
+                return NO;
+            }
+#endif
             cursor.ready = YES;
             cursor.readyNs = ns;
             cursor.internalPresentId = internalPresentId;
             cursor.payload = payload;
             ++_internalResolved;
+#ifdef FGMETAL_R217
+            // Use actual arrival-to-ready time, including producer copies
+            // and queue waits. Increase headroom faster than we remove it.
+            // Clamp outliers so one long GPU stall cannot set steady latency.
+            if (cursor.enqueueNs && ns > cursor.enqueueNs) {
+                const uint64_t h = _halfPeriodNs;
+                const uint64_t cost = MIN(ns - cursor.enqueueNs, 2 * h);
+                const uint64_t budget = MAX(3 * h / 4, MIN(cost + cost / 4, 3 * h / 2));
+                const uint64_t weight = budget > _readyBudgetNs ? 4 : 16;
+                _readyBudgetNs = ((weight - 1) * _readyBudgetNs + budget) / weight;
+            }
+            if (cursor == _head) [self finishHeadWaitLockedAtNs:ns];
+#endif
+            pthread_mutex_unlock(&_lock);
+            return YES;
+        }
+        cursor = cursor.next;
+    }
+    pthread_mutex_unlock(&_lock);
+    return NO;
+}
+
+// Producer preflight and consumer deferral share the same grace period.
+// Called only under _lock.
+- (uint64_t)midpointGraceLocked {
+#ifdef FGMETAL_R217
+    // Only a known submission may borrow extra time. Bound both source
+    // age and the extra delay relative to the original presentation slot.
+    const uint64_t h = _halfPeriodNs;
+    const uint64_t normal = 2 * h + h / 2;
+    if (!_head.generationStarted || !_head.enqueueNs) return normal;
+    const uint64_t planned = _head.deferredFromNs ?: _nextSlotNs;
+    const uint64_t elapsed = planned > _head.enqueueNs ? planned - _head.enqueueNs : 0;
+    // Account for wake latency in the expected presentation time. A
+    // completion may arrive during wake-up, but never past three slots.
+    return MAX(normal, MIN(3 * h, elapsed + _wakeOverheadNs + 3 * h / 2));
+#else
+    return _sourcePeriodNs;
+#endif
+}
+
+- (BOOL)hasPendingPlaceholderForA:(uint64_t)a
+                                b:(uint64_t)b
+                     runtimeEpoch:(uint64_t)epoch
+                            nowNs:(uint64_t)nowNs {
+    return [self checkPlaceholderForA:a b:b runtimeEpoch:epoch nowNs:nowNs start:NO];
+}
+
+#ifdef FGMETAL_R217
+- (BOOL)beginGenerationForA:(uint64_t)a
+                                b:(uint64_t)b
+                     runtimeEpoch:(uint64_t)epoch
+                            nowNs:(uint64_t)nowNs {
+    return [self checkPlaceholderForA:a b:b runtimeEpoch:epoch nowNs:nowNs start:YES];
+}
+#endif
+
+- (BOOL)checkPlaceholderForA:(uint64_t)a b:(uint64_t)b runtimeEpoch:(uint64_t)epoch
+                       nowNs:(uint64_t)nowNs start:(BOOL)start {
+    pthread_mutex_lock(&_lock);
+    if (!_runtimeEnabled || _sourceOnly || _runtimeEpoch != epoch) {
+        pthread_mutex_unlock(&_lock);
+        return NO;
+    }
+    R123DisplayItem *cursor = _head;
+    while (cursor) {
+        if (cursor.kind == R123ItemKindInternal && !cursor.ready &&
+            cursor.seqA == a && cursor.seqB == b &&
+            cursor.runtimeEpoch == epoch) {
+            if (![self canResolveLocked:cursor atNs:nowNs]) {
+                pthread_mutex_unlock(&_lock);
+                return NO;
+            }
+#ifdef FGMETAL_R217
+            if (start) {
+                if (cursor.generationStarted) {
+                    pthread_mutex_unlock(&_lock);
+                    return NO;
+                }
+                cursor.generationStarted = YES;
+            }
+#endif
             pthread_mutex_unlock(&_lock);
             return YES;
         }
@@ -812,7 +979,13 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
 
 - (void)primeAtNs:(uint64_t)ns {
     pthread_mutex_lock(&_lock);
+#ifdef FGMETAL_R217
+    // Prime once. At 2x this gives the next midpoint one and a half output intervals
+    // after B arrives, without needing a previous capture-period sample.
+    if (_nextSlotNs == 0) _nextSlotNs = ns + (_sourceOnly ? 0 : 2 * _halfPeriodNs + _halfPeriodNs / 2);
+#else
     if (_nextSlotNs == 0) _nextSlotNs = ns;
+#endif
     pthread_mutex_unlock(&_lock);
 }
 
@@ -857,6 +1030,7 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     }
 
     if (_head && _head.kind == R123ItemKindInternal && !_head.ready) {
+#ifndef FGMETAL_R217
         // R136 capture-aware drop guard. The slot for M(A,B) is anchored on
         // capture(A) + 2*period + halfPeriod, where `period` is the measured
         // (and clamped) previous source interval. When the title's capture
@@ -877,11 +1051,24 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         // stays bounded and non-accumulating. The guard never touches the
         // successful-pair schedule, whose slots are always
         // capture(B) + period + halfPeriod.
-        if (_sourcePeriodNs != 0 && _head.enqueueNs != 0 &&
-            nowNs < _head.enqueueNs + _sourcePeriodNs) {
-            _nextSlotNs = _head.enqueueNs + _sourcePeriodNs;
-            ++_dropGuardDeferrals;
+#endif
+        uint64_t grace = [self midpointGraceLocked];
+#ifdef FGMETAL_R217
+        // Ask the worker to wake early. If it gets here before the hard
+        // cutoff it can release the source immediately instead of waiting twice.
+        grace = MAX(2 * _halfPeriodNs + _halfPeriodNs / 2, grace - _wakeOverheadNs);
+#endif
+        if (grace && _head.enqueueNs && nowNs < _head.enqueueNs + grace) {
+#ifdef FGMETAL_R217
+            if (!_deferredSlotNs) {
+                _deferredSlotNs = nowNs;
+                _head.deferredFromNs = _nextSlotNs ?: nowNs;
+            }
+#else
             ++_idleTicks;
+#endif
+            _nextSlotNs = _head.enqueueNs + grace;
+            ++_dropGuardDeferrals;
             pthread_mutex_unlock(&_lock);
             return R123TickIdle;
         }
@@ -947,6 +1134,33 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
     _claimedItem = item;
     _claimedAtNs = nowNs;
 
+#ifdef FGMETAL_R217
+    // Keep an absolute output clock. A single late producer must never
+    // retime older queued frames by twice that producer's interval.
+    // Correct phase gradually against the claimed item's own capture.
+    // A midpoint uses B's timestamp and is due one slot before source B.
+    const uint64_t h = _halfPeriodNs;
+    const uint64_t age = nowNs >= item.enqueueNs ? nowNs - item.enqueueNs : 0;
+    const uint64_t target = _readyBudgetNs + (item.kind == R123ItemKindSource ? h : 0);
+    const uint64_t error = age > target ? age - target : target - age;
+    const uint64_t correction = _sourceOnly ? 0 : MIN(error / 8, h / 16);
+    const uint64_t cadence = _sourceOnly ? h : MAX(h, MIN(_filteredPeriodNs / 2, h + h / 3));
+    const uint64_t interval = age > target ? cadence - correction : cadence + correction;
+    // Preserve the absolute phase even when every wake is late. Rebasing
+    // on each wake adds the scheduler delay to every interval and fills
+    // the queue. Allow for recurring wake overhead when setting the
+    // recovery floor, but never schedule less than half a slot ahead.
+    // Extra GPU time only moves this one presentation. Preserve the
+    // original clock for subsequent slots, with the usual recovery floor.
+    const uint64_t planned = (age > target && item.deferredFromNs) ? item.deferredFromNs : _nextSlotNs;
+    const uint64_t late = nowNs > planned ? nowNs - planned : 0;
+    const uint64_t floorNs = 3 * h / 4 - MIN(_wakeOverheadNs, h / 4);
+    if (!item.deferredFromNs)
+        _wakeOverheadNs = (7 * _wakeOverheadNs + MIN(late, h / 2)) / 8;
+    const uint64_t recovery = MIN(late, interval - floorNs);
+    _nextSlotNs = nowNs + (interval - recovery);
+    if (item.kind == R123ItemKindSource) {
+#else
     if (item.kind == R123ItemKindInternal) {
         // Rule 2 (R135 fixed-latency pipeline): the SOURCE frame that ends this
         // pair appears two measured source periods after its own capture. One
@@ -988,6 +1202,7 @@ static uint64_t r123PresentationPosition(R123DisplayItem *item) {
         } else {
             _nextSlotNs = nowNs + _halfPeriodNs;
         }
+#endif
         // Rule 2's input: how far behind its own capture this SOURCE frame was.
         // The pipeline delay is two source periods, so the realized delay sits
         // near 2*period + tick lateness; the band must cover it without

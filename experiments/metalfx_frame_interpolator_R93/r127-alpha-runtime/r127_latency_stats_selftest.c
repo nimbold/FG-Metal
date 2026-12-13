@@ -42,6 +42,28 @@ int main(void) {
            R127LogAnomaly);
     assert(r127ClassifyLogLine("R127_RUNTIME_TRANSITION requestId=9 epoch=4 from=OFF to=ON") ==
            R127LogAlways);
+    assert(r127ClassifyLogLine("R130_RUNTIME_DISABLE=COMPLETE requestId=9 epoch=4 boundary=12") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R127_RUNTIME_STATE=FINAL requestId=9 mode=0 epoch=4") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE_CONTROL=READY pid=99 session=token defaultArmed=0") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE_CONTROL=DISABLED reason=configuration-unavailable") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE_ARM=ACCEPTED epoch=4 maxGroups=3") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE=ABORT reason=source-producer-failed") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE=DISARMED reason=group-limit-reached") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE=SUMMARY eligible=3 admitted=1 skippedBusy=2 completed=1 exported=1 invalidated=0 readbackFailures=0 timeouts=0 capacityRefusals=0") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE_GROUP=WRITTEN index=1 rawRegions=6") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R157_CAPTURE_ARM=REJECTED reason=request-invalid") ==
+           R127LogAnomaly);
+    assert(r127ClassifyLogLine("R157_CAPTURE_ARM=IGNORED reason=one-shot-arm-already-consumed") ==
+           R127LogUnclassifiedEvent);
     assert(r127ClassifyLogLine("R108_METALFX_TRANSITION previousSourceSequence=5 currentSourceSequence=6 result=SUCCESS") ==
            R127LogHealthyFrame);
     assert(r127ClassifyLogLine("NEW_FRAME_EVENT seq=12 status=ok") ==
@@ -76,6 +98,36 @@ int main(void) {
     assert(r127ClassifyLogLine("R127_UNKNOWN_DIAGNOSTIC no-frame-id=1") ==
            R127LogUnclassifiedEvent);
 
-    puts("R127_DIAGNOSTICS_SELFTEST=PASS cases=39 percentile=nearest-rank median=even-safe log-policy=bounded-default-errors-preserved r137=always");
+    // R164 bounded lifecycle, terminal summary, bounded bypass, and log-failure
+    // records must survive exhausted unclassified-event budgets, while
+    // hypothetical per-frame R164 records must NOT be promoted to R127LogAlways.
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT=STATE enabled=1 mode=bars-only roiRef=85,80,310,65@1470x956 featherPx=4 control=startup-env-only") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT=SUMMARY enabled=1 considered=10 eligible=10 encoded=10 completed=10 offeredToPump=10 pumpAccepted=9 pumpRejected=1 safeBypass=0 skippedDisabled=0 skippedInvalidInput=0 skippedDeadlineOrEpoch=0 encodeOrCompletionErrors=0") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT=BYPASS reason=nil-command-buffer-or-texture") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT=SUMMARY_ENCODE_FAILED") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT_LOG_FAILED") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R164_HUD_PROTECT=FRAME seq=12 status=ok") ==
+           R127LogUnclassifiedEvent);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT=STATE enabled=1 mode=validated-1472x956-1470x956-whole-band topRows=64 botRows=64 blackEps=0.0020 alpha=avg-ab control=startup-env-only") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT=SUMMARY enabled=1 considered=10 eligible=10 eligible1472=1 eligible1470=9 encoded=10 completed=10 bandsEligible=20 bandsCleared=19 topCleared=10 botCleared=9 bandsRefusedNonBlack=1 topRefused=0 botRefused=1 safeBypass=0 skippedDisabled=0 skippedDeadlineOrEpoch=0 encodeOrCompletionErrors=0 bypassDim=0 bypassFormat=0 bypassUsage=0 bypassPipeline=0 bypassBuffer=0 bypassEncoder=0") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT=BYPASS reason=unsupported-geometry size=1280x720 expected=1472x956|1470x956") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT=SUMMARY_ENCODE_FAILED") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT_LOG_FAILED") ==
+           R127LogAlways);
+    assert(r127ClassifyLogLine("R169_LETTERBOX_PROTECT=FRAME seq=12 status=ok") ==
+           R127LogUnclassifiedEvent);
+    assert(r127ClassifyLogLine("R171_STAGE_BREADCRUMBS reason=periodic nextDrawableEnter=10 nextDrawableInFlight=0 nextDrawableNil=0 commitEnter=10 commitInFlight=0 presentEnter=10") ==
+           R127LogAlways);
+
+    puts("R127_DIAGNOSTICS_SELFTEST=PASS cases=56 percentile=nearest-rank median=even-safe log-policy=bounded-default-errors-preserved r137=always r164=bounded-always r171=breadcrumbs-always");
     return 0;
 }

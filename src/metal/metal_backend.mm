@@ -159,7 +159,7 @@ struct TemporalCutReduceParameters { std::uint32_t tile_count, force_reset; };
 struct TemporalQualityParameters {
     float interpolation, history_time_scale;
     std::uint32_t policy, debug_visualization, force_reset, force_real_fallback;
-    std::uint32_t advance_history, reuse_cached_output, current_source, scene_is_srgb, has_hud_mask;
+    std::uint32_t advance_history, reuse_cached_output, current_source, scene_is_srgb, has_hud_mask, recover_motion;
 };
 struct ExplicitUiParameters {
     float interpolation;
@@ -168,7 +168,7 @@ struct ExplicitUiParameters {
 struct AutomaticHudParameters {
     float interpolation, engagement_alpha, release_alpha;
     std::uint32_t current_ui, has_history, debug_visualization, reset_history, has_cut_summary;
-    std::uint32_t has_source_mask, has_ffx_cut;
+    std::uint32_t has_source_mask, has_ffx_cut, release_moving;
 };
 
 std::shared_ptr<detail::MetalTextureResource> as_metal_resource(const Texture& texture) {
@@ -395,7 +395,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            std::shared_ptr<MetalRifeModel> rife_model,
                            RifeMode rife_mode,
                            std::shared_ptr<const FfxKernels> ffx_kernels,
-                           std::uint64_t device_id)
+                           std::uint64_t device_id, FfxOptions options)
     : device_(device), queue_(queue), explicit_ui_pipeline_(explicit_ui_pipeline),
       automatic_hud_pipeline_(automatic_hud_pipeline),
       temporal_cut_tiles_pipeline_(temporal_cut_tiles_pipeline),
@@ -403,7 +403,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
       temporal_quality_pipeline_(temporal_quality_pipeline),
       temporal_history_commit_pipeline_(temporal_history_commit_pipeline),
       completion_event_(completion_event), rife_model_(std::move(rife_model)),
-      rife_mode_(rife_mode), ffx_kernels_(std::move(ffx_kernels)), device_id_(device_id),
+      rife_mode_(rife_mode), ffx_kernels_(std::move(ffx_kernels)), ffx_options_(options), device_id_(device_id),
       backend_identity_(std::make_shared<const std::uint8_t>(0)) {}
 
 std::string_view MetalBackend::backend_id() const noexcept { return kBackendId; }
@@ -803,7 +803,9 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         }
         FfxOpticalFlowPipeline::Options ffx_opts{};
         ffx_opts.enable_scd = true;
-        ffx_opts.enable_hud_stability = !compose_hud;
+        ffx_opts.enable_hud_stability = !compose_hud ||
+            (ffx_options_.stabilize_before_automatic_hud &&
+             submission.hud_options.mode == HudMode::automatic_protection && !source_mask);
         if (auto ffx_res = stream->ffx_of_pipeline->encode_interpolate(
                 cb, prev_native, curr_native, rife_scene_native, dt_sec, reset_ffx, ffx_opts);
             !ffx_res) {
@@ -844,6 +846,10 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             [enc setBytes:&rp length:sizeof(rp) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+            const bool recover_motion = ffx_options_.recover_moving_midpoints &&
+                stream->ffx_of_pipeline && !temporal_plan.stale_submission && !source_mask &&
+                submission.interpolation == 0.5f && prev_native != curr_native &&
+                submission.temporal_quality.policy == TemporalQualityPolicy::continuous_source_blend;
             const TemporalQualityParameters qp{
                 submission.interpolation, temporal_plan.history_time_scale,
                 static_cast<std::uint32_t>(submission.temporal_quality.policy),
@@ -851,7 +857,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
                 temporal_gpu_reset ? 1U : 0U, temporal_plan.force_real_fallback ? 1U : 0U,
                 temporal_plan.advance_history ? 1U : 0U, temporal_plan.reuse_cached_output ? 1U : 0U,
                 select_temporal_current_source(submission) ? 1U : 0U, *prev_srgb ? 1U : 0U,
-                temporal_hud_mask_native ? 1U : 0U};
+                temporal_hud_mask_native ? 1U : 0U, recover_motion ? 1U : 0U};
             [enc setTexture:prev_native atIndex:0];
             [enc setTexture:curr_native atIndex:1];
             [enc setTexture:rife_scene_native atIndex:2];
@@ -859,6 +865,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             [enc setTexture:temporal_scene_native atIndex:4];
             [enc setTexture:stream->temporal_history[temporal_write_idx]->native_texture() atIndex:5];
             [enc setTexture:temporal_hud_mask_native atIndex:6];
+            [enc setTexture:recover_motion ? stream->ffx_of_pipeline->fullres_motion_texture() : nil atIndex:7];
             [enc setBuffer:stream->temporal_cut_summary_buffer offset:0 atIndex:0];
             [enc setBuffer:stream->temporal_history_valid_buffer offset:0 atIndex:1];
             [enc setBytes:&qp length:sizeof(qp) atIndex:2];
@@ -891,7 +898,8 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
                 submission.interpolation, mask_engage, mask_release, current_ui ? 1U : 0U,
                 has_mask_history ? 1U : 0U, static_cast<std::uint32_t>(submission.hud_options.debug_visualization),
                 auto_hud_reset ? 1U : 0U, temporal_plan.enabled ? 1U : 0U,
-                source_mask ? 1U : 0U, stream->ffx_of_pipeline ? 1U : 0U};
+                source_mask ? 1U : 0U, stream->ffx_of_pipeline ? 1U : 0U,
+                ffx_options_.recover_moving_midpoints ? 1U : 0U};
             [enc setTexture:prev_native atIndex:0];
             [enc setTexture:curr_native atIndex:1];
             [enc setTexture:history_read_res->native_texture() atIndex:2];
@@ -908,6 +916,9 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         [enc endEncoding];
     }
 
+    if (ffx_options_.encode_output && !temporal_plan.stale_submission) {
+        ffx_options_.encode_output(cb, output_native);
+    }
     const std::uint64_t event_value = next_event_value_++;
     [cb encodeSignalEvent:completion_event_ value:event_value];
     const auto keep_rife = retained_rife;
@@ -966,11 +977,19 @@ struct Device::State {
 };
 
 Result<Device> Device::create(id<MTLDevice> native_device) {
+    return create_impl(native_device, nullptr);
+}
+
+Result<Device> Device::create_ffx(id<MTLDevice> native_device, FfxOptions options) {
+    return create_impl(native_device, &options);
+}
+
+Result<Device> Device::create_impl(id<MTLDevice> native_device, const FfxOptions* options) {
     if (!native_device) return std::unexpected(make_error(ErrorCode::invalid_argument, "Metal device must not be nil"));
     std::string model_error;
-    auto engine_kind = internal_engine_kind(model_error);
+    auto engine_kind = options ? std::optional{detail::MetalEngineKind::ffx_metalfx} : internal_engine_kind(model_error);
     if (!engine_kind) return std::unexpected(make_error(ErrorCode::invalid_argument, model_error));
-    auto model_mode = internal_model_mode(model_error);
+    auto model_mode = options ? std::optional{detail::RifeMode::quality} : internal_model_mode(model_error);
     if (!model_mode) return std::unexpected(make_error(ErrorCode::invalid_argument, model_error));
 
     id<MTLCommandQueue> queue = [native_device newCommandQueue];
@@ -1038,7 +1057,7 @@ Result<Device> Device::create(id<MTLDevice> native_device) {
     state->device_id = *dev_id;
     state->backend = std::make_shared<detail::MetalBackend>(
         native_device, queue, psos[0], psos[1], psos[2], psos[3], psos[4], psos[5],
-        event, std::move(model), *model_mode, std::move(kernels), *dev_id);
+        event, std::move(model), *model_mode, std::move(kernels), *dev_id, options ? *options : FfxOptions{});
     return Device(std::move(state));
 }
 

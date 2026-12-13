@@ -23,6 +23,15 @@ struct EventPoint {
     std::uint64_t value{};
 };
 
+// Optional final GPU pass for a live adapter. Encode synchronously before
+// the completion signal. The pass must not commit, wait or reenter submit.
+struct FfxOptions {
+    bool stabilize_before_automatic_hud{false};
+    void (^encode_output)(id<MTLCommandBuffer>, id<MTLTexture>){nil};
+    // Validate displaced samples before replacing an endpoint-like midpoint.
+    bool recover_moving_midpoints{false};
+};
+
 // Owns the adapter state for one MTLDevice. Textures created or imported by
 // this object are retained by their TextureResource wrappers. The wrapper can
 // be copied; copies refer to the same device/backend identity.
@@ -31,6 +40,9 @@ public:
     Device() = default;
 
     [[nodiscard]] static Result<Device> create(id<MTLDevice> native_device);
+
+    // Pin FFX without mutating the host process environment.
+    [[nodiscard]] static Result<Device> create_ffx(id<MTLDevice> native_device, FfxOptions options = {});
 
     [[nodiscard]] bool valid() const noexcept {
         return static_cast<bool>(state_);
@@ -72,6 +84,7 @@ public:
     [[nodiscard]] std::shared_ptr<FrameGenerationBackend> backend() const noexcept;
 
 private:
+    [[nodiscard]] static Result<Device> create_impl(id<MTLDevice> native_device, const FfxOptions* options);
     struct State;
     explicit Device(std::shared_ptr<State> state) : state_(std::move(state)) {}
 
