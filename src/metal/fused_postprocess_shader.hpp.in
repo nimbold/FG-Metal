@@ -1,0 +1,9 @@
+#pragma once
+
+namespace framegen::metal::detail {
+
+inline constexpr const char* kFusedPostprocessMetalShaderSource = R"FG_FUSED_METAL(
+@FRAMEGEN_FUSED_POSTPROCESS_METAL_SOURCE@
+)FG_FUSED_METAL";
+
+} // namespace framegen::metal::detail

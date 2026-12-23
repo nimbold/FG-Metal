@@ -68,6 +68,25 @@ struct AutomaticHudState final {
     float pair_release_alpha{1.0F};
 };
 
+struct OutputPoolSlot final {
+    __strong id<MTLTexture> texture;
+    std::weak_ptr<MetalTextureResource> in_use;
+    std::uint64_t signaled_value{0};
+};
+
+struct OutputTexturePool final {
+    static constexpr std::size_t kCapacity = 4;
+    __strong id<MTLHeap> heap;
+    __strong id<MTLResidencySet> residency_set API_AVAILABLE(macos(26.0));
+    std::array<OutputPoolSlot, kCapacity> slots{};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    MTLPixelFormat format{MTLPixelFormatInvalid};
+    std::size_t cursor{0};
+    std::uint64_t allocations{0};
+    std::uint64_t reuses{0};
+};
+
 class MetalBackendStreamState final : public BackendStreamState {
 public:
     std::uint64_t device_id{};
@@ -98,10 +117,18 @@ public:
     std::uint32_t pooled_scene_width{};
     std::uint32_t pooled_scene_height{};
 
+    OutputTexturePool output_pool;
+
     std::unique_ptr<FfxOpticalFlowPipeline> ffx_of_pipeline;
     FrameTiming ffx_last_timing{};
     TextureDescriptor ffx_last_descriptor{};
     FrameColorMetadata ffx_last_color{};
+
+    // Metal 4 fused postprocess scratch (stream-local).
+    __strong id<MTL4ArgumentTable> mtl4_post_args API_AVAILABLE(macos(26.0));
+    __strong id<MTLBuffer> mtl4_post_const;
+    __strong id<MTLTexture> dummy_r8_texture;
+    std::uint64_t mtl4_submissions{0};
 };
 
 class MetalBackend final : public FrameGenerationBackend {
@@ -113,6 +140,7 @@ public:
                  id<MTLComputePipelineState> temporal_cut_reduce_pipeline,
                  id<MTLComputePipelineState> temporal_quality_pipeline,
                  id<MTLComputePipelineState> temporal_history_commit_pipeline,
+                 id<MTLComputePipelineState> fused_postprocess_pipeline,
                  id<MTLSharedEvent> completion_event,
                  std::shared_ptr<MetalRifeModel> rife_model,
                  RifeMode rife_mode,
@@ -122,18 +150,30 @@ public:
     [[nodiscard]] std::string_view backend_id() const noexcept override;
     [[nodiscard]] std::uint64_t device_id() const noexcept override;
     [[nodiscard]] id<MTLDevice> native_device() const noexcept;
+    [[nodiscard]] bool uses_metal4_queue() const noexcept;
     [[nodiscard]] std::shared_ptr<BackendStreamState> create_stream_state() override;
     [[nodiscard]] Result<GeneratedFrame> submit(const FrameSubmission& submission) override;
 
 private:
+    static constexpr std::size_t kMtl4AllocatorSlots = 4;
+    struct Mtl4Slot {
+        __strong id<MTL4CommandAllocator> allocator API_AVAILABLE(macos(26.0));
+        __strong id<MTL4CommandBuffer> command_buffer API_AVAILABLE(macos(26.0));
+        std::uint64_t signaled_value{0};
+    };
+
     __strong id<MTLDevice> device_;
     __strong id<MTLCommandQueue> queue_;
+    __strong id<MTL4CommandQueue> mtl4_queue_ API_AVAILABLE(macos(26.0));
+    std::array<Mtl4Slot, kMtl4AllocatorSlots> mtl4_slots_{};
+    std::size_t mtl4_slot_cursor_{0};
     __strong id<MTLComputePipelineState> explicit_ui_pipeline_;
     __strong id<MTLComputePipelineState> automatic_hud_pipeline_;
     __strong id<MTLComputePipelineState> temporal_cut_tiles_pipeline_;
     __strong id<MTLComputePipelineState> temporal_cut_reduce_pipeline_;
     __strong id<MTLComputePipelineState> temporal_quality_pipeline_;
     __strong id<MTLComputePipelineState> temporal_history_commit_pipeline_;
+    __strong id<MTLComputePipelineState> fused_postprocess_pipeline_;
     __strong id<MTLSharedEvent> completion_event_;
     std::shared_ptr<MetalRifeModel> rife_model_;
     RifeMode rife_mode_;

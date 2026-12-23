@@ -30,6 +30,20 @@ struct FfxOptions {
     void (^encode_output)(id<MTLCommandBuffer>, id<MTLTexture>){nil};
     // Validate displaced samples before replacing an endpoint-like midpoint.
     bool recover_moving_midpoints{false};
+    // Consolidate HUD stability, automatic HUD, SCD fallback, and motion
+    // recovery into a single tile-cached compute pass when no debug view or
+    // explicit UI plane is active.
+    bool use_fused_postprocess{true};
+    // Prefer Metal 4 (MTL4CommandQueue + MTL4FXFrameInterpolator +
+    // MTLResidencySet) when supported and no Metal 3 encode_output hook is set.
+    bool use_metal4{true};
+    // Use illumination-invariant zero-mean SAD (ZSAD) optical flow matching.
+    bool use_zsad{false};
+    // Optional sub-rectangle (macOS 27+) to exclude letterbox bars natively.
+    std::uint32_t content_offset_x{0};
+    std::uint32_t content_offset_y{0};
+    std::uint32_t content_width{0};
+    std::uint32_t content_height{0};
 };
 
 // Owns the adapter state for one MTLDevice. Textures created or imported by

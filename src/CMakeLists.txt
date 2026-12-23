@@ -3,6 +3,7 @@ add_library(framegen STATIC
     core/c_api.cpp
     core/frame_generator.cpp
     core/texture.cpp
+    pacing/low_latency_controller.cpp
     pacing/presentation_scheduler.cpp
     pacing/vrr_pacer.cpp
     quality/temporal_quality_controller.cpp

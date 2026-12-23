@@ -422,6 +422,112 @@ kernel void ffx_of_compute_v5(
 }
 
 // -----------------------------------------------------------------------------
+// 5b. Illumination-invariant Zero-Mean SAD (ZSAD) variant (Apache-2.0,
+//     inspired by MIT dnullptr/MetalFG SMFG ZSAD illumination invariance).
+//     Subtracts per-block mean luma before matching so weapon flashes,
+//     torchlight flicker, and exposure changes do not collapse dark/thin
+//     foreground motion vectors to zero or background vectors.
+// -----------------------------------------------------------------------------
+inline uint zsad4(uint a, uint b, int meanDiff) {
+    uchar4 va = as_type<uchar4>(a);
+    uchar4 vb = as_type<uchar4>(b);
+    int4 da = int4(va) - int4(vb) - int4(meanDiff);
+    uint4 ad = uint4(abs(da));
+    return ad.x + ad.y + ad.z + ad.w;
+}
+
+inline uint sum4Bytes(uint packed) {
+    uchar4 v = as_type<uchar4>(packed);
+    return uint(v.x) + uint(v.y) + uint(v.z) + uint(v.w);
+}
+
+kernel void ffx_of_compute_v5_zsad(
+    texture2d<uint, access::read>  firstLuma  [[texture(0)]],
+    texture2d<uint, access::read>  secondLuma [[texture(1)]],
+    texture2d<int,  access::read>  inOF       [[texture(2)]],
+    texture2d<int,  access::write> outOF      [[texture(3)]],
+    constant FfxOpticalFlowParams& params     [[buffer(0)]],
+    device const uint*             scdOutput  [[buffer(1)]],
+    uint2 groupId  [[threadgroup_position_in_grid]],
+    uint  localIdx [[thread_index_in_threadgroup]])
+{
+    const int2 base = int2(groupId) * 8;
+    const bool cut = params.sceneChanged || (params.useGpuScd && scdOutput[3]);
+    if (cut) {
+        if (localIdx == 0u) outOF.write(int4(0), groupId);
+        return;
+    }
+    const int2 source = base + int2((localIdx & 1u) * 4u, localIdx >> 1u);
+    const uint reference = localIdx < 16u ? loadPackedLuma4(firstLuma, source) : 0u;
+    const int2 prediction = params.level + 1u == params.numLevels ? int2(0) : inOF.read(groupId).xy;
+
+    const int2 first = params.level == 0u ? int2(0) : prediction;
+    const uint firstSample = localIdx < 16u ? loadPackedLuma4(secondLuma, source + first) : 0u;
+    const uint zeroSad = simd_sum(localIdx < 16u ? sad4(reference, firstSample) : 0u);
+    if (zeroSad == 0u) {
+        if (localIdx == 0u) outOF.write(int4(first, 0, 0), groupId);
+        return;
+    }
+
+    const int refMean = int(simd_sum(localIdx < 16u ? sum4Bytes(reference) : 0u) >> 6u);
+    const int firstMean = int(simd_sum(localIdx < 16u ? sum4Bytes(firstSample) : 0u) >> 6u);
+    // Clamp mean shift to +/-32 so ZSAD compensates illumination changes
+    // without falsely matching completely different flat brightness surfaces.
+    const int zeroMeanDiff = clamp(refMean - firstMean, -32, 32);
+    const uint zeroZsad = simd_sum(localIdx < 16u ? zsad4(reference, firstSample, zeroMeanDiff) : 0u);
+
+    const int2 origin = base + prediction - 8;
+    threadgroup uint search[24 * 6];
+    for (uint i = localIdx; i < 24u * 6u; i += 32u)
+        search[i] = loadPackedLuma4(secondLuma, origin + int2((i % 6u) * 4u, i / 6u));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint best = 0xffffffffu;
+    for (int band = 0; band < 16; band += 8) {
+        const int x = int(localIdx & 3u);
+        const int y = int(localIdx >> 2u) + band;
+        uint4 sums = 0u;
+        for (int row = 0; row < 8; ++row) {
+            int idx = (y + row) * 6 + x;
+            uint a0 = search[idx], a1 = search[idx + 1], a2 = search[idx + 2];
+            uint w0_l = a0, w1_l = (a0 >> 8u) | (a1 << 24u), w2_l = (a0 >> 16u) | (a1 << 16u), w3_l = (a0 >> 24u) | (a1 << 8u);
+            uint w0_r = a1, w1_r = (a1 >> 8u) | (a2 << 24u), w2_r = (a1 >> 16u) | (a2 << 16u), w3_r = (a1 >> 24u) | (a2 << 8u);
+            sums.x += sum4Bytes(w0_l) + sum4Bytes(w0_r);
+            sums.y += sum4Bytes(w1_l) + sum4Bytes(w1_r);
+            sums.z += sum4Bytes(w2_l) + sum4Bytes(w2_r);
+            sums.w += sum4Bytes(w3_l) + sum4Bytes(w3_r);
+        }
+        int4 mdiff = clamp(int4(refMean) - int4(sums >> 6u), int4(-32), int4(32));
+        uint4 costs = 0u;
+        for (int row = 0; row < 8; ++row) {
+            int idx = (y + row) * 6 + x;
+            uint a0 = search[idx], a1 = search[idx + 1], a2 = search[idx + 2];
+            uint r0 = simd_broadcast(reference, ushort(2 * row));
+            uint r1 = simd_broadcast(reference, ushort(2 * row + 1));
+            uint w0_l = a0, w1_l = (a0 >> 8u) | (a1 << 24u), w2_l = (a0 >> 16u) | (a1 << 16u), w3_l = (a0 >> 24u) | (a1 << 8u);
+            uint w0_r = a1, w1_r = (a1 >> 8u) | (a2 << 24u), w2_r = (a1 >> 16u) | (a2 << 16u), w3_r = (a1 >> 24u) | (a2 << 8u);
+            costs.x += zsad4(r0, w0_l, mdiff.x) + zsad4(r1, w0_r, mdiff.x);
+            costs.y += zsad4(r0, w1_l, mdiff.y) + zsad4(r1, w1_r, mdiff.y);
+            costs.z += zsad4(r0, w2_l, mdiff.z) + zsad4(r1, w2_r, mdiff.z);
+            costs.w += zsad4(r0, w3_l, mdiff.w) + zsad4(r1, w3_r, mdiff.w);
+        }
+        for (int k = 0; k < 4; ++k) {
+            // Mild DC penalty (2x |meanDiff|) keeps exact-luminance matches
+            // preferred on equal gradient energy while handling lighting shifts.
+            uint c = min(costs[k] + uint(abs(mdiff[k]) * 2), 0xffffu);
+            best = min(best, (c << 16u) | encodeSearchCoord(int2(x * 4 + k, y)));
+        }
+    }
+    best = simd_min(best);
+    if (localIdx == 0u) {
+        uint zc = min(zeroZsad + uint(abs(zeroMeanDiff) * 2), 0xffffu);
+        int2 result = params.level == 0u && zc <= (best >> 16u)
+            ? int2(0) : prediction + decodeSearchCoord(best);
+        outOF.write(int4(result, 0, 0), groupId);
+    }
+}
+
+// -----------------------------------------------------------------------------
 // 6. Filter Optical Flow v5 (3x3 vector median by L2 distance)
 // -----------------------------------------------------------------------------
 kernel void ffx_of_filter_v5(

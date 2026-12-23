@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+
+#include "ffx_optical_flow.hpp"
+#include "metal_backend.hpp"
+#include "framegen/frame_generator.hpp"
+#include "framegen/metal.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+using framegen::metal::detail::FfxOpticalFlowPipeline;
+using framegen::metal::detail::MetalBackend;
+using framegen::metal::detail::MetalBackendStreamState;
+
+std::uint8_t eval_tex(int x, int y, int luma_bias = 0) {
+    double v = 128.0 + luma_bias
+             + 42.0 * std::sin(x * 0.047 + y * 0.031)
+             + 30.0 * std::cos(x * 0.13 - y * 0.09)
+             + 24.0 * std::sin((x + y) * 0.27);
+    const int gx = ((x % 37) + 37) % 37;
+    const int gy = ((y % 43) + 43) % 43;
+    if (gx < 10 && gy < 10) v += 45.0;
+    else if (gx >= 20 && gx < 28 && gy >= 18 && gy < 28) v -= 45.0;
+    if ((((x * 3 + y * 5) % 29) + 29) % 29 < 6) v += 22.0;
+    return static_cast<std::uint8_t>(std::clamp(std::lrint(v), 16L, 235L));
+}
+
+id<MTLTexture> make_shared_tex(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h, MTLTextureUsage usage) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                 width:static_cast<NSUInteger>(w)
+                                                                                height:static_cast<NSUInteger>(h)
+                                                                             mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = usage;
+    return [dev newTextureWithDescriptor:d];
+}
+
+void fill_panning(id<MTLTexture> tex, int shift_x, int luma_bias = 0, bool add_hud = false) {
+    const int w = static_cast<int>(tex.width);
+    const int h = static_cast<int>(tex.height);
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(w) * h * 4u);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            std::uint8_t l = eval_tex(x - shift_x, y, luma_bias);
+            if (add_hud && x >= 40 && x < 160 && y >= 40 && y < 64) {
+                l = 235;
+            }
+            const std::size_t p = (static_cast<std::size_t>(y) * w + x) * 4u;
+            buf[p + 0] = buf[p + 1] = buf[p + 2] = l;
+            buf[p + 3] = 255;
+        }
+    }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(w), static_cast<NSUInteger>(h))
+           mipmapLevel:0 withBytes:buf.data() bytesPerRow:static_cast<NSUInteger>(w) * 4u];
+}
+
+std::uint16_t f32_to_f16(float f) {
+    __fp16 h = static_cast<__fp16>(f);
+    std::uint16_t u{};
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+} // namespace
+
+int main() {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            std::printf("SKIP: no Metal device available\n");
+            return 77;
+        }
+        if (@available(macOS 26.0, *)) {
+            if (![MTLFXFrameInterpolatorDescriptor supportsDevice:dev]) {
+                std::printf("SKIP: MTLFXFrameInterpolator unsupported\n");
+                return 77;
+            }
+        } else {
+            std::printf("SKIP: requires macOS 26.0+\n");
+            return 77;
+        }
+
+        // Test 1: Default Device::create() selects FFX_METALFX without weights or env var.
+        unsetenv("FRAMEGEN_METAL_BACKEND");
+        setenv("FRAMEGEN_MODEL_WEIGHTS", "/nonexistent/no-rife-needed.fgweights", 1);
+        auto def_dev = framegen::metal::Device::create(dev);
+        if (!def_dev) {
+            std::fprintf(stderr, "FAIL: default Device::create failed without RIFE weights: %s\n",
+                         def_dev.error().message.c_str());
+            return 1;
+        }
+        auto metal_backend = std::dynamic_pointer_cast<MetalBackend>(def_dev->backend());
+        if (!metal_backend) {
+            std::fprintf(stderr, "FAIL: backend cast failed\n");
+            return 1;
+        }
+        std::printf("PASS: Test 1 (default FFX_METALFX zero-weight init, metal4_queue=%d)\n",
+                    metal_backend->uses_metal4_queue() ? 1 : 0);
+
+        // Test 2: Metal 4 lane + Heap Pool zero-alloc reuse + Luma Pyramid caching + Fused Postprocess
+        const int W = 512, H = 512;
+        const int shift_step = 8;
+        id<MTLCommandQueue> readback_q = [dev newCommandQueue];
+        id<MTLTexture> readback_tex = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H,
+                                                      MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+
+        std::vector<id<MTLTexture>> seq_tex;
+        std::vector<framegen::Texture> seq_wrapped;
+        for (int i = 0; i < 12; ++i) {
+            id<MTLTexture> t = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+            fill_panning(t, i * shift_step, 0, true);
+            seq_tex.push_back(t);
+            auto w = def_dev->wrap_texture(t, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            if (!w) return 1;
+            seq_wrapped.push_back(*w);
+        }
+
+        auto stream = std::dynamic_pointer_cast<MetalBackendStreamState>(metal_backend->create_stream_state());
+        if (!stream) return 1;
+
+        std::uint64_t allocs_after_warmup = 0;
+        for (int i = 0; i < 11; ++i) {
+            framegen::FrameSubmission sub{};
+            sub.backend_stream_state = stream;
+            sub.previous.texture = seq_wrapped[i];
+            sub.current.texture = seq_wrapped[i + 1];
+            sub.previous.timing = {static_cast<std::uint64_t>(i + 1), static_cast<std::int64_t>(i) * 16'666'667LL, 1};
+            sub.current.timing = {static_cast<std::uint64_t>(i + 2), static_cast<std::int64_t>(i + 1) * 16'666'667LL, 1};
+            sub.interpolation = 0.5F;
+            sub.reset_history = (i == 0);
+            sub.hud_options.mode = framegen::HudMode::automatic_protection;
+            sub.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+
+            auto res = metal_backend->submit(sub);
+            if (!res) {
+                std::fprintf(stderr, "FAIL: submit step %d: %s\n", i, res.error().message.c_str());
+                return 1;
+            }
+            if (auto w = res->completion->wait(); !w) {
+                std::fprintf(stderr, "FAIL: wait step %d: %s\n", i, w.error().message.c_str());
+                return 1;
+            }
+            if (i == 4) {
+                allocs_after_warmup = stream->output_pool.allocations;
+            }
+            if (i == 10) {
+                // Verify output pixel accuracy on HUD + moving midpoint.
+                id<MTLCommandBuffer> cb = [readback_q commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromTexture:def_dev->native_texture(res->texture) toTexture:readback_tex];
+                [bl endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                std::vector<std::uint8_t> out_px(static_cast<std::size_t>(W) * H * 4u);
+                [readback_tex getBytes:out_px.data() bytesPerRow:W * 4
+                            fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                double hud_err = 0.0; std::size_t hud_cnt = 0;
+                double bg_mae = 0.0; std::size_t bg_cnt = 0;
+                for (int y = 44; y < 60; ++y) {
+                    for (int x = 44; x < 156; ++x) {
+                        hud_err += std::abs(static_cast<int>(out_px[(y * W + x) * 4]) - 235);
+                        ++hud_cnt;
+                    }
+                }
+                for (int y = 128; y < H - 64; ++y) {
+                    for (int x = 128; x < W - 64; ++x) {
+                        const int gt = eval_tex(x - i * shift_step - shift_step / 2, y);
+                        bg_mae += std::abs(static_cast<int>(out_px[(y * W + x) * 4]) - gt);
+                        ++bg_cnt;
+                    }
+                }
+                hud_err /= static_cast<double>(hud_cnt);
+                bg_mae /= static_cast<double>(bg_cnt);
+                std::printf("INFO: Test 2 step=10 hud_mae=%.3f bg_mae=%.3f\n", hud_err, bg_mae);
+                if (hud_err > 1.0 || bg_mae > 6.0) {
+                    std::fprintf(stderr, "FAIL: fused postprocess / Metal 4 accuracy regression\n");
+                    return 1;
+                }
+            }
+        }
+
+        const auto cache_hits = stream->ffx_of_pipeline ? stream->ffx_of_pipeline->pyramid_cache_hits() : 0;
+        std::printf("INFO: Test 2 mtl4_submits=%llu pool_allocs=%llu(after_warm=%llu) pool_reuses=%llu pyramid_hits=%llu\n",
+                    static_cast<unsigned long long>(stream->mtl4_submissions),
+                    static_cast<unsigned long long>(stream->output_pool.allocations),
+                    static_cast<unsigned long long>(allocs_after_warmup),
+                    static_cast<unsigned long long>(stream->output_pool.reuses),
+                    static_cast<unsigned long long>(cache_hits));
+        if (metal_backend->uses_metal4_queue() && stream->mtl4_submissions < 11) {
+            std::fprintf(stderr, "FAIL: Metal 4 lane was not used\n");
+            return 1;
+        }
+        if (stream->output_pool.allocations != allocs_after_warmup || stream->output_pool.reuses < 11) {
+            std::fprintf(stderr, "FAIL: output texture pool did not achieve zero-alloc reuse\n");
+            return 1;
+        }
+        if (cache_hits < 9) {
+            std::fprintf(stderr, "FAIL: luma pyramid temporal cache did not fire (hits=%llu)\n",
+                         static_cast<unsigned long long>(cache_hits));
+            return 1;
+        }
+        std::printf("PASS: Test 2 (Metal 4 + Heap Pool + Pyramid Cache + Fused Postprocess)\n");
+
+        // Test 3: ZSAD illumination-invariant optical flow under +20 luma flash
+        {
+            auto pipe = FfxOpticalFlowPipeline::create(dev);
+            if (!pipe) return 1;
+            id<MTLTexture> tA = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+            id<MTLTexture> tB = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead);
+            id<MTLTexture> mv = make_shared_tex(dev, MTLPixelFormatRG16Float, W, H,
+                                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            fill_panning(tA, 0, 0, false);
+            fill_panning(tB, 4, 20, false); // +4px translation AND +20 luma flash!
+            auto eval_epe = [&](bool use_zsad) -> double {
+                FfxOpticalFlowPipeline::Options zopts{};
+                zopts.use_zsad = use_zsad;
+                zopts.enable_scd = false;
+                id<MTLCommandBuffer> cb = [readback_q commandBuffer];
+                if (!(*pipe)->encode_optical_flow(cb, tA, tB, mv, true, zopts)) return 999.0;
+                [cb commit];
+                [cb waitUntilCompleted];
+                std::vector<std::uint16_t> raw(static_cast<std::size_t>(W) * H * 2u);
+                [mv getBytes:raw.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                double epe = 0.0; std::size_t cnt = 0;
+                for (int y = 48; y < H - 48; ++y) {
+                    for (int x = 48; x < W - 48; ++x) {
+                        const std::size_t p = (static_cast<std::size_t>(y) * W + x) * 2u;
+                        __fp16 hx, hy;
+                        std::memcpy(&hx, &raw[p], 2);
+                        std::memcpy(&hy, &raw[p + 1], 2);
+                        epe += std::hypot(static_cast<float>(hx) - (-4.0f), static_cast<float>(hy));
+                        ++cnt;
+                    }
+                }
+                return epe / static_cast<double>(cnt);
+            };
+            const double sad_epe = eval_epe(false);
+            const double zsad_epe = eval_epe(true);
+            std::printf("INFO: Test 3 +20 luma flash EPE: SAD=%.4f px vs ZSAD=%.4f px\n", sad_epe, zsad_epe);
+            if (zsad_epe > 0.25 || zsad_epe >= sad_epe) {
+                std::fprintf(stderr, "FAIL: ZSAD did not beat SAD under lighting change\n");
+                return 1;
+            }
+            std::printf("PASS: Test 3 (ZSAD illumination-invariant optical flow)\n");
+        }
+
+        // Test 4: Tier 1 Game Motion Vectors + Depth + macOS 27 Content Rect + Chained Scaler
+        if (@available(macOS 26.0, *)) {
+            if ([MTLFXTemporalScalerDescriptor supportsMetal4FX:dev]) {
+                auto pipe = FfxOpticalFlowPipeline::create(dev);
+                if (!pipe) return 1;
+                const int rw = 384, rh = 384;
+                id<MTLTexture> lowColor = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, rw, rh, MTLTextureUsageShaderRead);
+                id<MTLTexture> lowDepth = make_shared_tex(dev, MTLPixelFormatR32Float, rw, rh, MTLTextureUsageShaderRead);
+                id<MTLTexture> lowMV = make_shared_tex(dev, MTLPixelFormatRG16Float, rw, rh, MTLTextureUsageShaderRead);
+                id<MTLTexture> hiPrev = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+                id<MTLTexture> hiCurr = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+                id<MTLTexture> hiOut = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+                fill_panning(lowColor, 8);
+                fill_panning(hiPrev, 0);
+                fill_panning(hiCurr, 8);
+                std::vector<float> dp(rw * rh, 0.5f);
+                [lowDepth replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:dp.data() bytesPerRow:rw * 4];
+                std::vector<std::uint16_t> mvraw(rw * rh * 2);
+                const std::uint16_t vx = f32_to_f16(-6.0f), vy = f32_to_f16(0.0f);
+                for (int i = 0; i < rw * rh; ++i) { mvraw[2 * i] = vx; mvraw[2 * i + 1] = vy; }
+                [lowMV replaceRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0 withBytes:mvraw.data() bytesPerRow:rw * 4];
+
+                NSError* err = nil;
+                id<MTL4Compiler> compiler = [dev newCompilerWithDescriptor:[[MTL4CompilerDescriptor alloc] init] error:&err];
+                MTLFXTemporalScalerDescriptor* sd = [[MTLFXTemporalScalerDescriptor alloc] init];
+                sd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+                sd.depthTextureFormat = MTLPixelFormatR32Float;
+                sd.motionTextureFormat = MTLPixelFormatRG16Float;
+                sd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+                sd.inputWidth = rw; sd.inputHeight = rh;
+                sd.outputWidth = W; sd.outputHeight = H;
+                id<MTL4FXTemporalScaler> scaler4 = compiler ? [sd newTemporalScalerWithDevice:dev compiler:compiler] : nil;
+
+                id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+                id<MTL4CommandAllocator> alloc4 = [dev newCommandAllocator];
+                id<MTL4CommandBuffer> cb4 = [dev newCommandBuffer];
+                MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+                rsd.initialCapacity = 16;
+                id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:nil];
+                [rs addAllocation:lowColor]; [rs addAllocation:lowDepth]; [rs addAllocation:lowMV];
+                [rs addAllocation:hiPrev]; [rs addAllocation:hiCurr]; [rs addAllocation:hiOut];
+                [rs commit];
+
+                FfxOpticalFlowPipeline::GameMotionInputs gm{};
+                gm.motion_texture = lowMV;
+                gm.depth_texture = lowDepth;
+                gm.scaler = scaler4;
+                FfxOpticalFlowPipeline::Options copts{};
+                copts.enable_hud_stability = false;
+                copts.content_rect = {0, 32, static_cast<std::uint32_t>(W), static_cast<std::uint32_t>(H - 64)};
+
+                [alloc4 reset];
+                [cb4 beginCommandBufferWithAllocator:alloc4];
+                [cb4 useResidencySet:rs];
+                scaler4.colorTexture = lowColor;
+                scaler4.depthTexture = lowDepth;
+                scaler4.motionTexture = lowMV;
+                scaler4.outputTexture = hiCurr;
+                scaler4.inputContentWidth = rw;
+                scaler4.inputContentHeight = rh;
+                scaler4.reset = YES;
+                [scaler4 encodeToCommandBuffer:cb4];
+                auto r = (*pipe)->encode_interpolate_with_game_motion_mtl4(cb4, hiPrev, hiCurr, gm, hiOut, 1.0f / 60.0f, true, copts);
+                if (!r) {
+                    std::fprintf(stderr, "FAIL: Test 4 chained scaler+interpolator: %s\n", r.error().message.c_str());
+                    return 1;
+                }
+                [cb4 endCommandBuffer];
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSError* cErr = nil;
+                MTL4CommitOptions* co = [[MTL4CommitOptions alloc] init];
+                [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { cErr = fb.error; dispatch_semaphore_signal(sem); }];
+                [q4 commit:&cb4 count:1 options:co];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                if (cErr) {
+                    std::fprintf(stderr, "FAIL: Test 4 commit error: %s\n", cErr.localizedDescription.UTF8String);
+                    return 1;
+                }
+                std::printf("PASS: Test 4 (Chained MTL4FXTemporalScaler -> MTL4FXFrameInterpolator + contentRect)\n");
+            }
+        }
+
+        // Test 5: Real Apple Silicon 1472x960 GPU Benchmark (Full Optimized Pipeline)
+        {
+            const int BW = 1472, BH = 960;
+            framegen::metal::FfxOptions fopts{};
+            fopts.use_metal4 = true;
+            fopts.use_fused_postprocess = true;
+            fopts.recover_moving_midpoints = true;
+            fopts.stabilize_before_automatic_hud = true;
+            auto bdev = framegen::metal::Device::create_ffx(dev, fopts);
+            if (!bdev) return 1;
+            auto fg = framegen::FrameGenerator::create(bdev->backend());
+            if (!fg) return 1;
+
+            id<MTLTexture> b0 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, BW, BH, MTLTextureUsageShaderRead);
+            id<MTLTexture> b1 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, BW, BH, MTLTextureUsageShaderRead);
+            fill_panning(b0, 0, 0, true);
+            fill_panning(b1, 10, 0, true);
+            auto w0 = bdev->wrap_texture(b0, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            auto w1 = bdev->wrap_texture(b1, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            if (!w0 || !w1) return 1;
+
+            std::vector<double> gpu_ms;
+            for (int iter = 0; iter < 25; ++iter) {
+                framegen::FrameSubmission sub{};
+                sub.previous.texture = (iter % 2 == 0) ? *w0 : *w1;
+                sub.current.texture = (iter % 2 == 0) ? *w1 : *w0;
+                sub.previous.timing = {static_cast<std::uint64_t>(iter + 1), static_cast<std::int64_t>(iter) * 33'333'333LL, 1};
+                sub.current.timing = {static_cast<std::uint64_t>(iter + 2), static_cast<std::int64_t>(iter + 1) * 33'333'333LL, 1};
+                sub.interpolation = 0.5F;
+                sub.reset_history = (iter == 0);
+                sub.hud_options.mode = framegen::HudMode::automatic_protection;
+                sub.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+
+                auto res = fg->submit(sub);
+                if (!res || !res->completion->wait()) {
+                    std::fprintf(stderr, "FAIL: benchmark iter %d\n", iter);
+                    return 1;
+                }
+                if (iter >= 5) {
+                    if (auto ns = res->completion->gpu_execution_time_ns()) {
+                        gpu_ms.push_back(static_cast<double>(*ns) * 1e-6);
+                    }
+                }
+            }
+            if (!gpu_ms.empty()) {
+                std::sort(gpu_ms.begin(), gpu_ms.end());
+                const double p50 = gpu_ms[gpu_ms.size() / 2];
+                const double p95 = gpu_ms[std::min(gpu_ms.size() - 1, (gpu_ms.size() * 95) / 100)];
+                std::printf("BENCHMARK: 1472x960 Metal 4 FFX+SCD+MTLFX+FusedPost GPU p50=%.3f ms p95=%.3f ms\n", p50, p95);
+            }
+            std::printf("PASS: Test 5 (1472x960 GPU benchmark)\n");
+        }
+
+        // Test 6: Worst-Case Unwaited Async Metal 4 Burst + Mid-Flight Resize Stress
+        {
+            framegen::metal::FfxOptions fopts{};
+            fopts.use_metal4 = true;
+            fopts.use_fused_postprocess = true;
+            auto bdev = framegen::metal::Device::create_ffx(dev, fopts);
+            if (!bdev) return 1;
+            auto fg = framegen::FrameGenerator::create(bdev->backend());
+            if (!fg) return 1;
+
+            const std::pair<int, int> dims[4] = {{512, 288}, {640, 360}, {384, 256}, {512, 288}};
+            std::vector<framegen::GeneratedFrame> in_flight;
+            std::uint64_t seq = 1;
+            std::int64_t ts = 1'000'000'000LL;
+            for (int phase = 0; phase < 4; ++phase) {
+                const auto [w, h] = dims[phase];
+                id<MTLTexture> t0 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead);
+                id<MTLTexture> t1 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead);
+                id<MTLTexture> t2 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead);
+                fill_panning(t0, 0, 0, true);
+                fill_panning(t1, 6, 0, true);
+                fill_panning(t2, 12, 0, true);
+                auto w0 = bdev->wrap_texture(t0, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+                auto w1 = bdev->wrap_texture(t1, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+                auto w2 = bdev->wrap_texture(t2, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+                if (!w0 || !w1 || !w2) return 1;
+
+                for (int f = 0; f < 3; ++f) {
+                    framegen::FrameSubmission sub{};
+                    sub.previous.texture = (f % 2 == 0) ? *w0 : *w1;
+                    sub.current.texture = (f % 2 == 0) ? *w1 : *w2;
+                    sub.previous.timing = {seq, ts, 1};
+                    sub.current.timing = {seq + 1, ts + 16'666'667LL, 1};
+                    sub.interpolation = 0.5F;
+                    sub.reset_history = (f == 0);
+                    sub.hud_options.mode = framegen::HudMode::automatic_protection;
+                    auto g = fg->submit(sub);
+                    if (!g) {
+                        std::fprintf(stderr, "FAIL: Test 6 burst submit phase=%d f=%d: %s\n",
+                                     phase, f, g.error().message.c_str());
+                        return 1;
+                    }
+                    in_flight.push_back(std::move(*g));
+                    ++seq;
+                    ts += 16'666'667LL;
+                }
+            }
+            for (std::size_t i = 0; i < in_flight.size(); ++i) {
+                if (auto wr = in_flight[i].completion->wait(); !wr) {
+                    std::fprintf(stderr, "FAIL: Test 6 burst frame %zu GPU error: %s\n",
+                                 i, wr.error().message.c_str());
+                    return 1;
+                }
+            }
+            std::printf("PASS: Test 6 (Unwaited 12-frame Metal 4 burst + 4 mid-flight resizes: 0 GPU faults)\n");
+        }
+
+        return 0;
+    }
+}

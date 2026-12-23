@@ -115,8 +115,11 @@ Result<std::optional<GenerationRequest>> PresentationScheduler::submit_source_fr
     const auto sample = interpolate_timestamp(previous.timestamp_ns, frame.timestamp_ns, config_.interpolation_fraction);
     const auto target = saturating_add(sample, output_latency_locked(pair_period));
     const auto refresh = refresh_period_ns_ > 0 ? refresh_period_ns_ : std::max<std::int64_t>(1, pair_period / 2);
+    const auto guard_scale =
+        config_.policy == LatencyPolicy::quality ? 0.05 :
+        config_.policy == LatencyPolicy::ultra_low_latency ? 0.08 : 0.20;
     const auto guard = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
-        static_cast<long double>(refresh) * (config_.policy == LatencyPolicy::quality ? 0.05 : 0.20))));
+        static_cast<long double>(refresh) * guard_scale)));
     const auto generation_deadline = saturating_add(target, -guard);
     const auto presentation_deadline = saturating_add(target, std::max<std::int64_t>(refresh, 1));
 
@@ -497,7 +500,10 @@ std::uint32_t PresentationScheduler::maximum_queue_depth() const noexcept { retu
 std::int64_t PresentationScheduler::output_latency_locked(std::int64_t source_period_ns) const {
     const auto period = source_period_ns > 0 ? source_period_ns : source_period_ns_;
     if (period <= 0) return 0;
-    const auto value = static_cast<long double>(period) * (config_.policy == LatencyPolicy::quality ? 1.5L : 1.0L);
+    const long double factor =
+        config_.policy == LatencyPolicy::quality ? 1.5L :
+        config_.policy == LatencyPolicy::ultra_low_latency ? 0.75L : 1.0L;
+    const auto value = static_cast<long double>(period) * factor;
     if (value >= static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
         return std::numeric_limits<std::int64_t>::max();
     }

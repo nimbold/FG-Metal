@@ -3,9 +3,12 @@
 #import <Foundation/Foundation.h>
 #import <MetalFX/MetalFX.h>
 #import <mach-o/dyld.h>
+#import <simd/simd.h>
 
+#include "framegen/api.h"
 #include "framegen/metal.hpp"
 #include "ffx_optical_flow.hpp"
+#include "fused_postprocess_shader.hpp"
 #include "postprocess_shader.hpp"
 #include "rife_model.hpp"
 #include "rife_model_shader.hpp"
@@ -14,8 +17,10 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -87,7 +92,20 @@ std::optional<detail::RifeMode> internal_model_mode(std::string& error) {
 
 std::optional<detail::MetalEngineKind> internal_engine_kind(std::string& error) {
     const char* env = std::getenv("FRAMEGEN_METAL_BACKEND");
-    if (!env || env[0] == '\0' || std::string_view(env) == "RIFE") {
+    if (!env || env[0] == '\0') {
+        error.clear();
+        // Prefer FFX_METALFX by default on supported Apple Silicon Macs
+        // (zero external weights, native MetalFX hardware path).
+        if (@available(macOS 26.0, *)) {
+            id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+            if (dev && [MTLFXFrameInterpolatorDescriptor class] != nil &&
+                [MTLFXFrameInterpolatorDescriptor supportsDevice:dev]) {
+                return detail::MetalEngineKind::ffx_metalfx;
+            }
+        }
+        return detail::MetalEngineKind::rife;
+    }
+    if (std::string_view(env) == "RIFE") {
         error.clear();
         return detail::MetalEngineKind::rife;
     }
@@ -99,7 +117,7 @@ std::optional<detail::MetalEngineKind> internal_engine_kind(std::string& error) 
     return std::nullopt;
 }
 
-constexpr std::array<std::pair<PixelFormat, MTLPixelFormat>, 11> kFormatMap{{
+constexpr std::array<std::pair<PixelFormat, MTLPixelFormat>, 17> kFormatMap{{
     {PixelFormat::r8_unorm, MTLPixelFormatR8Unorm},
     {PixelFormat::rg8_unorm, MTLPixelFormatRG8Unorm},
     {PixelFormat::rgba8_unorm, MTLPixelFormatRGBA8Unorm},
@@ -111,6 +129,12 @@ constexpr std::array<std::pair<PixelFormat, MTLPixelFormat>, 11> kFormatMap{{
     {PixelFormat::rg11b10_float, MTLPixelFormatRG11B10Float},
     {PixelFormat::rgba16_float, MTLPixelFormatRGBA16Float},
     {PixelFormat::rgba32_float, MTLPixelFormatRGBA32Float},
+    {PixelFormat::r16_float, MTLPixelFormatR16Float},
+    {PixelFormat::rg16_float, MTLPixelFormatRG16Float},
+    {PixelFormat::rg32_float, MTLPixelFormatRG32Float},
+    {PixelFormat::r32_float, MTLPixelFormatR32Float},
+    {PixelFormat::d16_unorm, MTLPixelFormatDepth16Unorm},
+    {PixelFormat::d32_float, MTLPixelFormatDepth32Float},
 }};
 
 std::optional<MTLPixelFormat> to_metal_format(PixelFormat format) {
@@ -124,12 +148,128 @@ std::optional<PixelFormat> from_metal_format(MTLPixelFormat format) {
 }
 
 id<MTLTexture> make_private_texture(id<MTLDevice> device, MTLPixelFormat fmt,
-                                    std::uint32_t width, std::uint32_t height) {
+                                    std::uint32_t width, std::uint32_t height,
+                                    MTLTextureUsage extra_usage = 0) {
     MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
         width:width height:height mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | extra_usage;
     return [device newTextureWithDescriptor:d];
+}
+
+struct PooledAcquireResult {
+    __strong id<MTLTexture> texture;
+    detail::OutputPoolSlot* slot{nullptr};
+};
+
+PooledAcquireResult acquire_pooled_output_texture(
+    id<MTLDevice> device, detail::OutputTexturePool& pool,
+    id<MTLSharedEvent> completion_event, MTLPixelFormat fmt,
+    std::uint32_t width, std::uint32_t height,
+    id<MTLTexture> prev_native, id<MTLTexture> curr_native) {
+    const MTLTextureUsage usage =
+        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+        MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    if (pool.width != width || pool.height != height || pool.format != fmt || !pool.heap) {
+        pool.slots = {};
+        pool.heap = nil;
+        pool.width = 0;
+        pool.height = 0;
+        pool.format = MTLPixelFormatInvalid;
+
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+            width:width height:height mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        const MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:td];
+        const NSUInteger stride = (sa.size + sa.align - 1u) & ~(sa.align - 1u);
+
+        MTLHeapDescriptor* hd = [[MTLHeapDescriptor alloc] init];
+        hd.type = MTLHeapTypeAutomatic;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = stride * detail::OutputTexturePool::kCapacity + sa.align * 2u;
+        id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+        if (heap) {
+            bool all_ok = true;
+            for (auto& slot : pool.slots) {
+                slot.texture = [heap newTextureWithDescriptor:td];
+                slot.in_use.reset();
+                slot.signaled_value = 0;
+                if (!slot.texture) { all_ok = false; break; }
+            }
+            if (all_ok) {
+                pool.heap = heap;
+                pool.width = width;
+                pool.height = height;
+                pool.format = fmt;
+                pool.cursor = 0;
+                pool.allocations += detail::OutputTexturePool::kCapacity;
+                if (@available(macOS 26.0, *)) {
+                    // Allocate a fresh residency set so any still-in-flight Metal 4
+                    // CB keeps the previous pool's allocations resident until done.
+                    MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+                    rsd.initialCapacity = 8;
+                    id<MTLResidencySet> fresh_rs = [device newResidencySetWithDescriptor:rsd error:nil];
+                    if (fresh_rs) {
+                        [fresh_rs addAllocation:heap];
+                        for (const auto& slot : pool.slots) {
+                            if (slot.texture) [fresh_rs addAllocation:slot.texture];
+                        }
+                        [fresh_rs commit];
+                        pool.residency_set = fresh_rs;
+                    }
+                }
+            } else {
+                pool.slots = {};
+            }
+        }
+    }
+
+    const std::uint64_t signaled = completion_event ? completion_event.signaledValue : 0;
+    if (pool.heap) {
+        for (std::size_t step = 0; step < detail::OutputTexturePool::kCapacity; ++step) {
+            const std::size_t idx = (pool.cursor + step) % detail::OutputTexturePool::kCapacity;
+            auto& slot = pool.slots[idx];
+            if (slot.texture && slot.in_use.expired() && signaled >= slot.signaled_value &&
+                slot.texture != prev_native && slot.texture != curr_native) {
+                pool.cursor = (idx + 1u) % detail::OutputTexturePool::kCapacity;
+                ++pool.reuses;
+                return PooledAcquireResult{slot.texture, &slot};
+            }
+        }
+    }
+    ++pool.allocations;
+    return PooledAcquireResult{make_private_texture(device, fmt, width, height, MTLTextureUsageRenderTarget), nullptr};
+}
+
+struct alignas(16) FusedPostprocessParamsGpu {
+    std::uint32_t enableHudStability;
+    std::uint32_t enableAutoHud;
+    std::uint32_t recoverMotion;
+    std::uint32_t hasMaskHistory;
+    std::uint32_t hasSourceMask;
+    std::uint32_t useCurrentUi;
+    std::uint32_t resetHistory;
+    std::uint32_t hasFfxCut;
+    std::uint32_t hasCoarseMv;
+    std::uint32_t coarseMvIsFullres;
+    float engageAlpha;
+    float releaseAlpha;
+    float thinDeltaMax;
+    float thinEdgeMin;
+    float contrastFloor;
+    float ratioLow;
+    float ratioHigh;
+    float absDeltaMax;
+};
+static_assert(sizeof(FusedPostprocessParamsGpu) == 80);
+
+simd_float4x4 to_simd_mat4(const std::array<float, 16>& m) {
+    return simd_matrix(
+        simd_make_float4(m[0], m[1], m[2], m[3]),
+        simd_make_float4(m[4], m[5], m[6], m[7]),
+        simd_make_float4(m[8], m[9], m[10], m[11]),
+        simd_make_float4(m[12], m[13], m[14], m[15]));
 }
 
 std::shared_ptr<detail::MetalTextureResource> make_private_resource(
@@ -331,6 +471,78 @@ private:
     std::vector<std::shared_ptr<const GpuSyncPoint>> deps_;
 };
 
+struct Metal4CompletionState final {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<std::uint8_t> status{0}; // 0=pending, 1=complete, 2=failed
+    double gpu_start_s{0.0};
+    double gpu_end_s{0.0};
+    std::string error_msg;
+};
+
+class Metal4Completion final : public GpuCompletion, public MetalEventSyncPoint {
+public:
+    Metal4Completion(std::shared_ptr<Metal4CompletionState> state, id<MTLSharedEvent> event,
+                     std::uint64_t value, std::uint64_t device_id,
+                     std::shared_ptr<TextureResource> prev, std::shared_ptr<TextureResource> curr,
+                     std::shared_ptr<TextureResource> out, std::vector<std::shared_ptr<TextureResource>> aux,
+                     std::vector<std::shared_ptr<const GpuSyncPoint>> deps)
+        : state_(std::move(state)), event_(event), value_(value), device_id_(device_id),
+          prev_(std::move(prev)), curr_(std::move(curr)), out_(std::move(out)),
+          aux_(std::move(aux)), deps_(std::move(deps)) {}
+
+    [[nodiscard]] std::string_view backend_id() const noexcept override { return kBackendId; }
+    [[nodiscard]] std::uint64_t device_id() const noexcept override { return device_id_; }
+    [[nodiscard]] id<MTLSharedEvent> event() const noexcept override { return event_; }
+    [[nodiscard]] std::uint64_t value() const noexcept override { return value_; }
+    [[nodiscard]] bool is_complete() const noexcept override { return poll_status() != GpuCompletionStatus::pending; }
+
+    [[nodiscard]] GpuCompletionStatus poll_status() const noexcept override {
+        const auto s = state_->status.load(std::memory_order_acquire);
+        if (s == 2u) return GpuCompletionStatus::failed;
+        if (s == 1u) return GpuCompletionStatus::complete;
+        return GpuCompletionStatus::pending;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> gpu_execution_time_ns() const noexcept override {
+        const auto range = gpu_time_range_ns();
+        if (!range || range->second < range->first) return std::nullopt;
+        const __int128 elapsed = static_cast<__int128>(range->second) - static_cast<__int128>(range->first);
+        if (elapsed > static_cast<__int128>(std::numeric_limits<std::uint64_t>::max())) return std::nullopt;
+        return static_cast<std::uint64_t>(elapsed);
+    }
+
+    [[nodiscard]] std::optional<std::pair<std::int64_t, std::int64_t>> gpu_time_range_ns() const noexcept override {
+        if (state_->status.load(std::memory_order_acquire) == 0u) return std::nullopt;
+        std::scoped_lock lock(state_->mutex);
+        const double s = state_->gpu_start_s, e = state_->gpu_end_s;
+        if (!std::isfinite(s) || !std::isfinite(e) || s <= 0.0 || e < s) return std::nullopt;
+        const long double sns = static_cast<long double>(s) * 1'000'000'000.0L;
+        const long double ens = static_cast<long double>(e) * 1'000'000'000.0L;
+        if (sns < static_cast<long double>(std::numeric_limits<std::int64_t>::min() + 1) ||
+            ens > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+        return std::pair{static_cast<std::int64_t>(sns), static_cast<std::int64_t>(ens)};
+    }
+
+    [[nodiscard]] Result<void> wait() override {
+        std::unique_lock lock(state_->mutex);
+        state_->cv.wait(lock, [&] { return state_->status.load(std::memory_order_acquire) != 0u; });
+        if (state_->status.load(std::memory_order_acquire) == 2u) {
+            return std::unexpected(make_error(ErrorCode::backend_failure,
+                state_->error_msg.empty() ? "Metal 4 command buffer failed" : state_->error_msg));
+        }
+        return {};
+    }
+
+private:
+    std::shared_ptr<Metal4CompletionState> state_;
+    __strong id<MTLSharedEvent> event_;
+    std::uint64_t value_, device_id_;
+    std::shared_ptr<TextureResource> prev_, curr_, out_;
+    std::vector<std::shared_ptr<TextureResource>> aux_;
+    std::vector<std::shared_ptr<const GpuSyncPoint>> deps_;
+};
+
 } // namespace
 
 namespace detail {
@@ -391,6 +603,7 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            id<MTLComputePipelineState> temporal_cut_reduce_pipeline,
                            id<MTLComputePipelineState> temporal_quality_pipeline,
                            id<MTLComputePipelineState> temporal_history_commit_pipeline,
+                           id<MTLComputePipelineState> fused_postprocess_pipeline,
                            id<MTLSharedEvent> completion_event,
                            std::shared_ptr<MetalRifeModel> rife_model,
                            RifeMode rife_mode,
@@ -402,13 +615,41 @@ MetalBackend::MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
       temporal_cut_reduce_pipeline_(temporal_cut_reduce_pipeline),
       temporal_quality_pipeline_(temporal_quality_pipeline),
       temporal_history_commit_pipeline_(temporal_history_commit_pipeline),
+      fused_postprocess_pipeline_(fused_postprocess_pipeline),
       completion_event_(completion_event), rife_model_(std::move(rife_model)),
       rife_mode_(rife_mode), ffx_kernels_(std::move(ffx_kernels)), ffx_options_(options), device_id_(device_id),
-      backend_identity_(std::make_shared<const std::uint8_t>(0)) {}
+      backend_identity_(std::make_shared<const std::uint8_t>(0)) {
+    if (ffx_kernels_ && ffx_options_.use_metal4) {
+        if (@available(macOS 26.0, *)) {
+            if ([MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device_]) {
+                id<MTL4CommandQueue> q4 = [device_ newMTL4CommandQueue];
+                bool slots_ok = (q4 != nil);
+                for (auto& slot : mtl4_slots_) {
+                    if (!slots_ok) break;
+                    slot.allocator = [device_ newCommandAllocator];
+                    slot.command_buffer = [device_ newCommandBuffer];
+                    slot.signaled_value = 0;
+                    if (!slot.allocator || !slot.command_buffer) slots_ok = false;
+                }
+                if (slots_ok) {
+                    mtl4_queue_ = q4;
+                } else {
+                    mtl4_slots_ = {};
+                }
+            }
+        }
+    }
+}
 
 std::string_view MetalBackend::backend_id() const noexcept { return kBackendId; }
 std::uint64_t MetalBackend::device_id() const noexcept { return device_id_; }
 id<MTLDevice> MetalBackend::native_device() const noexcept { return device_; }
+bool MetalBackend::uses_metal4_queue() const noexcept {
+    if (@available(macOS 26.0, *)) {
+        return mtl4_queue_ != nil;
+    }
+    return false;
+}
 
 std::shared_ptr<BackendStreamState> MetalBackend::create_stream_state() {
     auto s = std::make_shared<MetalBackendStreamState>();
@@ -479,10 +720,12 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     } else {
         const bool fmt_ok = (prev_desc.format == PixelFormat::rgba8_unorm ||
                              prev_desc.format == PixelFormat::bgra8_unorm ||
+                             prev_desc.format == PixelFormat::rgb10a2_unorm ||
+                             prev_desc.format == PixelFormat::bgr10a2_unorm ||
                              prev_desc.format == PixelFormat::rgba16_float);
         if (!fmt_ok || !prev_srgb || !curr_srgb || *prev_srgb != *curr_srgb) {
             return reject_temporal(make_error(ErrorCode::unsupported_format,
-                "FFX_METALFX requires matching RGBA8/BGRA8/RGBA16F textures"));
+                "FFX_METALFX requires matching RGBA8/BGRA8/RGB10A2/RGBA16F textures"));
         }
         if (prev_desc.width < 64U || prev_desc.height < 64U) {
             return reject_temporal(make_error(ErrorCode::invalid_argument,
@@ -700,17 +943,76 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         aux_resources.push_back(history_write_res);
     }
 
-    id<MTLTexture> output_native = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
+    // Optional Tier 1 game motion vectors + depth + UI/camera metadata forwarding.
+    std::optional<FfxOpticalFlowPipeline::GameMotionInputs> tier1_game_inputs;
+    if (ffx_kernels_ && submission.current.optional_inputs.motion_vectors &&
+        submission.current.optional_inputs.depth) {
+        auto mv_res = as_metal_resource(submission.current.optional_inputs.motion_vectors);
+        auto dp_res = as_metal_resource(submission.current.optional_inputs.depth);
+        if (!mv_res || !dp_res || !mv_res->belongs_to(device_) || !dp_res->belongs_to(device_)) {
+            return std::unexpected(make_error(ErrorCode::incompatible_resource,
+                "game motion/depth textures are not owned by this Metal device"));
+        }
+        id<MTLTexture> mv_tex = mv_res->native_texture();
+        id<MTLTexture> dp_tex = dp_res->native_texture();
+        if (mv_tex.pixelFormat == MTLPixelFormatRG16Float && dp_tex.pixelFormat == MTLPixelFormatR32Float &&
+            mv_tex.width == dp_tex.width && mv_tex.height == dp_tex.height) {
+            FfxOpticalFlowPipeline::GameMotionInputs gm{};
+            gm.motion_texture = mv_tex;
+            gm.depth_texture = dp_tex;
+            const auto& opt = submission.current.optional_inputs;
+            float sx = (opt.motion_vector_units == FRAMEGEN_MOTION_VECTOR_UNITS_NORMALIZED_VIEWPORT)
+                ? static_cast<float>(mv_tex.width) : 1.0f;
+            float sy = (opt.motion_vector_units == FRAMEGEN_MOTION_VECTOR_UNITS_NORMALIZED_VIEWPORT)
+                ? static_cast<float>(mv_tex.height) : 1.0f;
+            if (opt.motion_vector_direction == FRAMEGEN_MOTION_VECTOR_DIRECTION_PREVIOUS_TO_CURRENT) {
+                sx = -sx; sy = -sy;
+            }
+            gm.motion_vector_scale_x = sx;
+            gm.motion_vector_scale_y = sy;
+            gm.depth_reversed = (opt.depth_encoding == FRAMEGEN_DEPTH_ENCODING_REVERSE_DEVICE_Z);
+            if (opt.jitter_xy) {
+                gm.jitter_offset_x = (*opt.jitter_xy)[0];
+                gm.jitter_offset_y = (*opt.jitter_xy)[1];
+            }
+            if (opt.camera_to_world && opt.projection) {
+                gm.has_camera_matrices = true;
+                gm.world_to_view_matrix = simd_inverse(to_simd_mat4(*opt.camera_to_world));
+                gm.view_to_clip_matrix = to_simd_mat4(*opt.projection);
+            }
+            if (opt.ui_texture && submission.hud_options.mode != HudMode::explicit_ui_plane) {
+                auto ui_res = as_metal_resource(opt.ui_texture);
+                if (ui_res && ui_res->belongs_to(device_)) {
+                    gm.ui_texture = ui_res->native_texture();
+                    aux_resources.push_back(ui_res);
+                }
+            }
+            aux_resources.push_back(mv_res);
+            aux_resources.push_back(dp_res);
+            tier1_game_inputs = gm;
+        }
+    }
+
+    auto acquired_out = acquire_pooled_output_texture(
+        device_, stream->output_pool, completion_event_, scene_format,
+        prev_desc.width, prev_desc.height, prev_native, curr_native);
+    id<MTLTexture> output_native = acquired_out.texture;
     if (!output_native) return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not allocate the output texture"));
 
     const bool temporal_debug = submission.temporal_quality.debug_visualization != TemporalQualityDebugVisualization::disabled;
+    const bool hud_debug = submission.hud_options.debug_visualization != HudDebugVisualization::disabled;
     const bool compose_hud = submission.hud_options.mode != HudMode::no_hud_knowledge && !temporal_debug;
+    const bool use_fused_post = ffx_kernels_ != nullptr && ffx_options_.use_fused_postprocess &&
+        !temporal_debug && !hud_debug && !temporal_plan.stale_submission &&
+        submission.hud_options.mode != HudMode::explicit_ui_plane &&
+        (compose_hud || temporal_plan.enabled);
+
     if ((compose_hud || temporal_plan.enabled) &&
         (!stream->pooled_rife_scene || !stream->pooled_temporal_scene ||
          stream->pooled_rife_scene.pixelFormat != scene_format ||
          stream->pooled_scene_width != prev_desc.width || stream->pooled_scene_height != prev_desc.height)) {
-        id<MTLTexture> new_rife = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
-        id<MTLTexture> new_temporal = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height);
+        id<MTLTexture> new_rife = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height, MTLTextureUsageRenderTarget);
+        id<MTLTexture> new_temporal = make_private_texture(device_, scene_format, prev_desc.width, prev_desc.height, MTLTextureUsageRenderTarget);
         if (!new_rife || !new_temporal) {
             return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not allocate pooled intermediate textures"));
         }
@@ -720,20 +1022,17 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         stream->pooled_scene_height = prev_desc.height;
     }
     id<MTLTexture> rife_scene_native = (compose_hud || temporal_plan.enabled) ? stream->pooled_rife_scene : output_native;
-    id<MTLTexture> temporal_scene_native = (temporal_plan.enabled && compose_hud) ? stream->pooled_temporal_scene
+    id<MTLTexture> temporal_scene_native = (temporal_plan.enabled && compose_hud && !use_fused_post) ? stream->pooled_temporal_scene
                                          : (temporal_plan.enabled ? output_native : rife_scene_native);
 
     auto output_res = std::make_shared<MetalTextureResource>(device_, output_native, prev_desc, device_id_);
+    if (acquired_out.slot) {
+        acquired_out.slot->in_use = output_res;
+    }
     auto output_tex = Texture::from_resource(output_res);
     if (!output_tex) return std::unexpected(output_tex.error());
 
-    std::unique_lock submission_lock(submission_mutex_);
-    if (next_event_value_ == std::numeric_limits<std::uint64_t>::max()) {
-        return std::unexpected(make_error(ErrorCode::backend_failure, "Metal completion event sequence was exhausted"));
-    }
-    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-    if (!cb) return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not allocate a command buffer"));
-
+    // Validate GPU dependencies before acquiring submission lock or touching command queues.
     for (const auto& dep : submission.gpu_dependencies) {
         if (!dep || dep->backend_id() != kBackendId || dep->device_id() != device_id_) {
             return std::unexpected(make_error(ErrorCode::incompatible_resource, "GPU dependency belongs to another backend device"));
@@ -742,6 +1041,305 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         if (!mdep || !mdep->event() || mdep->value() == 0) {
             return std::unexpected(make_error(ErrorCode::invalid_argument, "GPU dependency is not a valid Metal event point"));
         }
+    }
+
+    // Prepare FFX stream state and options once (shared by Metal 3 and Metal 4 paths).
+    bool reset_ffx = false;
+    float dt_sec = 1.0F / 60.0F;
+    bool ffx_timed = false;
+    std::uint64_t ffx_prev_tag = 0;
+    std::uint64_t ffx_curr_tag = 0;
+    FfxOpticalFlowPipeline::Options ffx_opts{};
+    if (ffx_kernels_ && !(temporal_plan.stale_submission && !temporal_debug)) {
+        if (!stream->ffx_of_pipeline || async_reset) {
+            auto ffx_create = FfxOpticalFlowPipeline::create_stream(ffx_kernels_);
+            if (!ffx_create) {
+                return std::unexpected(ffx_create.error());
+            }
+            stream->ffx_of_pipeline = std::move(*ffx_create);
+            stream->ffx_last_timing = {};
+        }
+        const auto& last = stream->ffx_last_timing;
+        const auto& start = submission.previous.timing;
+        ffx_timed = ordered_timing(submission);
+        reset_ffx = submission.reset_history || temporal_plan.force_reset || !ffx_timed ||
+            last.clock_domain != start.clock_domain || last.sequence != start.sequence ||
+            last.timestamp_ns != start.timestamp_ns ||
+            !same_texture_descriptor(prev_desc, stream->ffx_last_descriptor) ||
+            !same_color_metadata(submission.previous.color_metadata, stream->ffx_last_color);
+        if (ffx_timed && !reset_ffx) {
+            ffx_prev_tag = start.sequence;
+            ffx_curr_tag = submission.current.timing.sequence;
+        } else if (ffx_timed) {
+            ffx_curr_tag = submission.current.timing.sequence;
+        }
+        if (submission.previous.timing.timestamp_ns != unknown_timestamp_ns &&
+            submission.current.timing.timestamp_ns != unknown_timestamp_ns &&
+            submission.current.timing.timestamp_ns > submission.previous.timing.timestamp_ns) {
+            const double raw_dt = static_cast<double>(
+                static_cast<std::uint64_t>(submission.current.timing.timestamp_ns) -
+                static_cast<std::uint64_t>(submission.previous.timing.timestamp_ns)) * 1e-9;
+            dt_sec = static_cast<float>(std::clamp(raw_dt, 1.0 / 240.0, 1.0 / 10.0));
+        }
+        ffx_opts.enable_scd = true;
+        ffx_opts.use_zsad = ffx_options_.use_zsad;
+        ffx_opts.content_rect = {ffx_options_.content_offset_x, ffx_options_.content_offset_y,
+                                 ffx_options_.content_width, ffx_options_.content_height};
+        // When fused postprocess runs, it handles HUD stability in the same pass!
+        ffx_opts.enable_hud_stability = !use_fused_post && (!compose_hud ||
+            (ffx_options_.stabilize_before_automatic_hud &&
+             submission.hud_options.mode == HudMode::automatic_protection && !source_mask));
+    }
+
+    const auto make_fused_params = [&]() -> FusedPostprocessParamsGpu {
+        const bool want_stab = !compose_hud ||
+            (ffx_options_.stabilize_before_automatic_hud &&
+             submission.hud_options.mode == HudMode::automatic_protection && !source_mask) ||
+            (submission.hud_options.mode == HudMode::automatic_protection && !source_mask);
+        const bool recover_motion = ffx_options_.recover_moving_midpoints &&
+            stream->ffx_of_pipeline && !temporal_plan.stale_submission && !source_mask &&
+            submission.interpolation == 0.5f && prev_native != curr_native;
+        return FusedPostprocessParamsGpu{
+            want_stab ? 1u : 0u,
+            (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) ? 1u : 0u,
+            recover_motion ? 1u : 0u,
+            has_mask_history ? 1u : 0u,
+            source_mask ? 1u : 0u,
+            current_ui ? 1u : 0u,
+            auto_hud_reset ? 1u : 0u,
+            (!tier1_game_inputs && stream->ffx_of_pipeline) ? 1u : 0u,
+            (stream->ffx_of_pipeline && (tier1_game_inputs || stream->ffx_of_pipeline->coarse_motion_texture())) ? 1u : 0u,
+            tier1_game_inputs ? 1u : 0u,
+            mask_engage, mask_release,
+            ffx_opts.hud_thin_delta_max, ffx_opts.hud_thin_edge_min,
+            ffx_opts.hud_contrast_floor, ffx_opts.hud_ratio_low,
+            ffx_opts.hud_ratio_high, ffx_opts.hud_abs_delta_max};
+    };
+
+    auto commit_stream_cpu_state = [&] {
+        if (ffx_kernels_ && !(temporal_plan.stale_submission && !temporal_debug)) {
+            stream->ffx_last_timing = ffx_timed ? submission.current.timing : FrameTiming{};
+            stream->ffx_last_descriptor = curr_desc;
+            stream->ffx_last_color = submission.current.color_metadata;
+        }
+        if (async_reset && !temporal_plan.stale_submission) {
+            stream->temporal_handled_reset_epoch = seen_reset_epoch;
+        }
+        if (temporal_plan.enabled) stream->temporal_history_initialized = true;
+        stream->temporal_controller.commit(submission, prev_desc, temporal_plan);
+        if (temporal_plan.enabled && temporal_plan.advance_history) stream->temporal_history_index = temporal_write_idx;
+        stream->last_hud_mode = compose_hud ? submission.hud_options.mode : HudMode::no_hud_knowledge;
+        if (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) {
+            if (advance_mask_history) {
+                hud.history_index = history_write_idx;
+                hud.history_valid = !source_mask;
+                hud.pair_has_prior_history = has_mask_history;
+                hud.pair_clock_domain = submission.current.timing.clock_domain;
+                hud.pair_prev_seq = submission.previous.timing.sequence;
+                hud.pair_curr_seq = submission.current.timing.sequence;
+                hud.pair_prev_ts_ns = submission.previous.timing.timestamp_ns;
+                hud.pair_curr_ts_ns = submission.current.timing.timestamp_ns;
+                hud.pair_descriptor = prev_desc;
+                hud.pair_prev_color = submission.previous.color_metadata;
+                hud.pair_curr_color = submission.current.color_metadata;
+                hud.pair_engagement_alpha = mask_engage;
+                hud.pair_release_alpha = mask_release;
+            }
+        } else {
+            hud.history_valid = false;
+            hud.pair_has_prior_history = false;
+        }
+    };
+
+    // ---- Native Metal 4 Fast Path (macOS 26.0+) ----
+    if (@available(macOS 26.0, *)) {
+        const bool can_use_mtl4 = mtl4_queue_ != nil && ffx_kernels_ != nullptr &&
+            ffx_options_.use_metal4 && ffx_options_.encode_output == nil &&
+            !temporal_debug && !hud_debug && !temporal_plan.stale_submission &&
+            submission.hud_options.mode != HudMode::explicit_ui_plane &&
+            (!compose_hud && !temporal_plan.enabled ? true : use_fused_post) &&
+            stream->ffx_of_pipeline && stream->ffx_of_pipeline->supports_metal4_fx();
+        if (can_use_mtl4) {
+            if (!stream->dummy_r8_texture) {
+                stream->dummy_r8_texture = make_private_texture(device_, MTLPixelFormatR8Unorm, 1, 1);
+            }
+            if (!stream->dummy_cut_buffer) {
+                stream->dummy_cut_buffer = [device_ newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+            }
+            if (!stream->mtl4_post_args) {
+                MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
+                atd.maxBufferBindCount = 4;
+                atd.maxTextureBindCount = 8;
+                stream->mtl4_post_args = [device_ newArgumentTableWithDescriptor:atd error:nil];
+            }
+            if (!stream->mtl4_post_const) {
+                stream->mtl4_post_const = [device_ newBufferWithLength:kMtl4AllocatorSlots * 256u
+                                                               options:MTLResourceStorageModeShared];
+            }
+            if (stream->dummy_r8_texture && stream->dummy_cut_buffer &&
+                stream->mtl4_post_args && stream->mtl4_post_const) {
+                std::unique_lock submission_lock(submission_mutex_);
+                if (next_event_value_ == std::numeric_limits<std::uint64_t>::max()) {
+                    return std::unexpected(make_error(ErrorCode::backend_failure, "Metal completion event sequence was exhausted"));
+                }
+                // Find a free command allocator slot whose prior GPU submit has completed.
+                Mtl4Slot* slot4 = nullptr;
+                std::size_t slot4_idx = 0;
+                const std::uint64_t signaled = completion_event_.signaledValue;
+                for (std::size_t i = 0; i < kMtl4AllocatorSlots; ++i) {
+                    const std::size_t idx = (mtl4_slot_cursor_ + i) % kMtl4AllocatorSlots;
+                    auto& cand = mtl4_slots_[idx];
+                    if (signaled >= cand.signaled_value) {
+                        slot4 = &cand;
+                        slot4_idx = idx;
+                        mtl4_slot_cursor_ = (idx + 1u) % kMtl4AllocatorSlots;
+                        break;
+                    }
+                }
+                if (slot4) {
+                    [slot4->allocator reset];
+                    id<MTL4CommandBuffer> cb4 = slot4->command_buffer;
+                    [cb4 beginCommandBufferWithAllocator:slot4->allocator];
+
+                    // Ensure external input/output resources are resident for this Metal 4 CB.
+                    MTLResidencySetDescriptor* iorsd = [[MTLResidencySetDescriptor alloc] init];
+                    iorsd.initialCapacity = 16;
+                    id<MTLResidencySet> io_rs = [device_ newResidencySetWithDescriptor:iorsd error:nil];
+                    if (io_rs) {
+                        auto add_a = [&](id<MTLAllocation> a) { if (a) [io_rs addAllocation:a]; };
+                        add_a(prev_native); add_a(curr_native); add_a(output_native);
+                        add_a(rife_scene_native); add_a(stream->dummy_r8_texture);
+                        add_a(stream->dummy_cut_buffer); add_a(stream->mtl4_post_const);
+                        if (history_read_res) add_a(history_read_res->native_texture());
+                        if (history_write_res) add_a(history_write_res->native_texture());
+                        if (temporal_hud_mask_native) add_a(temporal_hud_mask_native);
+                        if (tier1_game_inputs) {
+                            add_a(tier1_game_inputs->motion_texture);
+                            add_a(tier1_game_inputs->depth_texture);
+                            add_a(tier1_game_inputs->ui_texture);
+                        }
+                        [io_rs commit];
+                        [cb4 useResidencySet:io_rs];
+                    }
+                    if (stream->output_pool.residency_set) {
+                        [cb4 useResidencySet:stream->output_pool.residency_set];
+                    }
+
+                    Result<void> m4_res = tier1_game_inputs
+                        ? stream->ffx_of_pipeline->encode_interpolate_with_game_motion_mtl4(
+                              cb4, prev_native, curr_native, *tier1_game_inputs,
+                              rife_scene_native, dt_sec, reset_ffx, ffx_opts)
+                        : stream->ffx_of_pipeline->encode_interpolate_mtl4(
+                              cb4, prev_native, curr_native, rife_scene_native,
+                              dt_sec, reset_ffx, ffx_opts, ffx_prev_tag, ffx_curr_tag);
+                    if (!m4_res) {
+                        [cb4 endCommandBuffer];
+                        stream->ffx_of_pipeline.reset();
+                        return std::unexpected(m4_res.error());
+                    }
+
+                    if (use_fused_post) {
+                        const FusedPostprocessParamsGpu fp = make_fused_params();
+                        const std::size_t const_off = slot4_idx * 256u;
+                        std::memcpy(static_cast<std::uint8_t*>(stream->mtl4_post_const.contents) + const_off,
+                                    &fp, sizeof(fp));
+                        id<MTLTexture> mv_for_post = tier1_game_inputs
+                            ? tier1_game_inputs->motion_texture
+                            : stream->ffx_of_pipeline->coarse_motion_texture();
+                        id<MTLTexture> h_read = history_read_res ? history_read_res->native_texture() : stream->dummy_r8_texture;
+                        id<MTLTexture> h_write = history_write_res ? history_write_res->native_texture() : stream->dummy_r8_texture;
+                        id<MTLTexture> s_mask = temporal_hud_mask_native ? temporal_hud_mask_native : stream->dummy_r8_texture;
+                        id<MTLBuffer> scd_buf = stream->ffx_of_pipeline->scd_output_buffer()
+                            ? stream->ffx_of_pipeline->scd_output_buffer() : stream->dummy_cut_buffer;
+
+                        id<MTL4ComputeCommandEncoder> enc4 = [cb4 computeCommandEncoder];
+                        if (!enc4) {
+                            [cb4 endCommandBuffer];
+                            return std::unexpected(make_error(ErrorCode::backend_failure, "Failed to create Metal 4 postprocess encoder"));
+                        }
+                        [enc4 barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit | MTLStageFragment)
+                                         beforeStages:MTLStageDispatch
+                                    visibilityOptions:MTL4VisibilityOptionDevice];
+                        [enc4 setComputePipelineState:fused_postprocess_pipeline_];
+                        [stream->mtl4_post_args setTexture:prev_native.gpuResourceID atIndex:0];
+                        [stream->mtl4_post_args setTexture:curr_native.gpuResourceID atIndex:1];
+                        [stream->mtl4_post_args setTexture:rife_scene_native.gpuResourceID atIndex:2];
+                        [stream->mtl4_post_args setTexture:h_read.gpuResourceID atIndex:3];
+                        [stream->mtl4_post_args setTexture:(mv_for_post ? mv_for_post.gpuResourceID : stream->dummy_r8_texture.gpuResourceID) atIndex:4];
+                        [stream->mtl4_post_args setTexture:s_mask.gpuResourceID atIndex:5];
+                        [stream->mtl4_post_args setTexture:output_native.gpuResourceID atIndex:6];
+                        [stream->mtl4_post_args setTexture:h_write.gpuResourceID atIndex:7];
+                        [stream->mtl4_post_args setAddress:(stream->mtl4_post_const.gpuAddress + const_off) atIndex:0];
+                        [stream->mtl4_post_args setAddress:scd_buf.gpuAddress atIndex:1];
+                        [enc4 setArgumentTable:stream->mtl4_post_args];
+                        [enc4 dispatchThreadgroups:MTLSizeMake((output_native.width + 15u) / 16u,
+                                                               (output_native.height + 15u) / 16u, 1u)
+                             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                        [enc4 endEncoding];
+                    }
+                    [cb4 endCommandBuffer];
+
+                    for (const auto& dep : submission.gpu_dependencies) {
+                        const auto* mdep = dynamic_cast<const MetalEventSyncPoint*>(dep.get());
+                        [mtl4_queue_ waitForEvent:mdep->event() value:mdep->value()];
+                    }
+                    const std::uint64_t event_value = next_event_value_++;
+                    slot4->signaled_value = event_value;
+                    if (acquired_out.slot) acquired_out.slot->signaled_value = event_value;
+
+                    auto cstate = std::make_shared<Metal4CompletionState>();
+                    const std::weak_ptr<MetalBackendStreamState> weak_stream = stream;
+                    id<MTLResidencySet> keep_rs = io_rs;
+                    id<MTLResidencySet> keep_pool_rs = stream->output_pool.residency_set;
+                    id<MTLResidencySet> keep_ffx_rs = stream->ffx_of_pipeline->residency_set();
+                    id<MTLTexture> keep_scene = rife_scene_native;
+                    MTL4CommitOptions* commit_opts = [[MTL4CommitOptions alloc] init];
+                    [commit_opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                        (void)keep_rs;
+                        (void)keep_pool_rs;
+                        (void)keep_ffx_rs;
+                        (void)keep_scene;
+                        const bool failed = (fb.error != nil);
+                        if (failed) {
+                            if (auto s = weak_stream.lock()) s->temporal_async_reset_epoch.fetch_add(1, std::memory_order_release);
+                        }
+                        {
+                            std::scoped_lock lk(cstate->mutex);
+                            cstate->gpu_start_s = fb.GPUStartTime;
+                            cstate->gpu_end_s = fb.GPUEndTime;
+                            if (failed) cstate->error_msg = error_message(fb.error, "Metal 4 command buffer failed");
+                            cstate->status.store(failed ? 2u : 1u, std::memory_order_release);
+                        }
+                        cstate->cv.notify_all();
+                    }];
+                    [mtl4_queue_ commit:&cb4 count:1 options:commit_opts];
+                    [mtl4_queue_ signalEvent:completion_event_ value:event_value];
+                    submission_lock.unlock();
+
+                    ++stream->mtl4_submissions;
+                    commit_stream_cpu_state();
+                    history_lock.unlock();
+
+                    auto completion = std::make_shared<Metal4Completion>(
+                        std::move(cstate), completion_event_, event_value, device_id_,
+                        previous.resource(), current.resource(), output_tex->resource(),
+                        std::move(aux_resources), submission.gpu_dependencies);
+                    return GeneratedFrame{std::move(*output_tex), std::move(completion)};
+                }
+            }
+        }
+    }
+
+    // ---- Metal 3 Path (RIFE, Debug Views, Explicit UI, Custom encode_output, or fallback) ----
+    std::unique_lock submission_lock(submission_mutex_);
+    if (next_event_value_ == std::numeric_limits<std::uint64_t>::max()) {
+        return std::unexpected(make_error(ErrorCode::backend_failure, "Metal completion event sequence was exhausted"));
+    }
+    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    if (!cb) return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not allocate a command buffer"));
+
+    for (const auto& dep : submission.gpu_dependencies) {
+        const auto* mdep = dynamic_cast<const MetalEventSyncPoint*>(dep.get());
         [cb encodeWaitForEvent:mdep->event() value:mdep->value()];
     }
 
@@ -755,8 +1353,6 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
         submission_lock.unlock();
     };
     if (temporal_plan.stale_submission && !temporal_debug) {
-        // The fallback pass samples the nearest source directly. It does
-        // not need inference, a motion pyramid or an intermediate copy.
         rife_scene_native = select_temporal_current_source(submission) ? curr_native : prev_native;
     } else if (!ffx_kernels_) {
         std::string rife_error;
@@ -771,155 +1367,159 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
             return std::unexpected(make_error(ErrorCode::backend_failure, "RIFE inference could not be encoded: " + rife_error));
         }
     } else {
-        // A failed command buffer may never have initialized its depth and
-        // scene history. Recreate only this stream, retaining device kernels.
-        if (!stream->ffx_of_pipeline || async_reset) {
-            auto ffx_create = FfxOpticalFlowPipeline::create_stream(ffx_kernels_);
-            if (!ffx_create) {
-                return std::unexpected(ffx_create.error());
-            }
-            stream->ffx_of_pipeline = std::move(*ffx_create);
-            stream->ffx_last_timing = {};
-        }
-        // The GPU histogram describes the last submitted current frame.
-        // Replays, seeks and gaps must seed it from this pair's previous
-        // texture, even when dimensions and the Metal format still match.
-        const auto& last = stream->ffx_last_timing;
-        const auto& start = submission.previous.timing;
-        const bool timed = ordered_timing(submission);
-        const bool reset_ffx = submission.reset_history || temporal_plan.force_reset || !timed ||
-            last.clock_domain != start.clock_domain || last.sequence != start.sequence ||
-            last.timestamp_ns != start.timestamp_ns ||
-            !same_texture_descriptor(prev_desc, stream->ffx_last_descriptor) ||
-            !same_color_metadata(submission.previous.color_metadata, stream->ffx_last_color);
-        float dt_sec = 1.0F / 60.0F;
-        if (submission.previous.timing.timestamp_ns != unknown_timestamp_ns &&
-            submission.current.timing.timestamp_ns != unknown_timestamp_ns &&
-            submission.current.timing.timestamp_ns > submission.previous.timing.timestamp_ns) {
-            const double raw_dt = static_cast<double>(
-                static_cast<std::uint64_t>(submission.current.timing.timestamp_ns) -
-                static_cast<std::uint64_t>(submission.previous.timing.timestamp_ns)) * 1e-9;
-            dt_sec = static_cast<float>(std::clamp(raw_dt, 1.0 / 240.0, 1.0 / 10.0));
-        }
-        FfxOpticalFlowPipeline::Options ffx_opts{};
-        ffx_opts.enable_scd = true;
-        ffx_opts.enable_hud_stability = !compose_hud ||
-            (ffx_options_.stabilize_before_automatic_hud &&
-             submission.hud_options.mode == HudMode::automatic_protection && !source_mask);
-        if (auto ffx_res = stream->ffx_of_pipeline->encode_interpolate(
-                cb, prev_native, curr_native, rife_scene_native, dt_sec, reset_ffx, ffx_opts);
-            !ffx_res) {
+        Result<void> ffx_res = tier1_game_inputs
+            ? stream->ffx_of_pipeline->encode_interpolate_with_game_motion(
+                  cb, prev_native, curr_native, *tier1_game_inputs,
+                  rife_scene_native, dt_sec, reset_ffx, ffx_opts)
+            : stream->ffx_of_pipeline->encode_interpolate(
+                  cb, prev_native, curr_native, rife_scene_native,
+                  dt_sec, reset_ffx, ffx_opts, ffx_prev_tag, ffx_curr_tag);
+        if (!ffx_res) {
             stream->ffx_of_pipeline.reset();
             return std::unexpected(ffx_res.error());
         }
-        stream->ffx_last_timing = timed ? submission.current.timing : FrameTiming{};
-        stream->ffx_last_descriptor = curr_desc;
-        stream->ffx_last_color = submission.current.color_metadata;
     }
 
-    if (temporal_plan.enabled && temporal_needs_init) {
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (!blit) { commit_failed(); return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not initialize temporal history state")); }
-        [blit fillBuffer:stream->temporal_history_valid_buffer range:NSMakeRange(0, sizeof(std::uint32_t)) value:0];
-        [blit endEncoding];
-    }
-
-    if (temporal_plan.enabled || compose_hud) {
+    if (use_fused_post) {
+        if (!stream->dummy_r8_texture) {
+            stream->dummy_r8_texture = make_private_texture(device_, MTLPixelFormatR8Unorm, 1, 1);
+        }
+        if (!stream->dummy_cut_buffer) {
+            stream->dummy_cut_buffer = [device_ newBufferWithLength:32 options:MTLResourceStorageModePrivate];
+        }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!enc) { commit_failed(); return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not create postprocess compute encoder")); }
+        if (!enc) { commit_failed(); return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not create fused postprocess encoder")); }
+        const FusedPostprocessParamsGpu fp = make_fused_params();
+        id<MTLTexture> mv_for_post = tier1_game_inputs
+            ? tier1_game_inputs->motion_texture
+            : stream->ffx_of_pipeline->coarse_motion_texture();
+        id<MTLTexture> h_read = history_read_res ? history_read_res->native_texture() : stream->dummy_r8_texture;
+        id<MTLTexture> h_write = history_write_res ? history_write_res->native_texture() : stream->dummy_r8_texture;
+        id<MTLTexture> s_mask = temporal_hud_mask_native ? temporal_hud_mask_native : stream->dummy_r8_texture;
+        id<MTLBuffer> scd_buf = stream->ffx_of_pipeline->scd_output_buffer()
+            ? stream->ffx_of_pipeline->scd_output_buffer() : stream->dummy_cut_buffer;
 
-        if (temporal_plan.enabled) {
-            const std::uint32_t gx = stream->temporal_cut_group_count_x, gy = stream->temporal_cut_group_count_y;
-            const TemporalCutTileParameters tp{gx, prev_desc.width, prev_desc.height, submission.interpolation};
-            [enc setComputePipelineState:temporal_cut_tiles_pipeline_];
-            [enc setTexture:prev_native atIndex:0];
-            [enc setTexture:curr_native atIndex:1];
-            [enc setTexture:rife_scene_native atIndex:2];
-            [enc setBuffer:stream->temporal_cut_tile_buffer offset:0 atIndex:0];
-            [enc setBytes:&tp length:sizeof(tp) atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-
-            const TemporalCutReduceParameters rp{gx * gy, temporal_gpu_reset ? 1U : 0U};
-            [enc setComputePipelineState:temporal_cut_reduce_pipeline_];
-            [enc setBuffer:stream->temporal_cut_tile_buffer offset:0 atIndex:0];
-            [enc setBuffer:stream->temporal_cut_summary_buffer offset:0 atIndex:1];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            const bool recover_motion = ffx_options_.recover_moving_midpoints &&
-                stream->ffx_of_pipeline && !temporal_plan.stale_submission && !source_mask &&
-                submission.interpolation == 0.5f && prev_native != curr_native &&
-                submission.temporal_quality.policy == TemporalQualityPolicy::continuous_source_blend;
-            const TemporalQualityParameters qp{
-                submission.interpolation, temporal_plan.history_time_scale,
-                static_cast<std::uint32_t>(submission.temporal_quality.policy),
-                static_cast<std::uint32_t>(submission.temporal_quality.debug_visualization),
-                temporal_gpu_reset ? 1U : 0U, temporal_plan.force_real_fallback ? 1U : 0U,
-                temporal_plan.advance_history ? 1U : 0U, temporal_plan.reuse_cached_output ? 1U : 0U,
-                select_temporal_current_source(submission) ? 1U : 0U, *prev_srgb ? 1U : 0U,
-                temporal_hud_mask_native ? 1U : 0U, recover_motion ? 1U : 0U};
-            [enc setTexture:prev_native atIndex:0];
-            [enc setTexture:curr_native atIndex:1];
-            [enc setTexture:rife_scene_native atIndex:2];
-            [enc setTexture:stream->temporal_history[stream->temporal_history_index]->native_texture() atIndex:3];
-            [enc setTexture:temporal_scene_native atIndex:4];
-            [enc setTexture:stream->temporal_history[temporal_write_idx]->native_texture() atIndex:5];
-            [enc setTexture:temporal_hud_mask_native atIndex:6];
-            [enc setTexture:recover_motion ? stream->ffx_of_pipeline->fullres_motion_texture() : nil atIndex:7];
-            [enc setBuffer:stream->temporal_cut_summary_buffer offset:0 atIndex:0];
-            [enc setBuffer:stream->temporal_history_valid_buffer offset:0 atIndex:1];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-            dispatch_2d(enc, temporal_quality_pipeline_, output_native.width, output_native.height);
-
-            [enc setComputePipelineState:temporal_history_commit_pipeline_];
-            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            aux_resources.push_back(stream->temporal_history[stream->temporal_history_index]);
-            aux_resources.push_back(stream->temporal_history[temporal_write_idx]);
-        }
-
-        if (compose_hud && submission.hud_options.mode == HudMode::explicit_ui_plane) {
-            const ExplicitUiParameters ep{
-                submission.interpolation, current_ui ? 1U : 0U,
-                static_cast<std::uint32_t>(selected_ui_res->descriptor().alpha_mode), *prev_srgb ? 1U : 0U,
-                *transfer_is_srgb(selected_ui_res->descriptor(),
-                    current_ui ? submission.current.optional_inputs.ui_color_metadata
-                               : submission.previous.optional_inputs.ui_color_metadata) ? 1U : 0U,
-                static_cast<std::uint32_t>(submission.hud_options.debug_visualization)};
-            [enc setTexture:prev_native atIndex:0];
-            [enc setTexture:curr_native atIndex:1];
-            [enc setTexture:prev_ui_native atIndex:2];
-            [enc setTexture:curr_ui_native atIndex:3];
-            [enc setTexture:temporal_scene_native atIndex:4];
-            [enc setTexture:output_native atIndex:5];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-            dispatch_2d(enc, explicit_ui_pipeline_, output_native.width, output_native.height);
-        } else if (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) {
-            const AutomaticHudParameters ap{
-                submission.interpolation, mask_engage, mask_release, current_ui ? 1U : 0U,
-                has_mask_history ? 1U : 0U, static_cast<std::uint32_t>(submission.hud_options.debug_visualization),
-                auto_hud_reset ? 1U : 0U, temporal_plan.enabled ? 1U : 0U,
-                source_mask ? 1U : 0U, stream->ffx_of_pipeline ? 1U : 0U,
-                ffx_options_.recover_moving_midpoints ? 1U : 0U};
-            [enc setTexture:prev_native atIndex:0];
-            [enc setTexture:curr_native atIndex:1];
-            [enc setTexture:history_read_res->native_texture() atIndex:2];
-            [enc setTexture:temporal_scene_native atIndex:3];
-            [enc setTexture:output_native atIndex:4];
-            [enc setTexture:history_write_res->native_texture() atIndex:5];
-            [enc setBuffer:(temporal_plan.enabled ? stream->temporal_cut_summary_buffer : stream->dummy_cut_buffer) offset:0 atIndex:1];
-            [enc setTexture:temporal_hud_mask_native atIndex:6];
-            [enc setBuffer:(stream->ffx_of_pipeline ? stream->ffx_of_pipeline->scd_output_buffer() : stream->dummy_cut_buffer)
-                    offset:0 atIndex:2];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:0];
-            dispatch_2d(enc, automatic_hud_pipeline_, output_native.width, output_native.height);
-        }
+        [enc setComputePipelineState:fused_postprocess_pipeline_];
+        [enc setTexture:prev_native atIndex:0];
+        [enc setTexture:curr_native atIndex:1];
+        [enc setTexture:rife_scene_native atIndex:2];
+        [enc setTexture:h_read atIndex:3];
+        [enc setTexture:(mv_for_post ? mv_for_post : stream->dummy_r8_texture) atIndex:4];
+        [enc setTexture:s_mask atIndex:5];
+        [enc setTexture:output_native atIndex:6];
+        [enc setTexture:h_write atIndex:7];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+        [enc setBuffer:scd_buf offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake((output_native.width + 15u) / 16u,
+                                              (output_native.height + 15u) / 16u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
         [enc endEncoding];
+    } else {
+        if (temporal_plan.enabled && temporal_needs_init) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (!blit) { commit_failed(); return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not initialize temporal history state")); }
+            [blit fillBuffer:stream->temporal_history_valid_buffer range:NSMakeRange(0, sizeof(std::uint32_t)) value:0];
+            [blit endEncoding];
+        }
+
+        if (temporal_plan.enabled || compose_hud) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) { commit_failed(); return std::unexpected(make_error(ErrorCode::backend_failure, "Metal could not create postprocess compute encoder")); }
+
+            if (temporal_plan.enabled) {
+                const std::uint32_t gx = stream->temporal_cut_group_count_x, gy = stream->temporal_cut_group_count_y;
+                const TemporalCutTileParameters tp{gx, prev_desc.width, prev_desc.height, submission.interpolation};
+                [enc setComputePipelineState:temporal_cut_tiles_pipeline_];
+                [enc setTexture:prev_native atIndex:0];
+                [enc setTexture:curr_native atIndex:1];
+                [enc setTexture:rife_scene_native atIndex:2];
+                [enc setBuffer:stream->temporal_cut_tile_buffer offset:0 atIndex:0];
+                [enc setBytes:&tp length:sizeof(tp) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+                const TemporalCutReduceParameters rp{gx * gy, temporal_gpu_reset ? 1U : 0U};
+                [enc setComputePipelineState:temporal_cut_reduce_pipeline_];
+                [enc setBuffer:stream->temporal_cut_tile_buffer offset:0 atIndex:0];
+                [enc setBuffer:stream->temporal_cut_summary_buffer offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                const bool recover_motion = ffx_options_.recover_moving_midpoints &&
+                    stream->ffx_of_pipeline && !temporal_plan.stale_submission && !source_mask &&
+                    submission.interpolation == 0.5f && prev_native != curr_native &&
+                    submission.temporal_quality.policy == TemporalQualityPolicy::continuous_source_blend;
+                const TemporalQualityParameters qp{
+                    submission.interpolation, temporal_plan.history_time_scale,
+                    static_cast<std::uint32_t>(submission.temporal_quality.policy),
+                    static_cast<std::uint32_t>(submission.temporal_quality.debug_visualization),
+                    temporal_gpu_reset ? 1U : 0U, temporal_plan.force_real_fallback ? 1U : 0U,
+                    temporal_plan.advance_history ? 1U : 0U, temporal_plan.reuse_cached_output ? 1U : 0U,
+                    select_temporal_current_source(submission) ? 1U : 0U, *prev_srgb ? 1U : 0U,
+                    temporal_hud_mask_native ? 1U : 0U, recover_motion ? 1U : 0U};
+                [enc setTexture:prev_native atIndex:0];
+                [enc setTexture:curr_native atIndex:1];
+                [enc setTexture:rife_scene_native atIndex:2];
+                [enc setTexture:stream->temporal_history[stream->temporal_history_index]->native_texture() atIndex:3];
+                [enc setTexture:temporal_scene_native atIndex:4];
+                [enc setTexture:stream->temporal_history[temporal_write_idx]->native_texture() atIndex:5];
+                [enc setTexture:temporal_hud_mask_native atIndex:6];
+                [enc setTexture:recover_motion ? stream->ffx_of_pipeline->fullres_motion_texture() : nil atIndex:7];
+                [enc setBuffer:stream->temporal_cut_summary_buffer offset:0 atIndex:0];
+                [enc setBuffer:stream->temporal_history_valid_buffer offset:0 atIndex:1];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:2];
+                dispatch_2d(enc, temporal_quality_pipeline_, output_native.width, output_native.height);
+
+                [enc setComputePipelineState:temporal_history_commit_pipeline_];
+                [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                aux_resources.push_back(stream->temporal_history[stream->temporal_history_index]);
+                aux_resources.push_back(stream->temporal_history[temporal_write_idx]);
+            }
+
+            if (compose_hud && submission.hud_options.mode == HudMode::explicit_ui_plane) {
+                const ExplicitUiParameters ep{
+                    submission.interpolation, current_ui ? 1U : 0U,
+                    static_cast<std::uint32_t>(selected_ui_res->descriptor().alpha_mode), *prev_srgb ? 1U : 0U,
+                    *transfer_is_srgb(selected_ui_res->descriptor(),
+                        current_ui ? submission.current.optional_inputs.ui_color_metadata
+                                   : submission.previous.optional_inputs.ui_color_metadata) ? 1U : 0U,
+                    static_cast<std::uint32_t>(submission.hud_options.debug_visualization)};
+                [enc setTexture:prev_native atIndex:0];
+                [enc setTexture:curr_native atIndex:1];
+                [enc setTexture:prev_ui_native atIndex:2];
+                [enc setTexture:curr_ui_native atIndex:3];
+                [enc setTexture:temporal_scene_native atIndex:4];
+                [enc setTexture:output_native atIndex:5];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                dispatch_2d(enc, explicit_ui_pipeline_, output_native.width, output_native.height);
+            } else if (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) {
+                const AutomaticHudParameters ap{
+                    submission.interpolation, mask_engage, mask_release, current_ui ? 1U : 0U,
+                    has_mask_history ? 1U : 0U, static_cast<std::uint32_t>(submission.hud_options.debug_visualization),
+                    auto_hud_reset ? 1U : 0U, temporal_plan.enabled ? 1U : 0U,
+                    source_mask ? 1U : 0U, stream->ffx_of_pipeline ? 1U : 0U,
+                    ffx_options_.recover_moving_midpoints ? 1U : 0U};
+                [enc setTexture:prev_native atIndex:0];
+                [enc setTexture:curr_native atIndex:1];
+                [enc setTexture:history_read_res->native_texture() atIndex:2];
+                [enc setTexture:temporal_scene_native atIndex:3];
+                [enc setTexture:output_native atIndex:4];
+                [enc setTexture:history_write_res->native_texture() atIndex:5];
+                [enc setBuffer:(temporal_plan.enabled ? stream->temporal_cut_summary_buffer : stream->dummy_cut_buffer) offset:0 atIndex:1];
+                [enc setTexture:temporal_hud_mask_native atIndex:6];
+                [enc setBuffer:(stream->ffx_of_pipeline ? stream->ffx_of_pipeline->scd_output_buffer() : stream->dummy_cut_buffer)
+                        offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:0];
+                dispatch_2d(enc, automatic_hud_pipeline_, output_native.width, output_native.height);
+            }
+            [enc endEncoding];
+        }
     }
 
     if (ffx_options_.encode_output && !temporal_plan.stale_submission) {
         ffx_options_.encode_output(cb, output_native);
     }
     const std::uint64_t event_value = next_event_value_++;
+    if (acquired_out.slot) acquired_out.slot->signaled_value = event_value;
     [cb encodeSignalEvent:completion_event_ value:event_value];
     const auto keep_rife = retained_rife;
     const std::weak_ptr<MetalBackendStreamState> weak_stream = stream;
@@ -932,35 +1532,7 @@ Result<GeneratedFrame> MetalBackend::submit(const FrameSubmission& submission) {
     [cb commit];
     submission_lock.unlock();
 
-    if (async_reset && !temporal_plan.stale_submission) {
-        stream->temporal_handled_reset_epoch = seen_reset_epoch;
-    }
-    if (temporal_plan.enabled) stream->temporal_history_initialized = true;
-    stream->temporal_controller.commit(submission, prev_desc, temporal_plan);
-    if (temporal_plan.enabled && temporal_plan.advance_history) stream->temporal_history_index = temporal_write_idx;
-    stream->last_hud_mode = compose_hud ? submission.hud_options.mode : HudMode::no_hud_knowledge;
-    if (compose_hud && submission.hud_options.mode == HudMode::automatic_protection) {
-        if (advance_mask_history) {
-            hud.history_index = history_write_idx;
-            // A supplied mask bypasses inference. Do not prime the next
-            // pair with a zero-confidence history or learn authored colors.
-            hud.history_valid = !source_mask;
-            hud.pair_has_prior_history = has_mask_history;
-            hud.pair_clock_domain = submission.current.timing.clock_domain;
-            hud.pair_prev_seq = submission.previous.timing.sequence;
-            hud.pair_curr_seq = submission.current.timing.sequence;
-            hud.pair_prev_ts_ns = submission.previous.timing.timestamp_ns;
-            hud.pair_curr_ts_ns = submission.current.timing.timestamp_ns;
-            hud.pair_descriptor = prev_desc;
-            hud.pair_prev_color = submission.previous.color_metadata;
-            hud.pair_curr_color = submission.current.color_metadata;
-            hud.pair_engagement_alpha = mask_engage;
-            hud.pair_release_alpha = mask_release;
-        }
-    } else {
-        hud.history_valid = false;
-        hud.pair_has_prior_history = false;
-    }
+    commit_stream_cpu_state();
     history_lock.unlock();
 
     auto completion = std::make_shared<MetalCompletion>(first_cb, cb, completion_event_, event_value, device_id_,
@@ -1035,6 +1607,9 @@ Result<Device> Device::create_impl(id<MTLDevice> native_device, const FfxOptions
     auto post_lib = compile_lib(detail::kPostprocessMetalShaderSource, "Metal postprocess shaders failed to compile: ");
     if (!post_lib) return std::unexpected(post_lib.error());
 
+    auto fused_lib = compile_lib(detail::kFusedPostprocessMetalShaderSource, "Metal fused postprocess shader failed to compile: ");
+    if (!fused_lib) return std::unexpected(fused_lib.error());
+
     constexpr std::array<const char*, 6> kKernelNames{
         "framegen_explicit_ui", "framegen_automatic_hud", "framegen_temporal_cut_tiles",
         "framegen_temporal_cut_reduce", "framegen_temporal_quality", "framegen_temporal_history_commit"};
@@ -1046,6 +1621,14 @@ Result<Device> Device::create_impl(id<MTLDevice> native_device, const FfxOptions
         psos[i] = [native_device newComputePipelineStateWithFunction:fn error:&err];
         if (!psos[i]) return std::unexpected(make_error(ErrorCode::backend_failure, error_message(err, "Metal pipeline creation failed")));
     }
+    id<MTLComputePipelineState> fused_pso = nil;
+    {
+        NSError* err = nil;
+        id<MTLFunction> fn = [*fused_lib newFunctionWithName:@"fg_fused_postprocess"];
+        if (!fn) return std::unexpected(make_error(ErrorCode::backend_failure, "Metal function not found: fg_fused_postprocess"));
+        fused_pso = [native_device newComputePipelineStateWithFunction:fn error:&err];
+        if (!fused_pso) return std::unexpected(make_error(ErrorCode::backend_failure, error_message(err, "Fused postprocess pipeline creation failed")));
+    }
 
     id<MTLSharedEvent> event = [native_device newSharedEvent];
     if (!event) return std::unexpected(make_error(ErrorCode::allocation_failure, "Metal could not create a shared completion event"));
@@ -1056,7 +1639,7 @@ Result<Device> Device::create_impl(id<MTLDevice> native_device, const FfxOptions
     state->native_device = native_device;
     state->device_id = *dev_id;
     state->backend = std::make_shared<detail::MetalBackend>(
-        native_device, queue, psos[0], psos[1], psos[2], psos[3], psos[4], psos[5],
+        native_device, queue, psos[0], psos[1], psos[2], psos[3], psos[4], psos[5], fused_pso,
         event, std::move(model), *model_mode, std::move(kernels), *dev_id, options ? *options : FfxOptions{});
     return Device(std::move(state));
 }

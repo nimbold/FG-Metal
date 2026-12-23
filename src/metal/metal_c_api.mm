@@ -68,12 +68,17 @@ public:
         result.struct_version = FRAMEGEN_ABI_VERSION;
         std::strncpy(result.backend_id, kBackendId, sizeof(result.backend_id) - 1);
         result.backend_type = FRAMEGEN_GPU_BACKEND_METAL;
+        const bool ffx_active = detail::ffx_metalfx_active();
         result.available = detail::rife_runtime_available() ? 1U : 0U;
         result.supported_capabilities = FRAMEGEN_CAP_COLOR_ONLY | FRAMEGEN_CAP_UI_PLANE |
             FRAMEGEN_CAP_AUTOMATIC_HUD_PROTECTION | FRAMEGEN_CAP_HUD_DEBUG_VISUALIZATION |
             FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER | FRAMEGEN_CAP_ARBITRARY_INTERPOLATION_TIME;
+        if (ffx_active) {
+            result.supported_capabilities |= FRAMEGEN_CAP_MOTION_VECTORS | FRAMEGEN_CAP_DEPTH |
+                FRAMEGEN_CAP_JITTER | FRAMEGEN_CAP_CAMERA_MATRICES | FRAMEGEN_CAP_HDR;
+        }
         result.required_capabilities = FRAMEGEN_CAP_COLOR_ONLY;
-        result.supported_pixel_formats = detail::ffx_metalfx_active()
+        result.supported_pixel_formats = ffx_active
             ? (FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA8_UNORM) |
                FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_BGRA8_UNORM) |
                FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA16_FLOAT))

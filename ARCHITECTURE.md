@@ -9,20 +9,26 @@ The core has no dependency on Highball, Wine, D3DMetal, DXMT, or DXVK. Integrati
 ## Layering
 
 ```text
-Renderer / test application
+Renderer / Windows Game Wrapper (Highball, CrossOver, Whisky, Sikarugir)
         │
-        ├── renderer adapter (future: D3DMetal, DXMT, DXVK)
-        │       │ imports or wraps renderer-owned GPU textures
-        ▼
-include/framegen  ── public, opaque GPU-resource API
+        ├── integrations/highball/   ── declarative bundle manifest + portable launcher
+        ├── adapters/metal-inject/   ── universal Metal 3 & Metal 4 dylib interposer + IPC (`fgmetal-ctl`)
+        ├── adapters/d3dmetal/       ── Tier 1 UpscalerBridge (chained MTL[4]FXTemporalScaler -> FrameInterpolator)
+        ├── adapters/wine-reflex/    ── POSIX shared-memory Reflex / LatencyFleX C ABI shim (`/fgmetal_rfx_<pid>`)
+        ├── adapters/dxmt/           ── clean Apache-2.0 C-ABI adapter for DXMT (`libfgmetal_dxmt_adapter.dylib`)
+        └── adapters/dxvk/           ── SwapchainAbLedger ownership & release-ledger state machine
+                │ imports or wraps renderer-owned GPU textures (zero CPU readback)
+                ▼
+include/framegen  ── public, opaque GPU-resource API + LowLatencyController
         │
 src/core          ── validation, submission contract, lifecycle
-        ├── src/pacing      ── timing and presentation policy
-        ├── src/quality     ── quality policy and future controls
-        ├── src/diagnostics ── metadata and performance diagnostics
+        ├── src/pacing      ── PresentationScheduler, VrrFramePacer, LowLatencyController (queue drain)
+        ├── src/quality     ── temporal quality & HUD protection policy
+        ├── src/diagnostics ── metadata and hardware GPU timing diagnostics
         └── backend contract
-                ├── src/metal       ── Metal resource and execution path
-                └── backends/*      ── separately evaluated algorithms/runtime adapters
+                └── src/metal       ── Metal 4 / Metal 3 FFX Optical Flow (1/8-res MV + ZSAD) +
+                                       MTL4FXFrameInterpolator + fused tile-cached postprocess +
+                                       4-slot MTLHeap OutputTexturePool + optional RIFE backend
 ```
 
 The core deals in opaque GPU resource references and explicit metadata such as dimensions, format, usage, frame timing, and synchronization state. Metal types and Apple framework imports belong in the Metal layer or a Metal-specific API header. This keeps the general contract independent of renderer and operating-system integration details while allowing the macOS path to process `MTLTexture` resources directly.
@@ -57,25 +63,30 @@ Automatic protection accepts already-composited frames. A GPU pass estimates a c
 
 Automatic protection is a conservative heuristic for screen-space UI, not a general motion estimator. A protected sample from a composited frame contains any scene color beneath translucent UI, so automatic mode can freeze or ghost that background. Stationary scene text, thin geometry, fences, and foliage can be mistaken for HUD; fast-moving, scrolling, flashing, or fading UI can be delayed, stepped, or missed; camera jitter, exposure changes, reflections, and temporal antialiasing can reduce confidence. Current synthetic midpoint tests lower HUD pixel-error, residual, and flicker p95 under automatic-current, but all-image and several scene/text/UI ROIs regress. The mask stability check reports a 37.3% lower transition MAE; at confidence 0.5, HUD-ROI proxy recall is 0.3119 and stabilized coverage increases over the sequence. These are synthetic measurements and the authored HUD ROI is not a confidence ground truth. See [HUD preservation results](docs/HUD_PRESERVATION.md) for A/B/nearest values, proxy limits, and known failure cases. These tests establish behavior against the placeholder backend only.
 
-The Metal `Device` owns the Metal command queue and backend. Its `wrap_texture` method accepts renderer-supplied color-space and alpha metadata; wrapping does not synchronize producer writes. `EventPoint` wraps an `MTLSharedEvent` and value for producer dependencies; `event_point()` extracts the output event/value so a consumer queue can wait before sampling the generated texture. The core forwards generic GPU sync points and never blocks on them. CPU `wait()` remains an explicit C++ test/tool convenience and is not used by the C ticket-poll path. The standalone Metal host uses `CAMetalDisplayLink`, `CAMetalLayer`, `MTLCommandQueue`, and `MTLSharedEvent`; Metal 4 command queues remain a future evaluation item.
+The Metal `Device` owns the Metal 3 and Metal 4 command queues (`MTLCommandQueue`, `MTL4CommandQueue` with a 4-slot `MTL4CommandAllocator` ring and `MTLResidencySet`), a 4-slot private `MTLHeap` `OutputTexturePool` (zero steady-state per-frame texture allocations), and the active backend (`FFX_METALFX` by default on supported Apple Silicon Macs, with `RIFE` opt-in via `FRAMEGEN_METAL_BACKEND=RIFE`). On the `FFX_METALFX` path:
 
-## Synchronization and pacing
+- **Tier 1 (Engine Motion Vectors & Chained Upscaling):** When a host or upscaler proxy (`adapters/d3dmetal/upscaler_bridge.hpp`) supplies engine motion vectors, depth, jitter, camera matrices, and/or separate UI planes, `FG-Metal` bypasses optical flow and routes directly into `MTL4FXFrameInterpolator` (and chains `MTL4FXTemporalScaler` → `MTL4FXFrameInterpolator` in a single Metal 4 command buffer when `render_width < output_width`).
+- **Tier 2 (Universal Optical Flow + Fused Postprocess):** When only swapchain color frames are available, `FfxOpticalFlowPipeline` executes MIT FidelityFX Optical Flow v5 (with temporal luma-pyramid caching and optional illumination-invariant ZSAD matching) + GPU Scene Change Detection (SCD), passes native `1/8`-resolution coarse motion vectors and depth directly into `MTL4FXFrameInterpolator` (`motionVectorScale = +(inputDim / outputDim)`), and finishes in a single tile-cached `half4` compute pass (`fg_fused_postprocess`) combining separable HUD stability, automatic temporal HUD protection, SCD fallback, and coarse-MV midpoint recovery.
 
-Frame generation is on the critical rendering/presentation path, so submissions must avoid unnecessary CPU waits and queue round trips. Integrations should be able to express producer completion and consumer dependencies with GPU-native synchronization. A blocking CPU completion wait can remain a convenience for tests and tools, but cannot be the only way for a renderer to sequence generated output. The library must document which component owns command queues/buffers and where synchronization is inserted. Pacing policy is isolated under `src/pacing/` and cannot assume a particular renderer's swapchain or presentation hooks. `PresentationScheduler` is a thread-safe policy state machine: source submissions only update bounded metadata and return at most one generation request; callers run backend submission on their own worker. The scheduler never calls the backend while holding its lock and retains no FIFO of work. It allows at most one active or ready generated output, applies per-output readiness and presentation deadlines, and falls back to a real source when a generated result is late or unavailable.
+Its `wrap_texture` method accepts renderer-supplied color-space and alpha metadata (including `BGRA8`/`RGBA8`/`RGB10A2`/`RGBA16F` color and `RG16F`/`RG32F`/`R32F`/`D32F` motion/depth formats); wrapping does not synchronize producer writes. `EventPoint` wraps an `MTLSharedEvent` and value for producer dependencies; `event_point()` extracts the output event/value so a consumer queue can wait before sampling the generated texture. The core forwards generic GPU sync points and never blocks on them.
 
-The initial interpolation schedule is 2x: one configurable interior sample per source pair, with 0.5 as the initial midpoint. QUALITY uses a longer source-to-presentation delay to give interpolation more completion headroom; BALANCED uses a shorter delay and a more conservative readiness cutoff. Neither policy predicts or extrapolates frames. The added delay is explicit and measured from source/sample time to actual presentation; zero added latency is not claimed. Repeated deadline misses disable generation for a bounded cooldown, then permit a recovery probe. A slow job may remain in flight, but it prevents further submissions instead of creating a backlog.
+## Synchronization, pacing, and low-latency queue drain
 
-The host translates `CAMetalDisplayLink.Update.targetTimestamp` into a render/present-call deadline and `targetPresentationTimestamp` into the desired visible time. These are distinct values. Framegen's `presentation_deadline_ns` remains a later presentation expiry; it must not be set to the earlier display-link render deadline. Source, sample, scheduler, and presentation timestamps must first be translated into one nonzero monotonic clock domain and epoch. `MTLDrawable.presentedTime` from `addPresentedHandler` provides actual visible-time feedback, and zero means the drawable was dropped. The test host exercises deterministic 30→60, 40→80, and 60→120 schedules with stable, jittery, long-source-frame, slow-backend, display-mode-change, and late-submit-callback input. This validates policy behavior, not physical display cadence or in-game performance.
+Frame generation is on the critical rendering/presentation path, so submissions must avoid unnecessary CPU waits and queue round trips. Integrations express producer completion and consumer dependencies with GPU-native `MTLSharedEvent` synchronization. Pacing and latency control live under `src/pacing/`:
 
-Metal 4 and modern QuartzCore presentation/synchronization facilities are preferred when supported by the active SDK and device. The host uses `CAMetalDisplayLink` (macOS 14+) and shared-event synchronization; it does not yet use Metal 4 command queues. Avoid old-SDK compatibility scaffolding unless it is effectively free. Specific APIs are chosen after checking the installed SDK/toolchain; no older API requirement is implied by this architecture.
+- **`LowLatencyController` (`include/framegen/low_latency.hpp`):** Adaptive render-queue draining controller inspired by Apache-2.0 LatencyFleX and MIT Anti-Lag 2. Tracks per-frame CPU submission, hardware GPU start/end (`GPUStartTime`/`GPUEndTime`), MetalFX FG GPU time, and display presentation timestamps to sleep just-in-time before frame start—keeping CPU→GPU render queue depth `<= 1` and automatically computing FG-aware VRR/ProMotion source caps so `source_fps * multiplier` stays inside the display refresh budget without vsync queue buildup. Supports cooperative game markers via `/fgmetal_rfx_<pid>` POSIX shared memory (`adapters/wine-reflex/`).
+- **`PresentationScheduler` (`include/framegen/pacing.hpp`):** Thread-safe policy state machine supporting `LatencyPolicy::ultra_low_latency`, `balanced`, and `quality`. Allows at most one active or ready generated output, enforces presentation deadlines, and falls back to real source frames on deadline misses.
+- **`VrrFramePacer` (`include/framegen/vrr_pacer.hpp`):** Display-adaptive pacing helper for ProMotion / VRR macOS displays.
 
 ## Adapter boundaries
 
-- `adapters/test-metal/` is a standalone validation host, not part of the reusable core.
-- `adapters/d3dmetal/`, `adapters/dxmt/`, and `adapters/dxvk/` are reserved for future renderer adapters. They are not implemented in the bootstrap step.
-- D3D12 and Vulkan enum values in the draft C ABI are reserved. They are unavailable until API-specific resource layout and queue-ownership import descriptors are implemented.
-- Future D3DMetal work must use documented/public Metal, QuartzCore, Wine, GPTK, or renderer integration mechanisms. Do not reverse engineer D3DMetal.
-- Adapters translate renderer resource handles, timing, and synchronization to the library contract. They do not move core algorithms into renderer-specific modules.
+- `adapters/metal-inject/` builds `libfgmetal_inject.dylib` (universal `arm64` + `x86_64`) and `fgmetal-ctl`. Hooks `CAMetalLayer`, `CAMetalDrawable`, Metal 3 `MTLCommandBuffer`, and Metal 4 `MTL4CommandQueue::signalDrawable:` with zero CPU `dispatch_semaphore_wait` on frame generation or presentation, local `@autoreleasepool` drawable hygiene, fail-open safety, live UNIX-socket IPC, optional GPU-only status pill, and `Shift+F10`/`Shift+F11` hotkeys.
+- `adapters/d3dmetal/` implements `UpscalerBridge` (`libframegen_d3dmetal_upscaler`) for Tier 1 chained `MTL[4]FXTemporalScaler` → `MTL[4]FXFrameInterpolator`, Tier 1 native-res game motion, and automatic Tier 2 optical-flow fallback.
+- `adapters/wine-reflex/` implements `libfgmetal_reflex.dylib`, a clean C11 POSIX shared-memory Reflex / LatencyFleX bridge for MIT Wine shims (`fakenvapi`, `dxvk-nvapi`, `MetalStream`).
+- `adapters/dxmt/` implements `libfgmetal_dxmt_adapter.dylib`, a clean Apache-2.0 C-ABI adapter boundary for DXMT (avoiding LGPL source coupling and `CAMetalDisplayLink` stalls).
+- `adapters/dxvk/` provides `SwapchainAbLedger` for bounded A/B ownership and release-ledger tracking.
+- `adapters/test-metal/` is a standalone macOS validation preview host.
+- `integrations/highball/` provides a declarative `highball-manifest.json` and portable `fgmetal-launch.sh` wrapper (zero GPL coupling).
 - No adapter may introduce screen capture as the live input path.
 
 ## Initial repository map

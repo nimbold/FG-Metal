@@ -117,6 +117,7 @@ observer.*.log
 /INTERNAL-ALPHA-RUNBOOK.md
 /R1[7-9][0-9]-*.md
 /R2[0-9][0-9]-*.md
+/docs/reports/legacy-rounds/
 /experiments/metalfx_frame_interpolator_R93/r1[0-9][0-9]-evidence/
 /experiments/metalfx_frame_interpolator_R93/r2[0-9][0-9]-evidence/
 /experiments/metalfx_frame_interpolator_R93/r201-evidence/backups/

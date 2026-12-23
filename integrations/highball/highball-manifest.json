@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "name": "FG-Metal",
+  "id": "org.framegen.fgmetal",
+  "version": "0.2.0",
+  "license": "Apache-2.0",
+  "description": "Universal Apple Silicon Metal 3 & Metal 4 frame generation (MetalFX) and Reflex-equivalent low-latency queue-drain runtime for Windows games.",
+  "compatibility": {
+    "min_macos": "26.0",
+    "recommended_macos": "27.0",
+    "architectures": ["arm64", "x86_64"],
+    "renderers": ["D3DMetal (Metal 3 & Metal 4)", "DXMT", "DXVK/MoltenVK"]
+  },
+  "artifacts": {
+    "interposer_dylib": "libfgmetal_inject.dylib",
+    "control_cli": "fgmetal-ctl",
+    "wine_reflex_bridge": "libfgmetal_reflex.dylib",
+    "dxmt_c_adapter": "libfgmetal_dxmt_adapter.dylib"
+  },
+  "injection": {
+    "mechanism": "DYLD_INSERT_LIBRARIES",
+    "auto_skips_wine_helpers": true,
+    "ipc_socket_pattern": "/tmp/fgmetal-ctl.<pid>.sock",
+    "reflex_shm_pattern": "/fgmetal_rfx_<pid>"
+  },
+  "environment": {
+    "FGMETAL_ENABLE": {
+      "type": "bool",
+      "default": "1",
+      "description": "Enable or disable 2x GPU frame interpolation."
+    },
+    "FGMETAL_METAL4": {
+      "type": "bool",
+      "default": "1",
+      "description": "Prefer native Metal 4 (MTL4CommandQueue + MTL4FXFrameInterpolator + MTLResidencySet)."
+    },
+    "FGMETAL_LOW_LATENCY": {
+      "type": "enum",
+      "values": ["off", "on", "boost"],
+      "default": "on",
+      "description": "Adaptive render-queue drain (Reflex/LatencyFleX-equivalent input lag reduction)."
+    },
+    "FGMETAL_HUD_MODE": {
+      "type": "enum",
+      "values": ["auto", "off"],
+      "default": "auto",
+      "description": "Single-pass fused automatic HUD & text stability protection."
+    },
+    "FGMETAL_HUD_OVERLAY": {
+      "type": "bool",
+      "default": "0",
+      "description": "Show minimal GPU-only top-left status & 2x cadence pill."
+    },
+    "FGMETAL_ZSAD": {
+      "type": "bool",
+      "default": "0",
+      "description": "Enable illumination-invariant zero-mean SAD optical flow matching."
+    },
+    "FGMETAL_FPS_CAP": {
+      "type": "number",
+      "default": "0",
+      "description": "Explicit source FPS cap (0 = automatic VRR/ProMotion FG-aware cap)."
+    },
+    "FGMETAL_CONTENT_RECT": {
+      "type": "string",
+      "default": "",
+      "description": "Optional x,y,width,height crop to exclude ultrawide/letterbox bars natively on macOS 27+."
+    },
+    "FGMETAL_TARGET_PROCESS": {
+      "type": "string",
+      "default": "",
+      "description": "Optional process name substring filter."
+    }
+  },
+  "ipc_commands": [
+    "STATUS",
+    "STATS",
+    "ON",
+    "OFF",
+    "TOGGLE",
+    "LOW_LATENCY <off|on|boost>",
+    "OVERLAY <on|off>",
+    "ZSAD <on|off>",
+    "HUD_PROTECT <on|off>",
+    "FPS_CAP <hz>"
+  ],
+  "hotkeys": {
+    "toggle_fg": "Shift+F10",
+    "toggle_overlay": "Shift+F11"
+  }
+}

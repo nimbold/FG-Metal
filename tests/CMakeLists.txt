@@ -38,6 +38,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
 endif()
 add_test(NAME framegen-vrr-pacer-tests COMMAND framegen-vrr-pacer-tests)
 
+add_executable(framegen-low-latency-tests
+    low_latency_tests.cpp
+)
+target_link_libraries(framegen-low-latency-tests PRIVATE framegen::core)
+target_compile_features(framegen-low-latency-tests PRIVATE cxx_std_23)
+if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+    target_compile_options(framegen-low-latency-tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME framegen-low-latency-tests COMMAND framegen-low-latency-tests)
+
 add_executable(framegen-dxvk-ab-ledger-tests
     dxvk_ab_ledger_tests.cpp
 )
@@ -117,7 +127,7 @@ if(TARGET framegen::metal)
     add_test(NAME framegen-metal-c-api-tests COMMAND framegen-metal-c-api-tests)
     set_tests_properties(framegen-metal-c-api-tests PROPERTIES
         SKIP_RETURN_CODE 77
-        ENVIRONMENT "FRAMEGEN_MODEL_WEIGHTS=${PROJECT_SOURCE_DIR}/models/local/rife-v4.26/rife-v4.26.fgweights"
+        ENVIRONMENT "FRAMEGEN_METAL_BACKEND=RIFE;FRAMEGEN_MODEL_WEIGHTS=${PROJECT_SOURCE_DIR}/models/local/rife-v4.26/rife-v4.26.fgweights"
     )
 
     add_executable(framegen-metal-of-tests
@@ -138,6 +148,27 @@ if(TARGET framegen::metal)
     )
     add_test(NAME framegen-metal-of-tests COMMAND framegen-metal-of-tests)
     set_tests_properties(framegen-metal-of-tests PROPERTIES
+        SKIP_RETURN_CODE 77
+    )
+
+    add_executable(framegen-metal4-tests
+        metal4_pipeline_tests.mm
+    )
+    target_link_libraries(framegen-metal4-tests PRIVATE framegen::metal)
+    target_include_directories(framegen-metal4-tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/metal
+    )
+    target_compile_features(framegen-metal4-tests PRIVATE cxx_std_23)
+    target_compile_options(framegen-metal4-tests PRIVATE
+        -fobjc-arc -Wall -Wextra -Wpedantic
+    )
+    set_target_properties(framegen-metal4-tests PROPERTIES
+        OBJCXX_STANDARD 23
+        OBJCXX_STANDARD_REQUIRED YES
+        OBJCXX_EXTENSIONS NO
+    )
+    add_test(NAME framegen-metal4-tests COMMAND framegen-metal4-tests)
+    set_tests_properties(framegen-metal4-tests PROPERTIES
         SKIP_RETURN_CODE 77
     )
 endif()

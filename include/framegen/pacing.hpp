@@ -15,6 +15,7 @@ namespace framegen::pacing {
 enum class LatencyPolicy : std::uint8_t {
     quality,
     balanced,
+    ultra_low_latency,
 };
 
 struct SourceFrameStamp {

@@ -2,7 +2,16 @@
 
 This roadmap is ordered by prerequisites. Dates and performance targets are intentionally omitted until there is a measured baseline. Completion of a phase does not authorize starting a later phase automatically.
 
-## Current status — 2026-12-08
+## Current status — 2026-12-23
+
+- **Metal 4 Pipeline Overhaul, Low-Latency Engine, Universal Metal 3/4 Interposer & Tier 1 Adapters (2026-12-23):**
+  - **Phase 1 (Metal 4 & GPU Pipeline):** Switched SDK default backend to `FFX_METALFX` on supported Apple Silicon Macs (`RIFE` remains opt-in via `FRAMEGEN_METAL_BACKEND=RIFE`). Implemented native Metal 4 execution (`MTL4CommandQueue`, 4-slot `MTL4CommandAllocator` ring, `MTL4FXFrameInterpolator`, `MTLResidencySet`), 4-slot private `MTLHeap` `OutputTexturePool`, native `1/8`-res coarse MV/depth input (`-23%` MetalFX time, bit-identical output), temporal luma-pyramid caching (`50%` pyramid savings), optional illumination-invariant ZSAD optical flow, macOS 27 `contentRect`/camera/UI/chained-scaler properties, and single-pass tile-cached `fg_fused_postprocess`. Measured `1472×960` full GPU pipeline p50 dropped to **`5.781 ms`** on Apple M3 (vs. `7.06–7.12 ms` baseline).
+  - **Phase 2 (Low-Latency Queue-Drain Engine):** Implemented `LowLatencyController` (`include/framegen/low_latency.hpp`, `src/pacing/low_latency_controller.cpp`) and `LatencyPolicy::ultra_low_latency` in `PresentationScheduler`. Simulated 3-frame GPU backlog drained from `75.0 ms` p50 (`48.5 ms` queue wait) down to `21.0 ms` (`0.0 ms` queue wait, **-72%** latency) with FG-aware VRR headroom caps.
+  - **Phase 3 (Universal Metal 3 + Metal 4 Interposer):** Built universal (`arm64;x86_64`) `libfgmetal_inject.dylib` and `fgmetal-ctl` under `adapters/metal-inject/` supporting `CAMetalLayer`, `CAMetalDrawable`, Metal 3 `MTLCommandBuffer`, and Metal 4 `MTL4CommandQueue::signalDrawable:` with zero CPU waits, fail-open safety, per-game JSON profiles, UNIX-socket IPC, GPU status pill, and `Shift+F10`/`Shift+F11` hotkeys. Verified end-to-end across synthetic Metal 3 and Metal 4 hosts with mid-stream resize and live IPC toggles (`0` fail-open frames).
+  - **Phase 4 (Tier 1 Upscaler, Wine Reflex & DXMT Adapters):** Implemented `UpscalerBridge` (`adapters/d3dmetal/`, chaining `MTL4FXTemporalScaler` → `MTL4FXFrameInterpolator` with native-res MV and Tier 2 fallback), `libfgmetal_reflex.dylib` (`adapters/wine-reflex/`, POSIX shared-memory Reflex/LatencyFleX bridge), and `libfgmetal_dxmt_adapter.dylib` (`adapters/dxmt/`, clean Apache-2.0 C-ABI adapter).
+  - **Phase 5 (Highball Packaging & Cleanup):** Added `integrations/highball/` (`highball-manifest.json`, portable `fgmetal-launch.sh`, integration guide), moved 103 historical `R*.md` round reports to `docs/reports/legacy-rounds/`, and verified universal `arm64;x86_64`, default Release, portable non-Metal, and `r217-live` builds.
+
+## Historical baseline — 2026-12-08
 
 Framegen remains an experimental C++23/Metal library with a draft C ABI and **no supported adapter for an unmodified general game**. The Metal preview host, synthetic RIFE evaluation tools, and the new `FFX_METALFX` Metal backend work, and remain strictly separate from the supervised internal-alpha MetalFX runtime (`R189`).
 
