@@ -15,3 +15,7 @@ experiments/dxvk_macos_step11d3a/STEP11D3_A0_REPORT.md -whitespace
 experiments/dxvk_macos_step11d3a/moltenvk-instrumentation-a0.patch -whitespace
 experiments/dxvk_macos_step11d3a/moltenvk-instrumentation.patch -whitespace
 experiments/storage/build-manifests/**/*.patch -whitespace
+
+# Preserve the converter source hashes and the binary fixture rasters on Windows.
+tools/rife/*.py text eol=lf
+tests/fixtures/rife-v4.26/*.ppm -text

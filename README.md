@@ -7,7 +7,7 @@
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1_to_M4+-000000?style=flat-square&logo=apple&logoColor=white)](https://support.apple.com/en-us/116943)
 [![macOS](https://img.shields.io/badge/macOS-26%2B_%7C_Metal_4-0071E3?style=flat-square&logo=apple&logoColor=white)](ARCHITECTURE.md)
 [![Universal](https://img.shields.io/badge/Universal-arm64_%2B_x86__64-2EA043?style=flat-square)](integrations/highball/README.md)
-[![Verified](https://img.shields.io/badge/Local_Tests-16_CTest_%2B_67_Python-2EA043?style=flat-square)](docs/VERIFICATION.md)
+[![Verified](https://img.shields.io/badge/Local_Tests-16_CTest_%2B_69_Python-2EA043?style=flat-square)](docs/DEPENDENCIES.md#local-evidence)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](LICENSE)
 
 [Why FG-Metal](#-why-fg-metal) · [Performance](#-performance--latency) · [Quick Start](#-quick-start) · [Controls](#-in-game-controls) · [Compatibility](#-compatibility) · [How It Works](#-how-it-works) · [FAQ](#-faq) · [Developers](#-for-developers)
@@ -28,7 +28,7 @@ FG-Metal makes Windows games running on Mac feel smoother and more responsive us
 
 > [!NOTE]
 > **Project Status — Active Development**
-> - **Verified locally:** `16/16` universal CTest suites (unit, Metal 3/4, property tests & model checks), `9/9` portable core tests, `67/67` Python tests, and `8/8` Rosetta 2 `x86_64` checks pass with zero warnings.
+> - **Verified locally:** `16/16` universal CTest suites (unit, Metal 3/4, property tests & model checks), `9/9` portable core tests, `69/69` Python tests, and `15/15` Rosetta 2 `x86_64` checks pass with zero warnings.
 > - **In progress:** Broad multi-title live Windows gameplay validation under Highball, CrossOver, and GPTK 4.
 
 ---
@@ -80,7 +80,7 @@ xychart-beta
 
 - **Mac:** Apple Silicon (`M1`, `M2`, `M3`, `M4+`)
 - **macOS:** macOS 26+ (`macOS 27+` recommended for full Metal 4 & `contentRect` features)
-- **Build tools:** Xcode Command Line Tools, CMake 3.25+, and Ninja (`brew install cmake ninja`)
+- **Build tools:** Xcode Command Line Tools, CMake 3.25+, and Ninja (`brew install cmake ninja`). See the [toolchain and dependency review](docs/DEPENDENCIES.md) for tested versions and platform coverage.
 
 ### Step 2 — Build FG-Metal
 
@@ -201,8 +201,8 @@ FG-Metal separates automated host/Rosetta verification from live Windows gamepla
 | --- | --- | --- |
 | **Universal `arm64 + x86_64` Release** | 16 CTest suites (unit, Metal 3/4 GPU, IPC, adapters, property tests, BFS model checks) | ✅ **16/16 Passed** (0 warnings) |
 | **Portable Core (Non-Metal C++23)** | Core scheduler, C ABI, pacing, DXVK ledger, property & model tests | ✅ **9/9 Passed** (0 warnings) |
-| **Python Metrics & Trace Analysis** | Benchmark metrics, HUD masking, frame-pacing analyzer parity | ✅ **67/67 Passed** |
-| **Rosetta 2 `x86_64` Execution** | Native `arch -x86_64` execution across 8 universal test binaries on Apple M3 | ✅ **8/8 Passed** |
+| **Python Analysis & Build Configuration** | Benchmark metrics, HUD masking, trace analysis, SDK selection | ✅ **69/69 Passed** |
+| **Rosetta 2 `x86_64` Execution** | `arch -x86_64` on Apple M3, excluding the injection harness | ✅ **15/15 Passed** |
 | **Live Windows Gameplay** | Multi-title gameplay soaks under Highball, CrossOver, and GPTK 4 | 🚧 **In Progress** |
 
 <details>
@@ -266,18 +266,21 @@ cmake -S . -B build/preview -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/preview --target framegen-test-metal
 build/preview/adapters/test-metal/framegen-test-metal.app/Contents/MacOS/framegen-test-metal
 
-# Run full universal CTest suite (16 tests) + Python suite (67 tests)
+# Run full universal CTest suite (16 tests) + Python suite (69 tests)
 ctest --test-dir build/universal --output-on-failure
 python3 -m unittest discover -s tests -p "test_*.py"
 
 # Build & test portable non-Metal C++23 core only (9 tests)
 cmake -S . -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DFRAMEGEN_BUILD_METAL=OFF -DFRAMEGEN_BUILD_TEST_METAL=OFF -DFRAMEGEN_BUILD_METAL_INJECT=OFF
+  -DFRAMEGEN_BUILD_METAL=OFF
 cmake --build build/core && ctest --test-dir build/core --output-on-failure
 
-# Optional: opt-in Practical-RIFE v4.26 neural backend
+# Optional Practical-RIFE v4.26 neural backend
 FRAMEGEN_METAL_BACKEND=RIFE FRAMEGEN_MODEL_WEIGHTS=/path/to/rife-v4.26.fgweights ...
 ```
+
+See [RIFE setup](tools/rife/README.md) for the isolated Python environment,
+checkpoint verification and 13 additional offline tests.
 
 </details>
 

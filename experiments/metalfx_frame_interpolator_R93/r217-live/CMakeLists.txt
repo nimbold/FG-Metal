@@ -16,7 +16,8 @@ if(FRAMEGEN_BUILD_TESTS)
     target_include_directories(r217-provider PRIVATE ..)
     target_compile_options(r217-provider PRIVATE -fobjc-arc)
     target_link_libraries(r217-provider PRIVATE fgmetal_r217 "-framework Foundation" "-framework Metal" "-framework QuartzCore")
-    set_target_properties(r217-provider PROPERTIES OBJCXX_STANDARD 23)
+    # Use CMake's C++ runtime search path rules for the adjacent dylib on 3.25.
+    set_target_properties(r217-provider PROPERTIES OBJCXX_STANDARD 23 LINKER_LANGUAGE CXX)
     add_test(NAME r217-provider COMMAND r217-provider)
     set_tests_properties(r217-provider PROPERTIES FAIL_REGULAR_EXPRESSION "SKIP")
 

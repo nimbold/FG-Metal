@@ -8,6 +8,7 @@
 #include "adapters/dxvk/swapchain_ab_ledger.hpp"
 #include "backend_registry.hpp"
 #include "temporal_quality_controller.hpp"
+#include "timestamp_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1178,6 +1179,35 @@ void model_check_swapchain_ab_ledger() {
 
 // Prop 10 (audit): PresentationScheduler exact int64 interpolation above 2^53 (arm64 long double bug)
 void prop_presentation_scheduler_full_int64_interpolation() {
+    using namespace framegen::time_math;
+    static_assert(saturating_add(INT64_MIN, -1) == INT64_MIN);
+    static_assert(saturating_add(INT64_MAX, 1) == INT64_MAX);
+    static_assert(saturating_add(INT64_MAX, INT64_MIN) == -1);
+    static_assert(interpolate(INT64_MIN, INT64_MAX, 0.5F) == 0);
+    static_assert(fractional_offset(UINT64_MAX, 0x1.fffffep-1F) == UINT64_MAX - (1ULL << 40));
+    static_assert(fractional_offset(UINT64_MAX, 0x1p-9F) == (1ULL << 55));
+    static_assert(fractional_offset(UINT64_MAX, 0x1p-10F) == (1ULL << 54));
+    static_assert(fractional_offset(UINT64_MAX, 0x1p-65F) == 0);
+    static_assert(fractional_offset(UINT64_MAX, 0x1.000002p-65F) == 1);
+    static_assert(fractional_offset(UINT64_MAX, 0x1.fffffep-66F) == 0);
+    static_assert(fractional_offset(UINT64_MAX, std::numeric_limits<float>::denorm_min()) == 0);
+
+    // Exercise both the sample and policy offsets beyond binary64 integer precision.
+    constexpr std::int64_t period = (1LL << 54) + 3;
+    for (auto policy : {LatencyPolicy::quality, LatencyPolicy::balanced, LatencyPolicy::ultra_low_latency}) {
+        PresentationScheduler sched({.policy = policy});
+        PROP_CHECK(sched.submit_source_frame({1, 1, -period}, -period).has_value());
+        auto req = sched.submit_source_frame({2, 1, 0}, 0);
+        PROP_CHECK(req && req->has_value());
+        const auto expected_latency = policy == LatencyPolicy::quality ? (3 * period + 1) / 2 :
+            policy == LatencyPolicy::balanced ? period : (3 * period + 2) / 4;
+        const auto expected_guard = policy == LatencyPolicy::quality ? (period / 2 + 10) / 20 :
+            policy == LatencyPolicy::balanced ? (period / 2 + 2) / 5 : (2 * (period / 2) + 12) / 25;
+        PROP_CHECK((*req)->interpolation_timestamp_ns == -(period / 2));
+        PROP_CHECK((*req)->desired_presentation_ns == expected_latency - period / 2);
+        PROP_CHECK((*req)->generation_deadline_ns == (*req)->desired_presentation_ns - expected_guard);
+    }
+
     std::mt19937_64 rng(0x53B17ULL);
     const std::array<std::int64_t, 5> bases{
         (1LL << 54) + 13, (1LL << 60) + 777, std::numeric_limits<std::int64_t>::max() - 100'000'000LL,

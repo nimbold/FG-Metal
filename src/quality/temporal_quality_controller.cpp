@@ -1,48 +1,20 @@
 #include "temporal_quality_controller.hpp"
+#include "timestamp_math.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
-#include <limits>
 
 namespace framegen::quality {
 namespace {
 
-std::uint64_t distance(std::int64_t lower, std::int64_t upper) noexcept {
-    return static_cast<std::uint64_t>(upper) - static_cast<std::uint64_t>(lower);
-}
-
-std::uint64_t fractional_offset(std::uint64_t span, float fraction) noexcept {
-    if (!(fraction > 0.0F)) return 0;
-    if (fraction >= 1.0F) return span;
-    const std::uint32_t bits = std::bit_cast<std::uint32_t>(fraction);
-    const std::uint32_t exponent = (bits >> 23) & 0xffU;
-    const std::uint32_t mantissa = bits & 0x7fffffU;
-    const std::uint32_t significand = exponent == 0 ? mantissa : (0x800000U | mantissa);
-    const std::uint32_t shift = exponent == 0 ? 149U : 150U - exponent;
-    if (significand == 0 || shift >= 89U) return 0;
-    using WideUnsigned = __uint128_t;
-    const WideUnsigned product = static_cast<WideUnsigned>(span) * significand;
-    const WideUnsigned rounded = (product + (WideUnsigned{1} << (shift - 1U))) >> shift;
-    return static_cast<std::uint64_t>(std::min<WideUnsigned>(rounded, span));
-}
+using time_math::distance;
 
 std::int64_t interpolate_timestamp(const FrameSubmission& submission) noexcept {
     if (submission.interpolation_timestamp_ns != unknown_timestamp_ns) {
         return submission.interpolation_timestamp_ns;
     }
-    const auto lower = submission.previous.timing.timestamp_ns;
-    const auto span = distance(lower, submission.current.timing.timestamp_ns);
-    const auto bounded = std::min(fractional_offset(span, submission.interpolation), span);
-    if (lower >= 0) return lower + static_cast<std::int64_t>(bounded);
-    const auto magnitude = std::uint64_t{0} - static_cast<std::uint64_t>(lower);
-    if (bounded < magnitude) {
-        const auto remaining = magnitude - bounded;
-        return remaining == (std::uint64_t{1} << 63)
-            ? std::numeric_limits<std::int64_t>::min()
-            : -static_cast<std::int64_t>(remaining);
-    }
-    return static_cast<std::int64_t>(bounded - magnitude);
+    return time_math::interpolate(submission.previous.timing.timestamp_ns,
+                                  submission.current.timing.timestamp_ns, submission.interpolation);
 }
 
 long double source_cadence(const FrameSubmission& submission) noexcept {

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 
 from ppm_utils import write_ppm
@@ -68,7 +67,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=default_directory())
     args = parser.parse_args()
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.out_dir = args.out_dir.resolve()
     for width, height, names in (
         (WIDTH, HEIGHT, ("frame_a.ppm", "frame_b.ppm")),
         (65, 63, ("frame_a_edge.ppm", "frame_b_edge.ppm")),
@@ -76,8 +75,8 @@ def main() -> int:
         for frame, name in enumerate(names):
             data = frame_bytes(width, height, frame)
             path = args.out_dir / name
-            write_ppm(path, width, height, data)
-            print(f"wrote {path} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
+            digest = write_ppm(path, width, height, data)
+            print(f"wrote {path} sha256={digest}")
     return 0
 
 

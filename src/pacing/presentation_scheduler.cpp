@@ -1,7 +1,7 @@
 #include "framegen/pacing.hpp"
+#include "timestamp_math.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -14,42 +14,21 @@ constexpr auto kUnknownTimestamp = std::numeric_limits<std::int64_t>::min();
 constexpr std::size_t kSourceHistoryLimit = 64;
 
 std::int64_t saturating_add(std::int64_t a, std::int64_t b) noexcept {
-    const __int128 sum = static_cast<__int128>(a) + static_cast<__int128>(b);
-    if (sum > std::numeric_limits<std::int64_t>::max()) return std::numeric_limits<std::int64_t>::max();
-    if (sum < std::numeric_limits<std::int64_t>::min() + 1) return std::numeric_limits<std::int64_t>::min() + 1;
-    return static_cast<std::int64_t>(sum);
+    return std::max(kUnknownTimestamp + 1, time_math::saturating_add(a, b));
+}
+
+// Positive periods, 0 < numerator <= denominator. Scale the remainder
+// separately to avoid overflow and precision loss above 2^53 ns.
+constexpr std::int64_t rounded_ratio(std::int64_t period, int numerator, int denominator) noexcept {
+    return (period / denominator) * numerator +
+           ((period % denominator) * numerator + denominator / 2) / denominator;
 }
 
 std::optional<std::int64_t> positive_difference(std::int64_t end, std::int64_t start) noexcept {
-    const __int128 delta = static_cast<__int128>(end) - static_cast<__int128>(start);
-    if (delta <= 0 || delta > std::numeric_limits<std::int64_t>::max()) return std::nullopt;
+    if (end <= start) return std::nullopt;
+    const auto delta = time_math::distance(start, end);
+    if (delta > std::numeric_limits<std::int64_t>::max()) return std::nullopt;
     return static_cast<std::int64_t>(delta);
-}
-
-std::int64_t interpolate_timestamp(std::int64_t start, std::int64_t end, float fraction) noexcept {
-    if (end <= start) return start;
-    if (!std::isfinite(fraction) || fraction <= 0.0F) return start;
-    if (fraction >= 1.0F) return end;
-    const auto delta = static_cast<__uint128_t>(static_cast<std::uint64_t>(end) - static_cast<std::uint64_t>(start));
-    const std::uint32_t bits = std::bit_cast<std::uint32_t>(fraction);
-    const std::uint32_t exp_bits = (bits >> 23) & 0xFFu;
-    const std::uint32_t mant = exp_bits == 0 ? (bits & 0x7FFFFFu) : ((bits & 0x7FFFFFu) | 0x800000u);
-    const int exp = exp_bits == 0 ? -149 : static_cast<int>(exp_bits) - 150;
-    __uint128_t offset = 0;
-    if (exp >= 0) {
-        offset = delta;
-    } else {
-        const unsigned shift = static_cast<unsigned>(-exp);
-        if (shift < 128u) {
-            offset = (delta * static_cast<__uint128_t>(mant) + (static_cast<__uint128_t>(1) << (shift - 1u))) >> shift;
-        }
-    }
-    if (offset > delta) offset = delta;
-    const __int128 result = static_cast<__int128>(start) + static_cast<__int128>(offset);
-    return static_cast<std::int64_t>(std::clamp<__int128>(
-        result,
-        static_cast<__int128>(std::numeric_limits<std::int64_t>::min() + 1),
-        static_cast<__int128>(std::numeric_limits<std::int64_t>::max())));
 }
 
 std::pair<std::int64_t, std::int64_t> percentiles_50_95(std::vector<std::int64_t> values) {
@@ -131,14 +110,14 @@ Result<std::optional<GenerationRequest>> PresentationScheduler::submit_source_fr
 
     const auto& previous = sources_[sources_.size() - 2].stamp;
     const auto pair_period = source_period_ns_;
-    const auto sample = interpolate_timestamp(previous.timestamp_ns, frame.timestamp_ns, config_.interpolation_fraction);
+    const auto sample = time_math::interpolate(previous.timestamp_ns, frame.timestamp_ns, config_.interpolation_fraction);
     const auto target = saturating_add(sample, output_latency_locked(pair_period));
     const auto refresh = refresh_period_ns_ > 0 ? refresh_period_ns_ : std::max<std::int64_t>(1, pair_period / 2);
-    const auto guard_scale =
-        config_.policy == LatencyPolicy::quality ? 0.05 :
-        config_.policy == LatencyPolicy::ultra_low_latency ? 0.08 : 0.20;
-    const auto guard = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
-        static_cast<long double>(refresh) * guard_scale)));
+    // Compute 5%, 8% or 20% using exact ratios on all clock ranges.
+    const auto guard = std::max<std::int64_t>(1,
+        config_.policy == LatencyPolicy::quality ? rounded_ratio(refresh, 1, 20) :
+        config_.policy == LatencyPolicy::ultra_low_latency ? rounded_ratio(refresh, 2, 25) :
+        rounded_ratio(refresh, 1, 5));
     const auto generation_deadline = saturating_add(target, -guard);
     const auto presentation_deadline = saturating_add(target, std::max<std::int64_t>(refresh, 1));
 
@@ -303,9 +282,8 @@ PresentationDecision PresentationScheduler::on_display_opportunity(const Display
 
     const auto tolerance = std::max<std::int64_t>(1, refresh_period_ns_ / 2);
     const auto matches_target = [&](const GenerationRequest& request) {
-        const auto delta = static_cast<__int128>(opportunity.target_presentation_ns) -
-                           static_cast<__int128>(request.desired_presentation_ns);
-        return delta >= -static_cast<__int128>(tolerance) && delta <= static_cast<__int128>(tolerance);
+        const auto [lower, upper] = std::minmax(opportunity.target_presentation_ns, request.desired_presentation_ns);
+        return time_math::distance(lower, upper) <= static_cast<std::uint64_t>(tolerance);
     };
 
     PresentationDecision decision{
@@ -537,14 +515,9 @@ std::uint32_t PresentationScheduler::maximum_queue_depth() const noexcept { retu
 std::int64_t PresentationScheduler::output_latency_locked(std::int64_t source_period_ns) const {
     const auto period = source_period_ns > 0 ? source_period_ns : source_period_ns_;
     if (period <= 0) return 0;
-    const long double factor =
-        config_.policy == LatencyPolicy::quality ? 1.5L :
-        config_.policy == LatencyPolicy::ultra_low_latency ? 0.75L : 1.0L;
-    const auto value = static_cast<long double>(period) * factor;
-    if (value >= static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
-        return std::numeric_limits<std::int64_t>::max();
-    }
-    return static_cast<std::int64_t>(std::llround(value));
+    if (config_.policy == LatencyPolicy::quality) return saturating_add(period, rounded_ratio(period, 1, 2));
+    if (config_.policy == LatencyPolicy::ultra_low_latency) return rounded_ratio(period, 3, 4);
+    return period;
 }
 
 std::uint32_t PresentationScheduler::queue_depth_locked() const noexcept {

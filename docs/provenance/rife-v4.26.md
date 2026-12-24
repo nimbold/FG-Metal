@@ -27,7 +27,27 @@ Checked on 2026-10-01 for the first Metal backend implementation.
 - Extracted checkpoint SHA-256: `45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f`.
 - Both files live under ignored `models/local/`; neither is committed. The MIT redistribution grant was verified, and the project still fetches and stores model assets separately from source.
 
-## Conversion
+## Locked offline environment (2026-12-24 UTC)
+
+The [v1.1.0 converter](../../tools/rife/convert_checkpoint.py) and reference
+tools were rechecked on Apple Silicon with CPython 3.15.3, PyTorch 2.16.0 and
+NumPy 2.5.5. See the [lock](../../tools/rife/uv.lock) and [current commands](../../tools/rife/README.md).
+Both the converted container and the 64×64 and 65×63 CPU images matched the
+original local files byte for byte. The edge image SHA-256 was
+`d8b24cf71be0fb666abaab56f678d70762087f60f47fd97cff8f42e612a529ec`.
+The hashes below identify the updated tools. The remaining sections record
+the original environment and measurements.
+
+| Tool | SHA-256 |
+| --- | --- |
+| `convert_checkpoint.py` | `bfa1ce34b0465ad0a7735f4ab06201a22b02f92612614c2b6045229f1de87562` |
+| `reference_inference.py` | `e5d25a5392c46ba91c787ed812b98d42ccabcf8a5da4f855d820f79570ea21d6` |
+| `compare_ppm.py` | `f1d415be460bd89e8d8fb99a160a6ed121b839a198986a29c4098f1b7d0a71fc` |
+| `ppm_utils.py` | `e7d86d1d5245c66f480f836ab98c9134797e53cd82cc94861606835036a38e0d` |
+| `generate_reference_fixture.py` | `8f5815449ce8cabd4a5cd424e137bee05e135ca840a5eaa988c428f4c080a7e3` |
+| `artifact_io.py` | `9fd740099132a0928b0b3f95a30262a09f8a99835fecff6e278e343e920d34bc` |
+
+## Original conversion
 
 - Script: [`tools/rife/convert_checkpoint.py`](../../tools/rife/convert_checkpoint.py), version 1.0.0.
 - Output format: `FGRWGT1` little-endian tensor container, preserving canonical Practical-RIFE state-dict names and PyTorch dimension order as contiguous float32 values.

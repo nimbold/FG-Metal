@@ -37,7 +37,10 @@ if(FRAMEGEN_BUILD_TESTS)
   add_executable(framegen-dxmt-adapter-tests
     tests/dxmt_adapter_tests.mm
   )
+  # Older CMake Objective-C++ link rules omit LC_RPATH for the adapter.
+  # Use the C++ driver so CMake computes the build-tree search path.
   set_target_properties(framegen-dxmt-adapter-tests PROPERTIES
+    LINKER_LANGUAGE CXX
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     OBJCXX_STANDARD 23

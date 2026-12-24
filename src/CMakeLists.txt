@@ -11,6 +11,11 @@ add_library(framegen STATIC
 add_library(framegen::core ALIAS framegen)
 add_library(framegen::framegen ALIAS framegen)
 
+# The C API starts a retirement worker. Propagate any platform thread flags
+# to consumers of the static library, including the C header smoke test.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(framegen PUBLIC Threads::Threads)
 target_compile_features(framegen PUBLIC cxx_std_23)
 target_include_directories(framegen
     PUBLIC

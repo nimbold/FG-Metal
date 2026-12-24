@@ -69,6 +69,42 @@ Track build-time and runtime packages, frameworks, tools, and dynamically fetche
 | MetalKit | Apple macOS SDK 27.0 | System framework from the active Command Line Tools SDK | `MTKView` presentation in the test host; dynamically linked | Apple developer-tools and macOS platform terms supplied with the SDK | Use as a system framework under Apple terms | Not copied into the repository or bundled as a framework; the OS supplies it | System-provided | Used in test host; recheck Apple terms before distribution |
 | QuartzCore | Apple macOS SDK 27.0 | System framework from the active Command Line Tools SDK | Drawable/presentation integration for the test host; dynamically linked | Apple developer-tools and macOS platform terms supplied with the SDK | Use as a system framework under Apple terms | Not copied into the repository or bundled as a framework; the OS supplies it | System-provided | Used in test host; recheck Apple terms before distribution |
 
+## Offline RIFE development environment (2026-12-24)
+
+These existing tools run separately on the developer's machine for checkpoint
+conversion, CPU inference and comparison. No Python code, package, interpreter,
+wheel or license payload is embedded in the native build. Use unmodified
+upstream distributions under their respective terms. No redistribution of
+these packages is proposed. Review bundled components and notices separately
+before any change to that scope.
+
+| Tool | Source and terms | Scope |
+| --- | --- | --- |
+| CPython 3.15.3 and 3.12.16 | [Python Software Foundation](https://docs.python.org/3.15/license.html) | Local interpreter |
+| uv 0.14.0 | [Astral, MIT or Apache-2.0](https://github.com/astral-sh/uv/tree/0.14.0) | Local environment and lock management |
+| PyTorch 2.16.0 | [PyTorch project](https://pypi.org/project/torch/2.16.0/), [license and component notices](https://github.com/pytorch/pytorch/blob/v2.16.0/LICENSE), [official CPU wheels](https://download.pytorch.org/whl/cpu/torch/) | Restricted state dictionary loading and CPU reference only |
+| NumPy 2.5.5 | [NumPy developers](https://pypi.org/project/numpy/2.5.5/), [license and component notices](https://github.com/numpy/numpy/blob/v2.5.5/LICENSE.txt) | Tensor serialization and PPM metrics |
+
+The scoped [RIFE lock](tools/rife/uv.lock) records exact transitive versions, distribution
+URLs and hashes. See [v1.1.0 tool hashes and parity results](docs/provenance/rife-v4.26.md).
+The original v1.0.0 conversion record above is historical.
+
+## Native toolchain verification (2026-12-24 UTC)
+
+Local development used Xcode 27.3 (27C47), Apple Clang 21.0.0
+(`clang-2100.5.3.3`), the macOS 27.3 SDK, CMake 4.5.2 and Ninja 1.13.2.
+Compatibility checks also used Kitware's [CMake 3.25.2](https://pypi.org/project/cmake/3.25.2/)
+and [3.26.4](https://pypi.org/project/cmake/3.26.4/) in isolated build directories.
+Portable compile checks used Apple's macOS 26.5 and iOS Simulator 27.3 SDKs
+and Homebrew's [MinGW-w64](https://www.mingw-w64.org/) cross-toolchain with
+[GCC 16.2.0](https://gcc.gnu.org/) for Windows x86 and x64. The test executables
+remain local. See the [GCC runtime library exception](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+and the toolchain's component notices before distributing any Windows build.
+The bootstrap terms below
+apply to these development tools. No tools or system frameworks are bundled.
+The Metal backend additionally links Apple's system CoreGraphics framework.
+The optional R217 target links system ImageIO. See [dependency review](docs/DEPENDENCIES.md).
+
 ## Build tools used in bootstrap verification
 
 These are development tools only; they are not runtime dependencies and are not bundled in the application. Versions below record the local verification environment, not a project-wide pin.

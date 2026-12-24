@@ -13,28 +13,41 @@ local model assets under `models/local/`.
 ## Download and extract separately
 
 Obtain the checkpoint from the official [v4.26 Google Drive entry](https://drive.google.com/file/d/1gViYvvQrtETBgU1w8axZSsr7YUuw31uy/view).
-For example, with `gdown` already installed:
+Check the [archive digest and exact input files](../../docs/provenance/rife-v4.26.md)
+before extracting. Keep the archive and extracted files under ignored
+`models/local/`. The converter accepts a file named `flownet.pkl` or a
+directory containing exactly one such file. It checks the official size
+and SHA-256 before deserialization. Repacked or fine-tuned weights fail this check.
+
+## Install and verify the offline tools
+
+Run from the repository root with [uv](https://docs.astral.sh/uv/). The first
+sync needs network access or a populated package cache. It creates an isolated
+`tools/rife/.venv`. The old Python 3.11 environment is obsolete. The lock targets
+standard CPython 3.12–3.15 on macOS 14+ arm64, glibc 2.28+ Linux x86_64/aarch64,
+and Windows x64. Use native arm64 Python on Apple Silicon, including when
+building universal binaries. Only the offline tools require PyTorch and NumPy.
 
 ```sh
-mkdir -p models/local/rife-v4.26
-gdown 1gViYvvQrtETBgU1w8axZSsr7YUuw31uy \
-  -O /tmp/RIFEv4.26_0921.zip
-unzip /tmp/RIFEv4.26_0921.zip -d models/local/rife-v4.26/upstream
+uv sync --project tools/rife --locked --no-build --python 3.15
+uv run --project tools/rife --locked python -m unittest discover -s tools/rife
 ```
 
-Keep the downloaded archive and extracted `flownet.pkl` outside Git. The
-converter accepts either the `flownet.pkl` path itself or an extracted
-directory containing exactly one `flownet.pkl`.
+Twelve tests use synthetic data, including two POSIX-only file tests.
+The remaining test checks the container and both
+reference images when the verified local inputs are present. The runner
+expects `upstream/flownet.pkl`, `upstream/IFNet_HDv3.py` and
+`reference/model/warplayer.py` under `models/local/rife-v4.26/`. Keep their
+original bytes, including line endings. Use the pinned [warplayer revision](https://github.com/hzwer/Practical-RIFE/blob/bbfd2ea90910789a860ea3e2b32a240cd577b75e/model/warplayer.py).
+No test downloads model assets.
+
+Use regular files for inputs and outputs. Output symlinks are rejected.
+PPM tools require a binary P6 image with an 8-bit maximum of 255, a header
+of at most 64 KiB and dimensions from 1 to 16,384 pixels per axis. The
+comparator needs at least 11 pixels in both directions for the SSIM window.
+Large frames still require memory for the raster and inference tensors.
 
 ## Convert
-
-Install Python, PyTorch, and NumPy in an offline conversion environment. For
-example, in a disposable environment:
-
-```sh
-python3 -m venv /tmp/rife-convert
-/tmp/rife-convert/bin/python -m pip install torch numpy
-```
 
 The converter records the exact Python, PyTorch, and NumPy versions used, as
 well as the checkpoint, converter script, and output SHA-256 values, in a JSON
@@ -47,13 +60,16 @@ all 40 excluded keys and explains why. Any other missing or extra tensor is an
 error.
 
 ```sh
-python3 tools/rife/convert_checkpoint.py \
+uv run --project tools/rife --locked python tools/rife/convert_checkpoint.py \
   --checkpoint models/local/rife-v4.26/upstream \
   --out models/local/rife-v4.26/rife-v4.26.fgweights
 ```
 
 This writes `models/local/rife-v4.26/rife-v4.26.fgweights` and its JSON
-sidecar. Both are generated local artifacts and remain ignored by Git. The
+sidecar. The output must match the recorded v4.26 container digest before
+replacement. Both files are flushed, synced and closed before either is
+replaced. Each file is replaced atomically, in sequence. If interrupted
+between replacements, rerun conversion to regenerate the sidecar. The
 Metal backend searches upward from its working directory and executable for
 that path, so the bundled test host can find the local weights when launched
 from Finder. Set `FRAMEGEN_MODEL_WEIGHTS` to an absolute or
@@ -83,7 +99,7 @@ restricted `weights_only=True` checkpoint loader, then runs the five inference
 stages with timestep 0.5:
 
 ```sh
-models/local/rife-v4.26/venv/bin/python tools/rife/reference_inference.py
+uv run --project tools/rife --locked python tools/rife/reference_inference.py
 ```
 
 The output is written to the ignored
@@ -91,9 +107,9 @@ The output is written to the ignored
 the standalone Metal host:
 
 ```sh
-models/local/rife-v4.26/venv/bin/python tools/rife/compare_ppm.py \
+uv run --project tools/rife --locked python tools/rife/compare_ppm.py \
   models/local/rife-v4.26/reference-output.ppm \
-models/local/rife-v4.26/metal-output.ppm
+  models/local/rife-v4.26/metal-output.ppm
 ```
 
 To create the reference for the 65x63 edge-padding pair, pass its paths
@@ -101,7 +117,7 @@ explicitly. The reference pads by replicating the final row/column to a
 multiple of 64, then crops the generated output back to 65x63:
 
 ```sh
-models/local/rife-v4.26/venv/bin/python tools/rife/reference_inference.py \
+uv run --project tools/rife --locked python tools/rife/reference_inference.py \
   --frame-a tests/fixtures/rife-v4.26/frame_a_edge.ppm \
   --frame-b tests/fixtures/rife-v4.26/frame_b_edge.ppm \
   --out models/local/rife-v4.26/reference-output-edge.ppm

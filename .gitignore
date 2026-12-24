@@ -39,6 +39,7 @@ DerivedData/
 *.xcuserstate
 *.xcuserdata/
 .DS_Store
+/tools/rife/.venv/
 __pycache__/
 *.py[cod]
 

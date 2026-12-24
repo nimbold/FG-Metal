@@ -13,11 +13,9 @@ import argparse
 import hashlib
 import io
 import json
-import os
 import platform
 import struct
 import sys
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import BinaryIO
@@ -25,8 +23,10 @@ from typing import BinaryIO
 import numpy as np
 import torch
 
+from artifact_io import output_path, regular_input, staged_outputs
 
-SCRIPT_VERSION = "1.0.0"
+
+SCRIPT_VERSION = "1.1.0"
 MODEL_NAME = "Practical-RIFE"
 MODEL_VERSION = "4.26"
 ARCHITECTURE = "IFNet_HDv3 encoded five-block model"
@@ -40,6 +40,9 @@ CHECKPOINT_SOURCE = (
 CHECKPOINT_LICENSE = "MIT (the upstream model list states trained-model links use the project MIT license)"
 MAGIC = b"FGRWGT1\0"
 DTYPE_F32 = 1
+EXPECTED_CHECKPOINT_SHA256 = "45c7f74156704769dc9f85cfcaf8552e1e926f9399dcfa3a553dee88fac6f53f"
+EXPECTED_OUTPUT_SHA256 = "26f43050da2e4ec186a491099536ebdf82886e3213a66443aeb9a326031c7b53"
+CHECKPOINT_SIZE = 24_636_301
 EXPECTED_TENSOR_COUNT = 158
 EXPECTED_CHECKPOINT_TENSOR_COUNT = 198
 EXPECTED_EXCLUDED_TENSOR_COUNT = 40
@@ -148,20 +151,26 @@ def resolve_checkpoint(path: Path) -> Path:
     return matches[0]
 
 
-def load_state_dict(checkpoint_bytes: bytes) -> Mapping[str, object]:
-    """Load only plain tensor state dictionaries; never fall back to unsafe pickle loading."""
+def read_verified(path: Path, expected: str, size: int) -> bytes:
+    """Bound the read and authenticate exactly the bytes the caller will use."""
+    with regular_input(path) as source:
+        data = source.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != expected:
+        raise ConversionError(f"size or SHA-256 mismatch for pinned Practical-RIFE v4.26 file: {path}")
+    return data
+
+
+def load_state_dict(checkpoint: Path) -> Mapping[str, object]:
+    """Only deserialize the approved v4.26 checkpoint, even in restricted mode."""
+    checkpoint_bytes = read_verified(checkpoint, EXPECTED_CHECKPOINT_SHA256, CHECKPOINT_SIZE)
     try:
         loaded = torch.load(
             io.BytesIO(checkpoint_bytes),
             map_location="cpu",
             weights_only=True,
         )
-    except TypeError as exc:
-        raise ConversionError(
-            "installed PyTorch does not support torch.load(weights_only=True); use a supported PyTorch release"
-        ) from exc
     except Exception as exc:
-        raise ConversionError(f"PyTorch could not safely load the checkpoint: {exc}") from exc
+        raise ConversionError("restricted checkpoint load failed. Use the locked RIFE environment") from exc
 
     if not isinstance(loaded, Mapping):
         raise ConversionError(f"checkpoint root must be a state-dict mapping, got {type(loaded).__name__}")
@@ -278,45 +287,23 @@ def write_bytes(stream: BinaryIO, digest: "hashlib._Hash", data: bytes) -> None:
     digest.update(data)
 
 
-def write_container(path: Path, tensors: list[tuple[str, np.ndarray]]) -> str:
+def write_container(output: BinaryIO, tensors: list[tuple[str, np.ndarray]]) -> str:
     if len(tensors) > 0xFFFFFFFF:
         raise ConversionError("tensor count cannot be represented in the container header")
     digest = hashlib.sha256()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as output:
-        write_bytes(output, digest, MAGIC)
-        write_bytes(output, digest, struct.pack("<I", len(tensors)))
-        for name, array in tensors:
-            encoded_name = name.encode("utf-8")
-            shape = tuple(int(value) for value in array.shape)
-            if len(shape) > 255 or len(encoded_name) > 0xFFFF:
-                raise ConversionError(f"tensor metadata cannot be represented for {name!r}")
-            write_bytes(output, digest, struct.pack("<HBB", len(encoded_name), len(shape), DTYPE_F32))
-            if shape:
-                write_bytes(output, digest, struct.pack("<" + "I" * len(shape), *shape))
-            write_bytes(output, digest, encoded_name)
-            write_bytes(output, digest, array.tobytes(order="C"))
-        output.flush()
-        os.fsync(output.fileno())
+    write_bytes(output, digest, MAGIC)
+    write_bytes(output, digest, struct.pack("<I", len(tensors)))
+    for name, array in tensors:
+        encoded_name = name.encode("utf-8")
+        shape = tuple(int(value) for value in array.shape)
+        if len(shape) > 255 or len(encoded_name) > 0xFFFF:
+            raise ConversionError(f"tensor metadata cannot be represented for {name!r}")
+        write_bytes(output, digest, struct.pack("<HBB", len(encoded_name), len(shape), DTYPE_F32))
+        if shape:
+            write_bytes(output, digest, struct.pack("<" + "I" * len(shape), *shape))
+        write_bytes(output, digest, encoded_name)
+        write_bytes(output, digest, array.tobytes(order="C"))
     return digest.hexdigest()
-
-
-def atomic_json(path: Path, document: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as output:
-            output.write(encoded)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary_name, path)
-    except BaseException:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
 
 
 def script_sha256() -> str:
@@ -347,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.out.suffix != ".fgweights":
             raise ConversionError("output path must end in .fgweights")
+        args.out = output_path(args.out)
         checkpoint = resolve_checkpoint(args.checkpoint)
         if checkpoint.resolve() == args.out.resolve():
             raise ConversionError("input checkpoint and output path must be different files")
@@ -354,27 +342,8 @@ def main(argv: list[str] | None = None) -> int:
         if sidecar_path.resolve() == checkpoint.resolve():
             raise ConversionError("sidecar path would overwrite the input checkpoint")
 
-        # Hash and load the same byte sequence so the sidecar identifies exactly
-        # the checkpoint that was validated and converted.
-        checkpoint_bytes = checkpoint.read_bytes()
-        input_sha = hashlib.sha256(checkpoint_bytes).hexdigest()
-        state = load_state_dict(checkpoint_bytes)
+        state = load_state_dict(checkpoint)
         tensors, excluded_keys = validate_and_convert(state)
-
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary_name = tempfile.mkstemp(prefix=f".{args.out.name}.", suffix=".tmp", dir=args.out.parent)
-        os.close(fd)
-        temporary_output = Path(temporary_name)
-        try:
-            output_sha = write_container(temporary_output, tensors)
-            os.replace(temporary_output, args.out)
-        except BaseException:
-            try:
-                temporary_output.unlink()
-            except FileNotFoundError:
-                pass
-            raise
-
         manifest: dict[str, object] = {
             "format": {"name": "FGRWGT1", "version": 1, "tensor_count": len(tensors)},
             "excluded_checkpoint_entries": {
@@ -400,11 +369,11 @@ def main(argv: list[str] | None = None) -> int:
                 "source": args.checkpoint_source,
                 "weight_license": CHECKPOINT_LICENSE,
                 "input_path": str(checkpoint.resolve()),
-                "input_sha256": input_sha,
+                "input_sha256": EXPECTED_CHECKPOINT_SHA256,
             },
             "output": {
-                "path": str(args.out.resolve()),
-                "output_sha256": output_sha,
+                "path": str(args.out),
+                "output_sha256": EXPECTED_OUTPUT_SHA256,
                 "weight_layout": "original PyTorch tensor dimension order; contiguous little-endian float32",
             },
             "conversion": {
@@ -417,7 +386,13 @@ def main(argv: list[str] | None = None) -> int:
                 "device": "CPU",
             },
         }
-        atomic_json(sidecar_path, manifest)
+        # All successful conversions publish identical weights, even with
+        # concurrent writers. Check for dependency or layout drift before rename.
+        with staged_outputs(args.out, sidecar_path, private=True) as (output, sidecar):
+            output_sha = write_container(output, tensors)
+            if output_sha != EXPECTED_OUTPUT_SHA256:
+                raise ConversionError("converted weights differ from the pinned v4.26 container")
+            sidecar.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         print(f"wrote {args.out} ({len(tensors)} tensors; sha256 {output_sha})")
         print(f"wrote {sidecar_path}")
         return 0

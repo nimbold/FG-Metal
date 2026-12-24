@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "framegen/low_latency.hpp"
 #include "framegen/vrr_pacer.hpp"
+#include "timestamp_math.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <thread>
 
 namespace framegen::pacing {
@@ -19,12 +19,6 @@ std::int64_t steady_now_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
-}
-
-std::int64_t sat_add(std::int64_t a, std::int64_t b) noexcept {
-    const __int128 s = static_cast<__int128>(a) + static_cast<__int128>(b);
-    return static_cast<std::int64_t>(std::clamp<__int128>(
-        s, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max()));
 }
 
 double update_ema(double cur, double sample, double rise, double fall) noexcept {
@@ -196,10 +190,11 @@ std::int64_t LowLatencyController::compute_sleep_locked(std::int64_t now_ns) noe
             static_cast<std::int64_t>(std::llround(gpu_queue_wait_ema_ns_ * gain)), 4'000'000LL);
     }
 
-    const std::int64_t desired_start = sat_add(sat_add(last_frame_anchor_ns_, target_period), drain_bias);
+    const std::int64_t desired_start = time_math::saturating_add(
+        time_math::saturating_add(last_frame_anchor_ns_, target_period), drain_bias);
     const std::int64_t sleep_ns =
         (desired_start > now_ns) ? std::min(desired_start - now_ns, kMaxSleepNs) : 0;
-    last_frame_anchor_ns_ = sat_add(now_ns, sleep_ns);
+    last_frame_anchor_ns_ = time_math::saturating_add(now_ns, sleep_ns);
     if (drain_bias > 0 && sleep_ns > 0) ++queue_drain_events_;
     last_sleep_ns_ = sleep_ns;
     ++frames_paced_;
@@ -224,7 +219,7 @@ std::int64_t LowLatencyController::sleep_before_frame_start() {
     }
     if (sleep_ns <= 0) return 0;
 
-    const std::int64_t deadline = sat_add(start, sleep_ns);
+    const std::int64_t deadline = time_math::saturating_add(start, sleep_ns);
     if (sleep_ns > spin_margin) {
         const auto wake_tp = std::chrono::steady_clock::time_point(
             std::chrono::nanoseconds(deadline - spin_margin));
