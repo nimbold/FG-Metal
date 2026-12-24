@@ -5,17 +5,20 @@
 
 #include "ffx_optical_flow.hpp"
 #include "metal_backend.hpp"
+#include "postprocess_shader.hpp"
 #include "framegen/api.h"
 #include "framegen/frame_generator.hpp"
 #include "framegen/metal.hpp"
 #include "framegen/metal_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -712,6 +715,126 @@ int main() {
             auto rD = gen->submit(subD);
             if (!rD || !rD->completion->wait()) { std::fprintf(stderr, "FAIL: Test 9 step D\n"); return 1; }
             std::printf("PASS: Test 9 (ZSAD SIMD-uniform pan + separate M3/M4 events + pooled_temporal_scene resize)\n");
+        }
+
+        // Test 10: fg_fused_postprocess disocclusion/warp guard, anti-ringing clamp, and clean pan preservation
+        {
+            NSError* lib_err = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:framegen::metal::detail::kPostprocessMetalShaderSource]
+                                                   options:nil error:&lib_err];
+            id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"fg_fused_postprocess"] : nil;
+            id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&lib_err] : nil;
+            if (!pso) {
+                std::fprintf(stderr, "FAIL: Test 10 failed to compile fg_fused_postprocess\n");
+                return 1;
+            }
+            struct FusedParams {
+                std::uint32_t enable_hud_stability, enable_auto_hud, recover_motion, has_mask_history;
+                std::uint32_t has_source_mask, use_current_ui, reset_history, has_ffx_cut;
+                std::uint32_t has_coarse_mv, force_fallback, mv_is_coarse_8x, fallback_use_current;
+                std::uint32_t release_moving, pad0, pad1, pad2;
+                float mv_scale_x, mv_scale_y, engage_alpha, release_alpha;
+                float thin_delta_max, thin_edge_min, contrast_floor, ratio_low, ratio_high, abs_delta_max;
+            };
+            constexpr int TW = 64, TH = 32;
+            const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> tPrev = make_shared_tex(dev, MTLPixelFormatRGBA32Float, TW, TH, rw);
+            id<MTLTexture> tCurr = make_shared_tex(dev, MTLPixelFormatRGBA32Float, TW, TH, rw);
+            id<MTLTexture> tMfx  = make_shared_tex(dev, MTLPixelFormatRGBA32Float, TW, TH, rw);
+            id<MTLTexture> tOut  = make_shared_tex(dev, MTLPixelFormatRGBA32Float, TW, TH, rw);
+            id<MTLTexture> tMv   = make_shared_tex(dev, MTLPixelFormatRGBA32Float, TW, TH, rw);
+            id<MTLTexture> tMask = make_shared_tex(dev, MTLPixelFormatR8Unorm, TW, TH, rw);
+            id<MTLTexture> tNext = make_shared_tex(dev, MTLPixelFormatR8Unorm, TW, TH, rw);
+            id<MTLBuffer> scdBuf = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            std::memset(scdBuf.contents, 0, 16);
+
+            auto run_case = [&](float mv_x, float vb_x, float prev_v, float curr_v,
+                                float mfx_r, float mfx_g, float mfx_b,
+                                float warped_a, float warped_b, bool uniform_shift) -> std::array<float, 3> {
+                std::vector<float> pA(TW * TH * 4u), pB(TW * TH * 4u), pM(TW * TH * 4u), pV(TW * TH * 4u);
+                for (int y = 0; y < TH; ++y) {
+                    for (int x = 0; x < TW; ++x) {
+                        const std::size_t idx = static_cast<std::size_t>(y * TW + x) * 4u;
+                        const float a = uniform_shift ? warped_a : prev_v;
+                        const float b = uniform_shift ? warped_b : curr_v;
+                        pA[idx + 0] = pA[idx + 1] = pA[idx + 2] = a; pA[idx + 3] = 1.0f;
+                        pB[idx + 0] = pB[idx + 1] = pB[idx + 2] = b; pB[idx + 3] = 1.0f;
+                        pM[idx + 0] = mfx_r; pM[idx + 1] = mfx_g; pM[idx + 2] = mfx_b; pM[idx + 3] = 1.0f;
+                        pV[idx + 0] = (x == TW / 2 && y == TH / 2) ? mv_x : vb_x;
+                        pV[idx + 1] = 0.0f; pV[idx + 2] = 0.0f; pV[idx + 3] = 1.0f;
+                    }
+                }
+                if (!uniform_shift) {
+                    // Place warped endpoints at pa = center + mv/2 and pb = center - mv/2.
+                    const int cx = TW / 2, cy = TH / 2;
+                    const int dx = static_cast<int>(std::lround(mv_x));
+                    const int pbx = cx - dx / 2, pax = pbx + dx;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int ox = -1; ox <= 1; ++ox) {
+                            if (pax + ox >= 0 && pax + ox < TW && cy + dy >= 0 && cy + dy < TH) {
+                                const std::size_t ia = static_cast<std::size_t>((cy + dy) * TW + (pax + ox)) * 4u;
+                                pA[ia + 0] = pA[ia + 1] = pA[ia + 2] = warped_a;
+                            }
+                            if (pbx + ox >= 0 && pbx + ox < TW && cy + dy >= 0 && cy + dy < TH) {
+                                const std::size_t ib = static_cast<std::size_t>((cy + dy) * TW + (pbx + ox)) * 4u;
+                                pB[ib + 0] = pB[ib + 1] = pB[ib + 2] = warped_b;
+                            }
+                        }
+                    }
+                }
+                const MTLRegion reg = MTLRegionMake2D(0, 0, TW, TH);
+                [tPrev replaceRegion:reg mipmapLevel:0 withBytes:pA.data() bytesPerRow:TW * 16];
+                [tCurr replaceRegion:reg mipmapLevel:0 withBytes:pB.data() bytesPerRow:TW * 16];
+                [tMfx  replaceRegion:reg mipmapLevel:0 withBytes:pM.data() bytesPerRow:TW * 16];
+                [tMv   replaceRegion:reg mipmapLevel:0 withBytes:pV.data() bytesPerRow:TW * 16];
+
+                FusedParams fp{0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0,
+                               1.0f, 1.0f, 1.0f, 1.0f, 0.025f, 0.06f, 0.05f, 0.08f, 0.25f, 0.08f};
+                id<MTLCommandBuffer> cb = [readback_q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setTexture:tPrev atIndex:0]; [enc setTexture:tCurr atIndex:1];
+                [enc setTexture:tMfx  atIndex:2]; [enc setTexture:tMask atIndex:3];
+                [enc setTexture:tMv   atIndex:4]; [enc setTexture:tMask atIndex:5];
+                [enc setTexture:tOut  atIndex:6]; [enc setTexture:tNext atIndex:7];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+                [enc setBuffer:scdBuf offset:0 atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake((TW + 15) / 16, (TH + 15) / 16, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                std::vector<float> out(TW * TH * 4u);
+                [tOut getBytes:out.data() bytesPerRow:TW * 16 fromRegion:reg mipmapLevel:0];
+                const std::size_t c = static_cast<std::size_t>((TH / 2) * TW + (TW / 2)) * 4u;
+                return {out[c + 0], out[c + 1], out[c + 2]};
+            };
+
+            // Case 1: Disocclusion / inconsistent flow with neon magenta warp hallucination -> suppressed into [0.2, 0.8]
+            const auto disocc = run_case(12.0f, -8.0f, 0.2f, 0.8f, 1.0f, 0.0f, 1.0f, 0.2f, 0.8f, false);
+            // Case 2: Valid tracked motion with bright ringing halo (wa=wb=0.3, mfx=0.95) -> clamped toward 0.3
+            const auto ring = run_case(8.0f, 8.0f, 0.2f, 0.8f, 0.95f, 0.95f, 0.95f, 0.3f, 0.3f, false);
+            // Case 3: Clean tracked midpoint (wa=wb=0.42, mfx=0.42) -> preserved untouched!
+            const auto clean = run_case(8.0f, 8.0f, 0.2f, 0.8f, 0.42f, 0.42f, 0.42f, 0.42f, 0.42f, false);
+            // Case 4: Endpoint-collapsed midpoint on moving object (wa=wb=0.5, mfx=0.2) -> recovered to 0.5
+            const auto recov = run_case(8.0f, 8.0f, 0.2f, 0.8f, 0.20f, 0.20f, 0.20f, 0.50f, 0.50f, false);
+            // Case 5: Worst-case NaN motion vector and NaN interpolated color -> finite safe output (zero NaN propagation)
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const auto nan_out = run_case(qnan, qnan, 0.2f, 0.8f, qnan, 0.5f, qnan, 0.2f, 0.8f, false);
+
+            std::printf("INFO: Test 10 disocc=(%.3f,%.3f,%.3f) ring=%.3f clean=%.3f recov=%.3f nan=(%.3f,%.3f,%.3f)\n",
+                        disocc[0], disocc[1], disocc[2], ring[0], clean[0], recov[0],
+                        nan_out[0], nan_out[1], nan_out[2]);
+            if (!(disocc[0] < 0.78f && disocc[1] > 0.22f && disocc[2] < 0.78f) ||
+                !(ring[0] < 0.48f) ||
+                !(std::fabs(clean[0] - 0.42f) < 0.005f) ||
+                !(std::fabs(recov[0] - 0.50f) < 0.02f) ||
+                !(std::isfinite(nan_out[0]) && std::isfinite(nan_out[1]) && std::isfinite(nan_out[2]) &&
+                  nan_out[0] >= 0.19f && nan_out[0] <= 0.81f)) {
+                std::fprintf(stderr, "FAIL: Test 10 fused disocclusion/ringing/recovery/NaN guard failed\n");
+                return 1;
+            }
+            std::printf("PASS: Test 10 (fg_fused_postprocess disocclusion + anti-ringing + motion recovery + NaN guard)\n");
         }
 
         return 0;

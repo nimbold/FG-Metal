@@ -158,6 +158,7 @@ if(TARGET framegen::metal)
     target_link_libraries(framegen-metal4-tests PRIVATE framegen::metal)
     target_include_directories(framegen-metal4-tests PRIVATE
         ${PROJECT_SOURCE_DIR}/src/metal
+        ${PROJECT_BINARY_DIR}/src/metal
     )
     target_compile_features(framegen-metal4-tests PRIVATE cxx_std_23)
     target_compile_options(framegen-metal4-tests PRIVATE

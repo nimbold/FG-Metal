@@ -36,6 +36,9 @@ struct RuntimeConfig {
 /// `~/.config/fgmetal/profiles/<process>.json`.
 [[nodiscard]] RuntimeConfig load_runtime_config();
 
+/// Opens the configured diagnostic log path (called only after process attach).
+void open_log_file(const std::string& path);
+
 /// Writes a bounded diagnostic line to the configured log path (or stderr).
 void log_message(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 

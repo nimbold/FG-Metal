@@ -33,6 +33,7 @@ int main(int argc, char** argv) {
     bool use_srgb = false;
     bool recreate_layer_midway = false;
     bool redundant_set_size = false;
+    double present_min_dur = 0.0;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -54,6 +55,8 @@ int main(int argc, char** argv) {
             recreate_layer_midway = true;
         } else if (std::strcmp(argv[i], "--redundant-set-size") == 0) {
             redundant_set_size = true;
+        } else if (std::strcmp(argv[i], "--present-min-dur") == 0 && i + 1 < argc) {
+            present_min_dur = std::atof(argv[++i]);
         }
     }
 
@@ -140,7 +143,8 @@ int main(int argc, char** argv) {
                         [cb commit];
                     } else {
                         [cb commit];
-                        [drawable present];
+                        if (present_min_dur > 0.0) [drawable presentAfterMinimumDuration:present_min_dur];
+                        else [drawable present];
                     }
                 } else if (@available(macOS 26.0, *)) {
                     id<MTL4CommandAllocator> a = alloc4[f % 4];

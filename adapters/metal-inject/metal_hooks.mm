@@ -51,7 +51,7 @@ struct HookState {
     std::uint64_t tracking_seq{0};
     IpcControlServer ipc_server;
     __strong id hotkey_monitor{nil};
-    std::atomic<bool> active{false}, hotkey_installed{false};
+    std::atomic<bool> active{false}, hotkey_installed{false}, has_tracked_textures{false};
 
     void prune_stale_locked() {
         std::erase_if(cb_presents, [&](const auto& kv) {
@@ -109,9 +109,16 @@ void handle_drawable_present(id<CAMetalDrawable> self, PresentMode mode, double 
     CapturedDrawableInfo info{};
     if (!rt.take_pending_drawable_capture(self, &layer, &info) || !layer || !info.valid) { call_orig(); return; }
     const bool should_fg = info.is_metal4 ? info.suppressed_signal_drawable : rt.should_intercept_present(layer, self);
-    if (!should_fg) { call_orig(); rt.commit_passthrough_frame(layer, self, info); return; }
-    rt.submit_and_present_async(layer, self, info,
+    if (!should_fg) {
+        rt.drain_pending_before_passthrough(layer);
+        call_orig();
+        rt.commit_passthrough_frame(layer, self, info);
+        rt.on_frame_present_complete(layer, false);
+        return;
+    }
+    const bool presented_fg = rt.submit_and_present_async(layer, self, info,
         ^id<CAMetalDrawable>(CAMetalLayer* l) { return call_orig_next_drawable(l); }, mode, val);
+    rt.on_frame_present_complete(layer, presented_fg);
 }
 
 void hook_drawable_present_method_locked(Class dcls, SEL sel, PresentMode mode) {
@@ -172,15 +179,30 @@ void hook_cb_class_locked(Class cb_cls) {
                 enc = reinterpret_cast<id<MTLRenderCommandEncoder>(*)(id, SEL, MTLRenderPassDescriptor*)>(orig)(
                     self, @selector(renderCommandEncoderWithDescriptor:), desc);
             }
-            if (!InternalHookGuard::active() && hooks().active.load(std::memory_order_acquire) && desc) {
-                if (id<MTLTexture> tex = desc.colorAttachments[0].texture) {
+            if (!InternalHookGuard::active() && hooks().active.load(std::memory_order_acquire) &&
+                hooks().has_tracked_textures.load(std::memory_order_acquire) && desc) {
+                id<MTLTexture> ctex[8]{nil, nil, nil, nil, nil, nil, nil, nil};
+                std::size_t ccount = 0;
+                MTLRenderPassColorAttachmentDescriptorArray* colors = desc.colorAttachments;
+                for (NSUInteger idx = 0; idx < 8; ++idx) {
+                    if (id<MTLTexture> tex = colors[idx].texture) ctex[ccount++] = tex;
+                }
+                if (ccount > 0) {
                     auto& h = hooks();
                     std::lock_guard<std::mutex> lock(h.mutex);
-                    if (auto it = h.tex_to_drawable.find((__bridge const void*)tex); it != h.tex_to_drawable.end()) {
-                        if (id<CAMetalDrawable> d = it->second.drawable) {
-                            const std::uint64_t seq = ++h.tracking_seq;
-                            if (h.cb_rendered_drawables.size() > 128) h.prune_stale_locked();
-                            h.cb_rendered_drawables[(__bridge const void*)self] = {d, seq};
+                    for (std::size_t i = 0; i < ccount; ++i) {
+                        id<MTLTexture> tex = ctex[i];
+                        auto it = h.tex_to_drawable.find((__bridge const void*)tex);
+                        if (it == h.tex_to_drawable.end() && tex.parentTexture) {
+                            it = h.tex_to_drawable.find((__bridge const void*)tex.parentTexture);
+                        }
+                        if (it != h.tex_to_drawable.end()) {
+                            if (id<CAMetalDrawable> d = it->second.drawable) {
+                                const std::uint64_t seq = ++h.tracking_seq;
+                                if (h.cb_rendered_drawables.size() > 128) h.prune_stale_locked();
+                                h.cb_rendered_drawables[(__bridge const void*)self] = {d, seq};
+                                break;
+                            }
                         }
                     }
                 }
@@ -270,13 +292,21 @@ void hook_cb_class_locked(Class cb_cls) {
                     call_orig();
                     return;
                 }
+                if (!pstate.intercepted) {
+                    rt.drain_pending_before_passthrough(pstate_layer);
+                }
                 call_orig();
                 if (pstate.intercepted) {
-                    rt.submit_and_present_async(pstate_layer, pstate.drawable, info,
+                    const bool presented_fg = rt.submit_and_present_async(pstate_layer, pstate.drawable, info,
                         ^id<CAMetalDrawable>(CAMetalLayer* l) { return call_orig_next_drawable(l); },
                         pstate.mode, pstate.time_or_duration);
+                    // Release drawable_B before post-present pacing sleep so CAMetalLayer can recycle it immediately.
+                    pstate.drawable = nil;
+                    rt.on_frame_present_complete(pstate_layer, presented_fg);
                 } else {
                     rt.commit_passthrough_frame(pstate_layer, pstate.drawable, info);
+                    pstate.drawable = nil;
+                    rt.on_frame_present_complete(pstate_layer, false);
                 }
                 return;
             }
@@ -332,9 +362,20 @@ void ensure_runtime_classes_hooked(id<MTLDevice> dev, id<CAMetalDrawable> drawab
         InternalHookGuard guard;
         @autoreleasepool {
             if (id<MTLCommandQueue> q3 = [dev newCommandQueue]) {
-                for (id<MTLCommandBuffer> cb : {[q3 commandBuffer], [q3 commandBufferWithUnretainedReferences]}) {
+                MTLCommandBufferDescriptor* cb_desc = [[MTLCommandBufferDescriptor alloc] init];
+                for (id<MTLCommandBuffer> cb : {[q3 commandBuffer],
+                                                [q3 commandBufferWithUnretainedReferences],
+                                                [q3 commandBufferWithDescriptor:cb_desc]}) {
                     if (cb && h.hooked_cb_classes.insert((__bridge const void*)object_getClass(cb)).second)
                         hook_cb_class_locked(object_getClass(cb));
+                }
+            }
+            for (const char* extra_cb_name : {"MTL3On4CommandBuffer", "MTLToolsCommandBuffer"}) {
+                if (Class extra_cls = objc_getClass(extra_cb_name)) {
+                    if (class_conformsToProtocol(extra_cls, @protocol(MTLCommandBuffer)) &&
+                        h.hooked_cb_classes.insert((__bridge const void*)extra_cls).second) {
+                        hook_cb_class_locked(extra_cls);
+                    }
                 }
             }
             if (@available(macOS 26.0, *)) {
@@ -385,6 +426,7 @@ __attribute__((constructor))
 void fgmetal_inject_init() {
     RuntimeConfig cfg = load_runtime_config();
     if (!should_attach_current_process(cfg)) return;
+    open_log_file(cfg.log_path);
     InjectRuntime::shared().initialize(cfg);
 
     auto& h = hooks();
@@ -412,6 +454,7 @@ void fgmetal_inject_init() {
                         const std::uint64_t seq = ++hs.tracking_seq;
                         if (hs.tex_to_drawable.size() > 256) hs.prune_stale_locked();
                         hs.tex_to_drawable[(__bridge const void*)drawable.texture] = {drawable, seq};
+                        hs.has_tracked_textures.store(true, std::memory_order_release);
                     }
                 }
                 return drawable;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #import "async_presenter.hpp"
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -17,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <errno.h>
@@ -29,6 +32,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 namespace framegen::inject {
 namespace {
@@ -59,7 +63,6 @@ FormatInfo classify_metal_format(MTLPixelFormat fmt) noexcept {
     switch (fmt) {
         case MTLPixelFormatBGRA8Unorm:
         case MTLPixelFormatRGBA8Unorm:
-            return {ColorSpace::linear_srgb, AlphaMode::opaque, {TransferFunction::linear, DynamicRange::sdr}, true};
         case MTLPixelFormatBGRA8Unorm_sRGB:
         case MTLPixelFormatRGBA8Unorm_sRGB:
             return {ColorSpace::srgb, AlphaMode::opaque, {TransferFunction::srgb, DynamicRange::sdr}, true};
@@ -126,7 +129,6 @@ fragment float4 fg_overlay_only_fs(VertexOut in [[stage_in]],
 struct PresentOverlayUniforms { std::uint32_t overlay_enabled, is_interpolated, is_metal4, low_latency_mode; };
 
 double query_layer_refresh_hz() noexcept {
-    // [NSScreen mainScreen] is AppKit main-thread only; fall back safely on worker threads.
     if ([NSThread isMainThread]) {
         if (Class cls = objc_getClass("NSScreen")) {
             id screen = ((id(*)(id, SEL))objc_msgSend)(cls, sel_registerName("mainScreen"));
@@ -136,7 +138,25 @@ double query_layer_refresh_hz() noexcept {
             }
         }
     }
-    return 60.0;
+    const CGDirectDisplayID did = CGMainDisplayID();
+    double best_hz = 0.0;
+    if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did)) {
+        const double hz = CGDisplayModeGetRefreshRate(mode);
+        if (std::isfinite(hz) && hz >= 30.0 && hz <= 240.0) best_hz = hz;
+        CGDisplayModeRelease(mode);
+    }
+    if (best_hz <= 0.0) {
+        if (CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, nullptr)) {
+            const CFIndex count = CFArrayGetCount(modes);
+            for (CFIndex i = 0; i < count; ++i) {
+                auto m = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(modes, i)));
+                const double hz = m ? CGDisplayModeGetRefreshRate(m) : 0.0;
+                if (std::isfinite(hz) && hz >= 30.0 && hz <= 240.0) best_hz = std::max(best_hz, hz);
+            }
+            CFRelease(modes);
+        }
+    }
+    return best_hz >= 30.0 ? best_hz : 60.0;
 }
 
 std::string json_escape(const std::string& s) {
@@ -181,27 +201,44 @@ struct Mtl4CaptureSlot {
 };
 
 struct LayerSession {
-    static constexpr std::uint32_t kCaptureRingSize = 4;
+    static constexpr std::uint32_t kCaptureRingSize = 6;
     static constexpr std::uint32_t kMtl4CaptureSlots = 8;
+    static constexpr std::uint32_t kMaxQueuedPresentJobs = 2;
 
     mutable std::mutex mutex;
-    mutable std::mutex present_order_mutex;
+    mutable std::mutex wake_mutex;
+    std::condition_variable wake_cv;
+
     __weak CAMetalLayer* owner_layer{nil};
     __strong id<MTLDevice> device{nil};
     __strong id<MTLCommandQueue> present_queue{nil};
-    __strong id<MTLSharedEvent> capture_event{nil}, present_order_event{nil};
-    std::uint64_t next_capture_value{1}, next_present_order_value{1};
+    __strong id<MTLSharedEvent> capture_event{nil};
+    dispatch_queue_t present_worker_queue{nil};
+    dispatch_queue_t event_notify_queue{nil};
+    __strong MTLSharedEventListener* event_listener{nil};
+    std::uint64_t next_capture_value{1};
 
     std::array<__strong id<MTLTexture>, kCaptureRingSize> capture_ring{}, capture_ring_views{};
     std::array<std::uint64_t, kCaptureRingSize> slot_capture_val{}, slot_sequence{};
     std::array<std::int64_t, kCaptureRingSize> slot_timestamp_ns{};
     std::array<std::shared_ptr<GpuCompletion>, kCaptureRingSize> slot_fg_completion{};
+    // Monotonic per-job ownership token (0 = free) prevents stale old-resolution completions
+    // from clearing a newer frame's slot pin across mid-flight resizes (ABA-free).
+    std::array<std::atomic<std::uint64_t>, kCaptureRingSize> slot_present_owner_token{};
+    std::atomic<std::uint64_t> next_present_token{1};
     std::uint32_t width{0}, height{0}, next_slot{0}, prev_slot{0};
     MTLPixelFormat pixel_format{MTLPixelFormatInvalid};
     bool has_prev_frame{false}, needs_history_reset{true};
     std::atomic<std::uint64_t> sequence_counter{0};
     std::int64_t last_frame_ts_ns{0};
     double ema_source_period_sec{1.0 / 60.0};
+
+    std::atomic<std::uint64_t> present_epoch{1};
+    std::atomic<std::uint64_t> submitted_seq{0};
+    std::atomic<std::uint32_t> queued_present_jobs{0};
+    std::atomic<std::int64_t> last_frame_start_ns{0};
+    std::atomic<std::int64_t> last_cb_gpu_end_ns{0};
+    std::atomic<bool> wine_reflex_sleeping{false};
 
     std::array<Mtl4CaptureSlot, kMtl4CaptureSlots> mtl4_slots{};
     std::uint32_t mtl4_slot_cursor{0};
@@ -222,6 +259,21 @@ struct LayerSession {
     std::atomic<std::uint64_t> generated_submitted{0}, generated_completed{0};
     std::atomic<std::uint64_t> source_presented{0}, passthrough_frames{0};
     std::atomic<std::uint64_t> fail_open_frames{0}, resize_resets{0};
+    std::atomic<std::uint64_t> late_m_drops{0}, overload_skips{0};
+
+    LayerSession() {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        present_worker_queue = dispatch_queue_create("org.framegen.inject.present", attr);
+        event_notify_queue = dispatch_queue_create("org.framegen.inject.event", attr);
+        event_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:event_notify_queue];
+    }
+
+    void cancel_pending_presents(bool bump_epoch) {
+        if (bump_epoch) present_epoch.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lk(wake_mutex);
+        wake_cv.notify_all();
+    }
 
     bool ensure_device_locked(id<MTLDevice> dev, const RuntimeConfig& cfg) {
         if (!dev) return false;
@@ -229,7 +281,6 @@ struct LayerSession {
             device = dev;
             present_queue = [dev newCommandQueue];
             capture_event = [dev newSharedEvent];
-            present_order_event = [dev newSharedEvent];
             blit_library = nil; blit_pso = nil; overlay_only_pso = nil;
             blit_pso_format = MTLPixelFormatInvalid;
             generator.reset(); fg_device = metal::Device{};
@@ -242,6 +293,8 @@ struct LayerSession {
         if (rebuild) {
             metal::FfxOptions opts{};
             opts.use_fused_postprocess = true;
+            opts.stabilize_before_automatic_hud = true;
+            opts.recover_moving_midpoints = true;
             opts.use_metal4 = cfg.use_metal4; opts.use_zsad = cfg.use_zsad;
             opts.content_offset_x = cfg.content_offset_x; opts.content_offset_y = cfg.content_offset_y;
             opts.content_width = cfg.content_width; opts.content_height = cfg.content_height;
@@ -256,12 +309,34 @@ struct LayerSession {
             gen_cw = cfg.content_width; gen_ch = cfg.content_height;
             needs_history_reset = true;
         }
-        return present_queue != nil && capture_event != nil && present_order_event != nil && generator != nullptr;
+        return present_queue != nil && capture_event != nil && generator != nullptr;
+    }
+
+    void release_slot_present_token(std::uint32_t slot, std::uint64_t token) noexcept {
+        if (slot >= kCaptureRingSize || token == 0u) return;
+        std::uint64_t expected = token;
+        (void)slot_present_owner_token[slot].compare_exchange_strong(
+            expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    void note_capture_gpu_completed(std::uint64_t seq, std::int64_t gs, std::int64_t ge) noexcept {
+        if (!(ge > gs && gs > 0)) return;
+        const std::int64_t prev_ge = last_cb_gpu_end_ns.exchange(ge, std::memory_order_acq_rel);
+        std::int64_t eff_gs = gs;
+        if ((ge - gs) < 2'000'000LL && prev_ge > 0 && ge > prev_ge && (ge - prev_ge) < 200'000'000LL) {
+            // Multi-CB renderer (e.g. D3DMetal M3/M4): final drawable/capture CB covers only the
+            // swapchain copy pass; estimate full frame GPU duration from prior completion/frame start.
+            const std::int64_t fstart = last_frame_start_ns.load(std::memory_order_acquire);
+            eff_gs = std::max(prev_ge, fstart);
+            if (eff_gs >= ge) eff_gs = gs;
+        }
+        low_latency.note_gpu_completed(seq, eff_gs, ge, 0);
     }
 
     void reset_capture_ring_locked() {
         capture_ring = {}; capture_ring_views = {};
         slot_fg_completion = {};
+        for (auto& tok : slot_present_owner_token) tok.store(0u, std::memory_order_release);
         width = height = next_slot = prev_slot = 0;
         pixel_format = MTLPixelFormatInvalid;
         has_prev_frame = false; needs_history_reset = true;
@@ -291,6 +366,8 @@ struct LayerSession {
             if (!capture_ring[i] || !capture_ring_views[i]) { reset_capture_ring_locked(); return false; }
         }
         width = w; height = h; pixel_format = fmt;
+        log_message("Capture ring ready: %ux%u fmt=%lu (metal4=%d)",
+                    w, h, static_cast<unsigned long>(fmt), gen_m4 ? 1 : 0);
         return true;
     }
 
@@ -335,12 +412,18 @@ struct LayerSession {
         return true;
     }
 
-    // Selects a capture slot avoiding `prev_slot` and any slot still being read by FrameGenerator.
+    // Selects a capture slot avoiding `prev_slot` and any slot still being read by FG or presenter.
     std::uint32_t peek_capture_slot_locked() const noexcept {
         for (std::uint32_t step = 0; step < kCaptureRingSize; ++step) {
             const std::uint32_t cand = (next_slot + step) % kCaptureRingSize;
             if (has_prev_frame && cand == prev_slot) continue;
+            if (slot_present_owner_token[cand].load(std::memory_order_acquire) != 0u) continue;
             if (!slot_fg_completion[cand] || slot_fg_completion[cand]->is_complete()) return cand;
+        }
+        for (std::uint32_t step = 0; step < kCaptureRingSize; ++step) {
+            const std::uint32_t cand = (next_slot + step) % kCaptureRingSize;
+            if (has_prev_frame && cand == prev_slot) continue;
+            if (slot_present_owner_token[cand].load(std::memory_order_acquire) == 0u) return cand;
         }
         std::uint32_t slot = next_slot;
         if (has_prev_frame && slot == prev_slot) slot = (slot + 1u) % kCaptureRingSize;
@@ -605,11 +688,21 @@ void InjectRuntime::shutdown() {
     }
     if (!impl) return;
     impl->close_reflex_shm();
-    std::lock_guard<std::mutex> lock(impl->state_mutex);
-    impl->pending_captures.clear();
-    impl->texture_to_layer.clear();
-    impl->drawable_to_layer.clear();
-    impl->sessions.clear();
+    std::vector<std::shared_ptr<LayerSession>> live_sessions;
+    {
+        std::lock_guard<std::mutex> lock(impl->state_mutex);
+        for (auto& [_, sess] : impl->sessions) live_sessions.push_back(sess);
+        impl->pending_captures.clear();
+        impl->texture_to_layer.clear();
+        impl->drawable_to_layer.clear();
+        impl->sessions.clear();
+    }
+    for (auto& sess : live_sessions) {
+        sess->cancel_pending_presents(true);
+        std::unique_lock<std::mutex> lk(sess->wake_mutex);
+        sess->wake_cv.wait_for(lk, std::chrono::milliseconds(50),
+                               [&] { return sess->queued_present_jobs.load(std::memory_order_acquire) == 0u; });
+    }
 }
 
 RuntimeConfig InjectRuntime::config() const {
@@ -623,10 +716,17 @@ void InjectRuntime::set_enabled(bool enabled) {
     auto impl = snapshot_impl();
     if (!impl) return;
     { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.enabled = enabled; }
-    std::lock_guard<std::mutex> slock(impl->state_mutex);
-    for (auto& [_, sess] : impl->sessions) {
-        std::lock_guard<std::mutex> l(sess->mutex);
-        sess->needs_history_reset = true;
+    std::vector<std::shared_ptr<LayerSession>> live_sessions;
+    {
+        std::lock_guard<std::mutex> slock(impl->state_mutex);
+        for (auto& [_, sess] : impl->sessions) live_sessions.push_back(sess);
+    }
+    for (auto& sess : live_sessions) {
+        {
+            std::lock_guard<std::mutex> l(sess->mutex);
+            sess->needs_history_reset = true;
+        }
+        if (!enabled) sess->cancel_pending_presents(true);
     }
 }
 
@@ -671,16 +771,15 @@ void InjectRuntime::on_next_drawable_enter(CAMetalLayer* layer) {
 
     RuntimeConfig cfg = config();
     const bool wine_sleeping = impl->poll_and_publish_reflex_shm(*sess, cfg);
-    {
-        std::lock_guard<std::mutex> lock(sess->mutex);
-        sess->sync_low_latency_config_locked(cfg, cfg.enabled && sess->has_prev_frame);
+    sess->wine_reflex_sleeping.store(wine_sleeping, std::memory_order_release);
+    // Do NOT sleep inside nextDrawable: renderers such as D3DMetal acquire the drawable
+    // only at the end of a rendered frame, right before present. Pacing runs post-present.
+    if (sess->last_frame_start_ns.load(std::memory_order_acquire) == 0) {
+        const std::int64_t now = steady_now_ns();
+        sess->last_frame_start_ns.store(now, std::memory_order_release);
+        sess->low_latency.note_marker(sess->sequence_counter.load(std::memory_order_relaxed) + 1u,
+                                      pacing::LatencyMarkerKind::simulation_start, now);
     }
-    // Avoid double-sleeping when Wine Reflex NvAPI_D3D_Sleep already sleeps the game loop.
-    if (!wine_sleeping && cfg.low_latency != pacing::LowLatencyMode::off) {
-        sess->low_latency.sleep_before_frame_start();
-    }
-    sess->low_latency.note_marker(sess->sequence_counter.load(std::memory_order_relaxed) + 1u,
-                                  pacing::LatencyMarkerKind::simulation_start, steady_now_ns());
 }
 
 void InjectRuntime::on_next_drawable_exit(CAMetalLayer* layer, id<CAMetalDrawable> drawable) {
@@ -693,6 +792,41 @@ void InjectRuntime::on_next_drawable_exit(CAMetalLayer* layer, id<CAMetalDrawabl
     if (tex) impl->texture_to_layer[(__bridge const void*)tex] = WeakLayerRef{layer};
 }
 
+void InjectRuntime::on_frame_present_complete(CAMetalLayer* layer, bool fg_active_now) {
+    auto impl = snapshot_impl();
+    if (!impl || !layer) return;
+    auto sess = impl->find_session(layer);
+    if (!sess) return;
+    RuntimeConfig cfg = config();
+    const bool wine_sleeping = sess->wine_reflex_sleeping.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(sess->mutex);
+        sess->sync_low_latency_config_locked(cfg, fg_active_now);
+    }
+    // Pace AFTER Frame N is submitted and its drawable released, right before Frame N+1
+    // samples input. When FG is OFF and no explicit FPS cap is set, remain zero-overhead passthrough.
+    const bool should_pace = !wine_sleeping && cfg.low_latency != pacing::LowLatencyMode::off &&
+                             (fg_active_now || cfg.explicit_fps_cap > 0.0);
+    if (should_pace) {
+        sess->low_latency.sleep_before_frame_start();
+    }
+    const std::int64_t next_start = steady_now_ns();
+    sess->last_frame_start_ns.store(next_start, std::memory_order_release);
+    sess->low_latency.note_marker(sess->sequence_counter.load(std::memory_order_relaxed) + 1u,
+                                  pacing::LatencyMarkerKind::simulation_start, next_start);
+}
+
+void InjectRuntime::drain_pending_before_passthrough(CAMetalLayer* layer) {
+    auto impl = snapshot_impl();
+    if (!impl || !layer) return;
+    auto sess = impl->find_session(layer);
+    if (!sess || sess->queued_present_jobs.load(std::memory_order_acquire) == 0u) return;
+    sess->cancel_pending_presents(true);
+    std::unique_lock<std::mutex> lk(sess->wake_mutex);
+    sess->wake_cv.wait_for(lk, std::chrono::milliseconds(35),
+                           [&] { return sess->queued_present_jobs.load(std::memory_order_acquire) == 0u; });
+}
+
 void InjectRuntime::on_drawable_size_changed(CAMetalLayer* layer, CGSize new_size) {
     auto impl = snapshot_impl();
     if (!impl || !layer) return;
@@ -703,11 +837,14 @@ void InjectRuntime::on_drawable_size_changed(CAMetalLayer* layer, CGSize new_siz
                             new_size.width <= 65536.0 && new_size.height <= 65536.0;
     const auto nw = valid_dims ? static_cast<std::uint32_t>(std::lround(new_size.width)) : 0u;
     const auto nh = valid_dims ? static_cast<std::uint32_t>(std::lround(new_size.height)) : 0u;
-    std::lock_guard<std::mutex> lock(sess->mutex);
-    // Ignore redundant per-frame setDrawableSize: calls with unchanged dimensions or already-reset (0,0).
-    if (nw == sess->width && nh == sess->height) return;
-    sess->reset_capture_ring_locked();
-    sess->resize_resets.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(sess->mutex);
+        // Ignore redundant per-frame setDrawableSize: calls with unchanged dimensions or already-reset (0,0).
+        if (nw == sess->width && nh == sess->height) return;
+        sess->reset_capture_ring_locked();
+        sess->resize_resets.fetch_add(1, std::memory_order_relaxed);
+    }
+    sess->cancel_pending_presents(true);
 }
 
 CAMetalLayer* InjectRuntime::layer_for_texture(id<MTLTexture> texture) {
@@ -782,9 +919,8 @@ CapturedDrawableInfo InjectRuntime::capture_on_metal3_commit(CAMetalLayer* layer
         std::weak_ptr<LayerSession> weak_sess = sess;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             if (auto s = weak_sess.lock()) {
-                const std::int64_t gs = media_sec_to_steady_ns(completed.GPUStartTime);
-                const std::int64_t ge = media_sec_to_steady_ns(completed.GPUEndTime);
-                if (ge > gs && gs > 0) s->low_latency.note_gpu_completed(seq, gs, ge, 0);
+                s->note_capture_gpu_completed(seq, media_sec_to_steady_ns(completed.GPUStartTime),
+                                              media_sec_to_steady_ns(completed.GPUEndTime));
             }
         }];
     }
@@ -876,9 +1012,8 @@ CapturedDrawableInfo InjectRuntime::capture_on_metal4_signal_drawable(
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)keep_alloc; (void)keep_cb; (void)keep_rs; (void)keep_src; (void)keep_dst;
             if (auto s = weak_sess.lock()) {
-                const std::int64_t gs = media_sec_to_steady_ns(fb.GPUStartTime);
-                const std::int64_t ge = media_sec_to_steady_ns(fb.GPUEndTime);
-                if (ge > gs && gs > 0) s->low_latency.note_gpu_completed(seq, gs, ge, 0);
+                s->note_capture_gpu_completed(seq, media_sec_to_steady_ns(fb.GPUStartTime),
+                                              media_sec_to_steady_ns(fb.GPUEndTime));
             }
         }];
         [queue4 commit:&cap_cb count:1 options:opts];
@@ -965,196 +1100,366 @@ bool InjectRuntime::submit_and_present_async(CAMetalLayer* layer, id<CAMetalDraw
 
     RuntimeConfig cfg = config();
     id<MTLCommandQueue> pqueue = nil;
-    id<MTLSharedEvent> cap_ev = nil, order_ev = nil;
-    std::uint64_t order_val = 0, b_seq = 0;
+    id<MTLSharedEvent> cap_ev = nil;
+    id<MTLTexture> src_b_tex = nil;
+    MTLPixelFormat dst_fmt = drawable_B.texture ? drawable_B.texture.pixelFormat : MTLPixelFormatInvalid;
+    std::uint64_t b_seq = 0;
+    std::uint64_t job_epoch = 0;
+    std::uint64_t job_submit_seq = 0;
+    std::uint64_t slot_token = 0;
+    std::uint32_t prior_queued = 0;
     std::shared_ptr<GeneratedFrame> gen_holder;
+    metal::EventPoint m_ev{};
     id<MTLTexture> m_native_tex = nil;
-    id<MTLRenderPipelineState> blit_pso = nil, overlay_pso = nil;
-    double half_period_sec = 0.008;
+    double refresh_hz = 60.0;
+    double ema_period_sec = 1.0 / 60.0;
+    bool skip_fg_overload = false;
+
+    // If the async presenter is already saturated (e.g. WindowServer/minimized drawable stall),
+    // wake it and give it a bounded window to drain below kMaxQueuedPresentJobs before deciding.
+    if (sess->queued_present_jobs.load(std::memory_order_acquire) >= LayerSession::kMaxQueuedPresentJobs) {
+        sess->submitted_seq.fetch_add(1, std::memory_order_acq_rel);
+        std::unique_lock<std::mutex> wlk(sess->wake_mutex);
+        sess->wake_cv.notify_all();
+        sess->wake_cv.wait_for(wlk, std::chrono::milliseconds(8), [&] {
+            return sess->queued_present_jobs.load(std::memory_order_acquire) < LayerSession::kMaxQueuedPresentJobs;
+        });
+    }
 
     {
         std::unique_lock<std::mutex> lock(sess->mutex);
-        pqueue = sess->present_queue; cap_ev = sess->capture_event; order_ev = sess->present_order_event;
+        pqueue = sess->present_queue;
+        cap_ev = sess->capture_event;
+        refresh_hz = std::clamp(sess->refresh_hz, 30.0, 240.0);
+        ema_period_sec = sess->ema_source_period_sec;
         const bool bad = !cfg.enabled || !sess->has_prev_frame || !sess->generator ||
             info.slot >= LayerSession::kCaptureRingSize || sess->prev_slot >= LayerSession::kCaptureRingSize ||
-            sess->prev_slot == info.slot || !sess->capture_ring[sess->prev_slot] || !sess->capture_ring[info.slot];
+            sess->prev_slot == info.slot || !sess->capture_ring[sess->prev_slot] || !sess->capture_ring[info.slot] ||
+            !sess->capture_ring_views[info.slot] || dst_fmt == MTLPixelFormatInvalid;
         const auto fi = classify_metal_format(sess->pixel_format);
         if (bad || !fi.supported) {
             if (info.slot < LayerSession::kCaptureRingSize && sess->capture_ring[info.slot]) {
                 sess->prev_slot = info.slot; sess->has_prev_frame = true;
             }
             lock.unlock();
+            drain_pending_before_passthrough(layer);
             fail_open(pqueue, cap_ev, info.capture_event_value);
             return false;
         }
 
-        id<MTLTexture> prev_tex = sess->capture_ring[sess->prev_slot], curr_tex = sess->capture_ring[info.slot];
-        auto wrap_a = sess->fg_device.wrap_texture(prev_tex, fi.cs, fi.alpha, (__bridge const void*)prev_tex);
-        auto wrap_b = sess->fg_device.wrap_texture(curr_tex, fi.cs, fi.alpha, (__bridge const void*)curr_tex);
-        auto dep_res = sess->fg_device.make_event_dependency({cap_ev, info.capture_event_value});
-        if (!wrap_a || !wrap_b || !dep_res) {
-            sess->prev_slot = info.slot; sess->has_prev_frame = true;
-            lock.unlock();
-            fail_open(pqueue, cap_ev, info.capture_event_value);
-            return false;
-        }
-
-        const std::uint64_t seq_a = sess->slot_sequence[sess->prev_slot], seq_b = sess->slot_sequence[info.slot];
-        const std::int64_t ts_a = sess->slot_timestamp_ns[sess->prev_slot];
-        const std::int64_t ts_b = (sess->slot_timestamp_ns[info.slot] > ts_a) ? sess->slot_timestamp_ns[info.slot] : (ts_a + 16'666'667);
-        const std::int64_t dur = std::clamp<std::int64_t>(ts_b - ts_a, 1'000'000, 250'000'000);
-        b_seq = seq_b;
-
-        FrameSubmission sub{};
-        sub.previous = {std::move(*wrap_a), {(seq_a < seq_b) ? seq_a : (seq_b > 0 ? seq_b - 1 : 0), ts_a, 1, dur}, {}, fi.meta};
-        sub.current  = {std::move(*wrap_b), {seq_b, ts_b, 1, dur}, {}, fi.meta};
-        sub.interpolation = 0.5f;
-        sub.reset_history = sess->needs_history_reset;
-        sub.gpu_dependencies.push_back(std::move(*dep_res));
-        sub.hud_options.mode = cfg.hud_protection ? HudMode::automatic_protection : HudMode::no_hud_knowledge;
-
-        const std::uint32_t prev_slot_used = sess->prev_slot;
-        auto gen_res = sess->generator->submit(sub);
-        sess->prev_slot = info.slot; sess->has_prev_frame = true;
-        if (!gen_res) {
-            log_message("FrameGenerator::submit failed (fail-open): %s", gen_res.error().message.c_str());
+        // Hard cap on queued async jobs prevents capture-ring exhaustion under prolonged WindowServer stalls.
+        prior_queued = sess->queued_present_jobs.load(std::memory_order_acquire);
+        if (prior_queued >= LayerSession::kMaxQueuedPresentJobs) {
+            sess->prev_slot = info.slot;
+            sess->has_prev_frame = true;
             sess->needs_history_reset = true;
+            sess->overload_skips.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
             fail_open(pqueue, cap_ev, info.capture_event_value);
             return false;
         }
-        sess->needs_history_reset = false;
-        sess->slot_fg_completion[prev_slot_used] = gen_res->completion;
-        sess->slot_fg_completion[info.slot] = gen_res->completion;
-        auto ev_res = sess->fg_device.event_point(*gen_res->completion);
-        if (!ev_res) { lock.unlock(); fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
 
-        m_native_tex = sess->fg_device.native_texture(gen_res->texture);
-        auto m_ev = std::move(*ev_res);
-        gen_holder = std::make_shared<GeneratedFrame>(std::move(*gen_res));
-        half_period_sec = std::clamp(sess->ema_source_period_sec * 0.5 - 0.001, 0.003, 0.020);
+        b_seq = sess->slot_sequence[info.slot];
+        src_b_tex = sess->capture_ring_views[info.slot];
 
-        const MTLPixelFormat dst_fmt = drawable_B.texture.pixelFormat;
-        const bool need_fmt_render = m_native_tex && m_native_tex.pixelFormat != dst_fmt &&
-                                     storage_format_for_capture(dst_fmt) != m_native_tex.pixelFormat;
-        if ((cfg.hud_overlay || need_fmt_render) && sess->ensure_blit_pso_locked(dst_fmt)) {
-            blit_pso = sess->blit_pso;
-            overlay_pso = sess->overlay_only_pso;
+        // Bound to at most 1 active FG job so slow GPU frames never pile up
+        // or starve the 3-drawable CAMetalLayer pool.
+        if (prior_queued > 0u) {
+            skip_fg_overload = true;
+            sess->prev_slot = info.slot;
+            sess->has_prev_frame = true;
+            sess->needs_history_reset = true;
+            sess->overload_skips.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            id<MTLTexture> prev_tex = sess->capture_ring[sess->prev_slot], curr_tex = sess->capture_ring[info.slot];
+            auto wrap_a = sess->fg_device.wrap_texture(prev_tex, fi.cs, fi.alpha, (__bridge const void*)prev_tex);
+            auto wrap_b = sess->fg_device.wrap_texture(curr_tex, fi.cs, fi.alpha, (__bridge const void*)curr_tex);
+            auto dep_res = sess->fg_device.make_event_dependency({cap_ev, info.capture_event_value});
+            if (!wrap_a || !wrap_b || !dep_res) {
+                sess->prev_slot = info.slot; sess->has_prev_frame = true;
+                lock.unlock();
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
+            }
+
+            const std::uint64_t seq_a = sess->slot_sequence[sess->prev_slot];
+            const std::int64_t ts_a = sess->slot_timestamp_ns[sess->prev_slot];
+            const std::int64_t ts_b = (sess->slot_timestamp_ns[info.slot] > ts_a) ? sess->slot_timestamp_ns[info.slot] : (ts_a + 16'666'667);
+            const std::int64_t dur = std::clamp<std::int64_t>(ts_b - ts_a, 1'000'000, 250'000'000);
+
+            FrameSubmission sub{};
+            sub.previous = {std::move(*wrap_a), {(seq_a < b_seq) ? seq_a : (b_seq > 0 ? b_seq - 1 : 0), ts_a, 1, dur}, {}, fi.meta};
+            sub.current  = {std::move(*wrap_b), {b_seq, ts_b, 1, dur}, {}, fi.meta};
+            sub.interpolation = 0.5f;
+            sub.reset_history = sess->needs_history_reset;
+            sub.gpu_dependencies.push_back(std::move(*dep_res));
+            sub.hud_options.mode = cfg.hud_protection ? HudMode::automatic_protection : HudMode::no_hud_knowledge;
+            sub.temporal_quality.policy = TemporalQualityPolicy::continuous_source_blend;
+
+            const std::uint32_t prev_slot_used = sess->prev_slot;
+            auto gen_res = sess->generator->submit(sub);
+            sess->prev_slot = info.slot; sess->has_prev_frame = true;
+            if (!gen_res) {
+                log_message("FrameGenerator::submit failed (fail-open): %s", gen_res.error().message.c_str());
+                sess->needs_history_reset = true;
+                lock.unlock();
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
+            }
+            sess->needs_history_reset = false;
+            sess->slot_fg_completion[prev_slot_used] = gen_res->completion;
+            sess->slot_fg_completion[info.slot] = gen_res->completion;
+            auto ev_res = sess->fg_device.event_point(*gen_res->completion);
+            if (!ev_res) {
+                lock.unlock();
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
+            }
+            m_native_tex = sess->fg_device.native_texture(gen_res->texture);
+            m_ev = std::move(*ev_res);
+            gen_holder = std::make_shared<GeneratedFrame>(std::move(*gen_res));
+            sess->generated_submitted.fetch_add(1, std::memory_order_relaxed);
         }
 
-        lock.unlock();
-        InternalHookGuard guard;
-        @autoreleasepool {
-            id<CAMetalDrawable> drawable_M = acquire_drawable ? acquire_drawable(layer) : [layer nextDrawable];
-            if (!drawable_M || !drawable_M.texture || !m_native_tex ||
-                drawable_M.texture.width != m_native_tex.width ||
-                drawable_M.texture.height != m_native_tex.height ||
-                drawable_M.texture.pixelFormat != dst_fmt) {
-                fail_open(pqueue, cap_ev, info.capture_event_value);
-                return false;
-            }
-            if (need_fmt_render && blit_pso == nil) {
-                fail_open(pqueue, cap_ev, info.capture_event_value);
-                return false;
-            }
+        // Reserve slot ownership token, queue count, and sequence atomically under sess->mutex
+        // so concurrent callers on the same layer can never double-admit overlapping FG jobs.
+        slot_token = sess->next_present_token.fetch_add(1, std::memory_order_acq_rel);
+        if (slot_token == 0u) slot_token = sess->next_present_token.fetch_add(1, std::memory_order_acq_rel);
+        sess->slot_present_owner_token[info.slot].store(slot_token, std::memory_order_release);
+        job_epoch = sess->present_epoch.load(std::memory_order_acquire);
+        job_submit_seq = sess->submitted_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+        sess->queued_present_jobs.fetch_add(1, std::memory_order_acq_rel);
+    }
 
-            const bool use_render_M = (cfg.hud_overlay || need_fmt_render) && blit_pso != nil;
-            id<MTLTexture> src_view = (m_native_tex.pixelFormat == drawable_M.texture.pixelFormat)
-                ? m_native_tex : [m_native_tex newTextureViewWithPixelFormat:drawable_M.texture.pixelFormat];
-            if (!use_render_M && !src_view) {
-                fail_open(pqueue, cap_ev, info.capture_event_value);
-                return false;
+    // Wake any earlier job sleeping between M and B (or waiting on a late M) so it completes immediately.
+    if (prior_queued > 0u) {
+        std::lock_guard<std::mutex> lk(sess->wake_mutex);
+        sess->wake_cv.notify_all();
+    }
+
+    // Decoupled single-drawable presentation: do NOT retain `drawable_B` across the async FG wait.
+    // Returning immediately recycles `drawable_B` to CAMetalLayer (avoiding 3-drawable pool starvation)
+    // while `present_worker_queue` acquires at most ONE drawable at a time after GPU readiness.
+    __weak CAMetalLayer* weak_layer = layer;
+    std::weak_ptr<LayerSession> weak_sess = sess;
+    id<CAMetalDrawable> (^acquire_copy)(CAMetalLayer*) = [acquire_drawable copy];
+    const std::uint32_t slot_idx = info.slot;
+    const std::uint64_t cap_val = info.capture_event_value;
+    const bool is_m4_capture = info.is_metal4;
+
+    dispatch_async(sess->present_worker_queue, ^{
+        bool slot_handed_to_cbB = false;
+        struct JobCleanup {
+            std::weak_ptr<LayerSession> ws;
+            std::uint32_t slot;
+            std::uint64_t token;
+            bool* handed;
+            ~JobCleanup() {
+                if (auto s = ws.lock()) {
+                    if (!(*handed)) s->release_slot_present_token(slot, token);
+                    s->queued_present_jobs.fetch_sub(1, std::memory_order_acq_rel);
+                    std::lock_guard<std::mutex> lk(s->wake_mutex);
+                    s->wake_cv.notify_all();
+                }
             }
+        } cleanup{weak_sess, slot_idx, slot_token, &slot_handed_to_cbB};
 
-            std::lock_guard<std::mutex> order_lock(sess->present_order_mutex);
-            id<MTLCommandBuffer> cbM = [pqueue commandBuffer];
-            if (!cbM) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
-            [cbM encodeWaitForEvent:m_ev.event value:m_ev.value];
+        auto s = weak_sess.lock();
+        CAMetalLayer* live_layer = weak_layer;
+        if (!s || !live_layer || !pqueue || !src_b_tex) return;
 
-            if (use_render_M) {
-                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = drawable_M.texture;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                id<MTLRenderCommandEncoder> ren = [cbM renderCommandEncoderWithDescriptor:rpd];
-                if (!ren) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
-                PresentOverlayUniforms u{cfg.hud_overlay ? 1u : 0u, 1u, (cfg.use_metal4 || info.is_metal4) ? 1u : 0u,
-                                         static_cast<std::uint32_t>(cfg.low_latency)};
-                [ren setRenderPipelineState:blit_pso];
-                [ren setFragmentTexture:(src_view ? src_view : m_native_tex) atIndex:0];
-                [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
-                [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                [ren endEncoding];
-            } else {
-                id<MTLBlitCommandEncoder> blit = [cbM blitCommandEncoder];
-                if (!blit) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
-                [blit copyFromTexture:src_view sourceSlice:0 sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(m_native_tex.width, m_native_tex.height, 1)
-                            toTexture:drawable_M.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
-            }
-            order_val = sess->next_present_order_value++;
-            [cbM encodeSignalEvent:order_ev value:order_val];
-            [cbM presentDrawable:drawable_M];
-
-            std::weak_ptr<LayerSession> weak_sess = sess;
-            [cbM addCompletedHandler:^(id<MTLCommandBuffer>) {
-                if (auto s = weak_sess.lock()) {
-                    s->generated_completed.fetch_add(1, std::memory_order_relaxed);
-                    if (gen_holder && gen_holder->completion) {
-                        if (auto fg_ns = gen_holder->completion->gpu_execution_time_ns()) {
-                            s->low_latency.note_fg_gpu_completed(static_cast<std::int64_t>(*fg_ns));
-                        }
+        auto present_texture_fresh = [&](id<MTLTexture> tex, bool is_interp,
+                                         id<MTLSharedEvent> wait_ev, std::uint64_t wait_val,
+                                         double min_dur_sec, bool release_slot_on_complete,
+                                         bool record_b_present) -> bool {
+            // Copy captured state into local values so escaping ObjC completion blocks
+            // never capture the stack-allocated C++ lambda's `this` pointer.
+            const std::weak_ptr<LayerSession> cb_weak = weak_sess;
+            const std::uint32_t cb_slot = slot_idx;
+            const std::uint64_t cb_token = slot_token;
+            const std::uint64_t cb_b_seq = b_seq;
+            const std::shared_ptr<GeneratedFrame> cb_gen = is_interp ? gen_holder : nullptr;
+            InternalHookGuard guard;
+            @autoreleasepool {
+                id<CAMetalDrawable> drw = acquire_copy ? acquire_copy(live_layer) : [live_layer nextDrawable];
+                if (!drw || !drw.texture ||
+                    drw.texture.width != tex.width || drw.texture.height != tex.height) {
+                    return false;
+                }
+                const MTLPixelFormat target_fmt = drw.texture.pixelFormat;
+                const RuntimeConfig live_cfg = InjectRuntime::shared().config();
+                const bool need_fmt_render = tex.pixelFormat != target_fmt &&
+                                             storage_format_for_capture(target_fmt) != tex.pixelFormat;
+                id<MTLTexture> tex_view = (tex.pixelFormat == target_fmt)
+                    ? tex : [tex newTextureViewWithPixelFormat:target_fmt];
+                const bool need_render_path = need_fmt_render || (tex_view == nil);
+                id<MTLRenderPipelineState> bpso = nil, opso = nil;
+                if (live_cfg.hud_overlay || need_render_path) {
+                    std::lock_guard<std::mutex> lk(s->mutex);
+                    if (s->ensure_blit_pso_locked(target_fmt)) {
+                        bpso = s->blit_pso;
+                        opso = s->overlay_only_pso;
                     }
                 }
-                (void)gen_holder;
-            }];
-            [cbM commit];
-            sess->generated_submitted.fetch_add(1, std::memory_order_relaxed);
+                if (need_render_path && bpso == nil) return false;
 
-            id<MTLCommandBuffer> cbB = [pqueue commandBuffer];
-            if (!cbB) {
-                present_drawable_direct(drawable_B, mode, time_or_duration);
-                sess->source_presented.fetch_add(1, std::memory_order_relaxed);
-                return true;
-            }
-            [cbB encodeWaitForEvent:order_ev value:order_val];
-            [cbB encodeWaitForEvent:cap_ev value:info.capture_event_value];
+                id<MTLCommandBuffer> cb = [pqueue commandBuffer];
+                if (!cb) return false;
+                if (wait_ev && wait_val > 0u) [cb encodeWaitForEvent:wait_ev value:wait_val];
 
-            // Blend only the 142x20 status pill with scissor rect instead of full-screen redraw.
-            if (cfg.hud_overlay && overlay_pso != nil && drawable_B.texture.width >= 160 && drawable_B.texture.height >= 40) {
-                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = drawable_B.texture;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                if (id<MTLRenderCommandEncoder> ren = [cbB renderCommandEncoderWithDescriptor:rpd]) {
-                    [ren setScissorRect:MTLScissorRect{14, 14, 142, 20}];
-                    PresentOverlayUniforms u{1u, 0u, (cfg.use_metal4 || info.is_metal4) ? 1u : 0u,
-                                             static_cast<std::uint32_t>(cfg.low_latency)};
-                    [ren setRenderPipelineState:overlay_pso];
+                const bool full_render = (need_render_path || (is_interp && live_cfg.hud_overlay)) && bpso != nil;
+                if (full_render) {
+                    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpd.colorAttachments[0].texture = drw.texture;
+                    rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rpd];
+                    if (!ren) return false;
+                    PresentOverlayUniforms u{live_cfg.hud_overlay ? 1u : 0u, is_interp ? 1u : 0u,
+                                             (live_cfg.use_metal4 || is_m4_capture) ? 1u : 0u,
+                                             static_cast<std::uint32_t>(live_cfg.low_latency)};
+                    [ren setRenderPipelineState:bpso];
+                    [ren setFragmentTexture:(tex_view ? tex_view : tex) atIndex:0];
                     [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
                     [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     [ren endEncoding];
+                } else {
+                    if (!tex_view) return false;
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    if (!blit) return false;
+                    [blit copyFromTexture:tex_view sourceSlice:0 sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(tex.width, tex.height, 1)
+                                toTexture:drw.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
+                    if (!is_interp && live_cfg.hud_overlay && opso != nil &&
+                        drw.texture.width >= 160 && drw.texture.height >= 40) {
+                        MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpd.colorAttachments[0].texture = drw.texture;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        if (id<MTLRenderCommandEncoder> ren = [cb renderCommandEncoderWithDescriptor:rpd]) {
+                            [ren setScissorRect:MTLScissorRect{14, 14, 142, 20}];
+                            PresentOverlayUniforms u{1u, 0u, (live_cfg.use_metal4 || is_m4_capture) ? 1u : 0u,
+                                                     static_cast<std::uint32_t>(live_cfg.low_latency)};
+                            [ren setRenderPipelineState:opso];
+                            [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                            [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                            [ren endEncoding];
+                        }
+                    }
+                }
+
+                if (min_dur_sec > 0.0) {
+                    [cb presentDrawable:drw afterMinimumDuration:min_dur_sec];
+                } else {
+                    [cb presentDrawable:drw];
+                }
+
+                if (record_b_present) {
+                    [drw addPresentedHandler:^(id<MTLDrawable> presented) {
+                        if (auto ss = cb_weak.lock()) {
+                            const std::int64_t pt = media_sec_to_steady_ns(presented.presentedTime);
+                            ss->low_latency.note_frame_presented(cb_b_seq, pt > 0 ? pt : steady_now_ns());
+                        }
+                    }];
+                }
+                if (release_slot_on_complete) {
+                    id<MTLTexture> keep_b = tex;
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                        (void)keep_b;
+                        if (auto ss = cb_weak.lock()) ss->release_slot_present_token(cb_slot, cb_token);
+                    }];
+                    slot_handed_to_cbB = true;
+                } else if (is_interp) {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                        if (auto ss = cb_weak.lock()) {
+                            ss->generated_completed.fetch_add(1, std::memory_order_relaxed);
+                            if (cb_gen && cb_gen->completion) {
+                                if (auto fg_ns = cb_gen->completion->gpu_execution_time_ns()) {
+                                    ss->low_latency.note_fg_gpu_completed(static_cast<std::int64_t>(*fg_ns));
+                                }
+                            }
+                        }
+                    }];
+                }
+                [cb commit];
+                return true;
+            }
+        };
+
+        const double disp_sec = 1.0 / refresh_hz;
+        const double disp_ms = disp_sec * 1000.0;
+        bool presented_m = false;
+
+        if (!skip_fg_overload && gen_holder && gen_holder->completion && m_native_tex && m_ev.event && m_ev.value > 0u) {
+            // Wait asynchronously for MetalFX completion BEFORE acquiring drawable_M so
+            // drawable_M is held for ~0.2 ms instead of 10-16 ms, with a hard deadline drop.
+            auto m_ready = std::make_shared<std::atomic<bool>>(m_ev.event.signaledValue >= m_ev.value);
+            if (!m_ready->load(std::memory_order_acquire) && s->event_listener) {
+                [m_ev.event notifyListener:s->event_listener atValue:m_ev.value block:^(id<MTLSharedEvent>, uint64_t) {
+                    m_ready->store(true, std::memory_order_release);
+                    if (auto ss = weak_sess.lock()) {
+                        std::lock_guard<std::mutex> lk(ss->wake_mutex);
+                        ss->wake_cv.notify_all();
+                    }
+                }];
+            }
+            const auto m_budget_us = static_cast<std::int64_t>(std::clamp(disp_ms * 1.45, 10.0, 24.0) * 1000.0);
+            const auto m_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(m_budget_us);
+            {
+                std::unique_lock<std::mutex> lk(s->wake_mutex);
+                s->wake_cv.wait_until(lk, m_deadline, [&] {
+                    return m_ready->load(std::memory_order_acquire) ||
+                           m_ev.event.signaledValue >= m_ev.value ||
+                           s->present_epoch.load(std::memory_order_acquire) != job_epoch ||
+                           s->submitted_seq.load(std::memory_order_acquire) != job_submit_seq;
+                });
+            }
+
+            const bool still_current = (s->present_epoch.load(std::memory_order_acquire) == job_epoch) &&
+                                       (s->submitted_seq.load(std::memory_order_acquire) == job_submit_seq);
+            const bool m_done = m_ready->load(std::memory_order_acquire) || (m_ev.event.signaledValue >= m_ev.value);
+            if (m_done) {
+                if (auto fg_ns = gen_holder->completion->gpu_execution_time_ns()) {
+                    s->low_latency.note_fg_gpu_completed(static_cast<std::int64_t>(*fg_ns));
                 }
             }
-            if (mode == PresentMode::at_time && time_or_duration > 0.0) {
-                [cbB presentDrawable:drawable_B atTime:time_or_duration];
-            } else {
-                const double dur = (mode == PresentMode::after_minimum_duration && time_or_duration > half_period_sec)
-                                       ? time_or_duration : half_period_sec;
-                [cbB presentDrawable:drawable_B afterMinimumDuration:dur];
-            }
-            [drawable_B addPresentedHandler:^(id<MTLDrawable> presented) {
-                if (auto s = weak_sess.lock()) {
-                    const std::int64_t pt = media_sec_to_steady_ns(presented.presentedTime);
-                    s->low_latency.note_frame_presented(b_seq, pt > 0 ? pt : steady_now_ns());
+            // Note: on Metal 4, m_ev signals on the GPU before MTL4CommitOptions feedback updates
+            // poll_status() from pending -> complete, so treat signaled + !failed as GPU-ready.
+            if (still_current && m_done && gen_holder->completion->poll_status() != GpuCompletionStatus::failed) {
+                presented_m = present_texture_fresh(m_native_tex, true, m_ev.event, m_ev.value, 0.0, false, false);
+                if (presented_m) {
+                    // Pace M -> B strictly under one display refresh (< 0.78 * disp_ms) so B lands
+                    // on the very next vsync and NEVER triggers CoreAnimation's 2-vsync skip.
+                    const double half_src_ms = ema_period_sec * 500.0;
+                    const double wait_ms = std::clamp(std::min(half_src_ms, disp_ms) - 3.5, 2.0, disp_ms * 0.72);
+                    const auto slot_deadline = std::chrono::steady_clock::now() +
+                                               std::chrono::microseconds(static_cast<std::int64_t>(wait_ms * 1000.0));
+                    std::unique_lock<std::mutex> lk(s->wake_mutex);
+                    s->wake_cv.wait_until(lk, slot_deadline, [&] {
+                        return s->present_epoch.load(std::memory_order_acquire) != job_epoch ||
+                               s->submitted_seq.load(std::memory_order_acquire) != job_submit_seq;
+                    });
                 }
-            }];
-            [cbB commit];
-            sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+            } else if (s->present_epoch.load(std::memory_order_acquire) == job_epoch) {
+                const auto drops = s->late_m_drops.fetch_add(1, std::memory_order_relaxed) + 1u;
+                if (drops <= 8u) {
+                    log_message("Dropped late/superseded M frame (drops=%llu m_done=%d still_current=%d)",
+                                static_cast<unsigned long long>(drops), m_done ? 1 : 0, still_current ? 1 : 0);
+                }
+            }
         }
-    }
-    return true;
+
+        // Present real source frame B from capture_ring with min_dur strictly < 1 display refresh
+        // when M was presented (prevents same-vsync overwrite AND prevents 2-vsync jump).
+        const double min_b_dur = presented_m ? std::clamp(disp_sec * 0.75, 0.003, 0.0125) : 0.0;
+        if (present_texture_fresh(src_b_tex, false, cap_ev, cap_val, min_b_dur, true, true)) {
+            s->source_presented.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s->fail_open_frames.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    return !skip_fg_overload;
 }
 
 std::string InjectRuntime::handle_ipc_command(const std::string& command) {
@@ -1195,6 +1500,7 @@ std::string InjectRuntime::handle_ipc_command(const std::string& command) {
 std::string InjectRuntime::stats_json() const {
     const RuntimeConfig cfg = config();
     std::uint64_t m3_cap = 0, m4_cap = 0, gen_sub = 0, gen_done = 0, src_pres = 0, pt = 0, fo = 0, rs = 0;
+    std::uint64_t late_m = 0, ovl_skip = 0;
     std::size_t session_count = 0;
     pacing::LowLatencyTelemetry ll_tel{};
     std::uint64_t best_activity = 0;
@@ -1214,6 +1520,8 @@ std::string InjectRuntime::stats_json() const {
             pt += s->passthrough_frames.load(std::memory_order_relaxed);
             fo += s->fail_open_frames.load(std::memory_order_relaxed);
             rs += s->resize_resets.load(std::memory_order_relaxed);
+            late_m += s->late_m_drops.load(std::memory_order_relaxed);
+            ovl_skip += s->overload_skips.load(std::memory_order_relaxed);
             if (!has_ll || s_m3 + s_m4 > best_activity) {
                 ll_tel = s->low_latency.telemetry();
                 best_activity = s_m3 + s_m4;
@@ -1229,7 +1537,8 @@ std::string InjectRuntime::stats_json() const {
         "\"metal3_captures\":%llu,\"metal4_captures\":%llu,"
         "\"generated_submitted\":%llu,\"generated_completed\":%llu,"
         "\"source_presented\":%llu,\"passthrough_frames\":%llu,"
-        "\"fail_open_frames\":%llu,\"resize_resets\":%llu,"
+        "\"fail_open_frames\":%llu,\"late_m_drops\":%llu,\"overload_skips\":%llu,"
+        "\"resize_resets\":%llu,"
         "\"gpu_frame_ms\":%.3f,\"fg_gpu_ms\":%.3f,\"queue_wait_ms\":%.3f,"
         "\"sim_to_present_p50_ms\":%.3f,\"effective_source_cap_hz\":%.2f}";
     const auto& proc = cached_process_name_json();
@@ -1243,7 +1552,8 @@ std::string InjectRuntime::stats_json() const {
             static_cast<unsigned long long>(m3_cap), static_cast<unsigned long long>(m4_cap),
             static_cast<unsigned long long>(gen_sub), static_cast<unsigned long long>(gen_done),
             static_cast<unsigned long long>(src_pres), static_cast<unsigned long long>(pt),
-            static_cast<unsigned long long>(fo), static_cast<unsigned long long>(rs),
+            static_cast<unsigned long long>(fo), static_cast<unsigned long long>(late_m),
+            static_cast<unsigned long long>(ovl_skip), static_cast<unsigned long long>(rs),
             static_cast<double>(ll_tel.gpu_frame_time_ema_ns) * 1e-6,
             static_cast<double>(ll_tel.fg_gpu_time_ema_ns) * 1e-6,
             static_cast<double>(ll_tel.estimated_render_queue_ns) * 1e-6,

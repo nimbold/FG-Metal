@@ -390,6 +390,155 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Regression: start with FGMETAL_ENABLE=0 (passthrough OFF), then toggle ON via fgmetal-ctl.
+    {
+        auto host = spawn_host(
+            host_path, dylib_path,
+            {"--mode", "metal3-drawable", "--frames", "24", "--delay-ms", "20", "--resize-frame", "0", "--hold-ms", "350"},
+            {"FGMETAL_ENABLE=0", "FGMETAL_METAL4=1", "FGMETAL_LOW_LATENCY=on",
+             "FGMETAL_TARGET_PROCESS=metal3-drawable"});
+        std::string log;
+        if (host.pid <= 0 || !wait_for_stdout_token(host.stdout_fd, "READY", 4000, log)) {
+            std::cerr << "[FAIL] start_off_then_on: host did not emit READY\n";
+            if (host.pid > 0) { kill(host.pid, SIGKILL); wait_host_exit(host); }
+            ++fails;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            const std::string s_off = run_ctl(ctl_path, host.pid, "STATUS");
+            bool en_off = true;
+            std::uint64_t pt_off = 0, gen_off = 0;
+            const bool off_ok = extract_bool(s_off, "enabled", en_off) && !en_off &&
+                                extract_u64(s_off, "passthrough_frames", pt_off) && pt_off >= 2 &&
+                                extract_u64(s_off, "generated_submitted", gen_off) && gen_off == 0;
+            const std::string r_on = run_ctl(ctl_path, host.pid, "ON");
+            bool en_on = false;
+            const bool on_ok = extract_bool(r_on, "enabled", en_on) && en_on;
+            const bool done_ok = wait_for_stdout_token(host.stdout_fd, "DONE_FRAMES", 8000, log);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const std::string s_final = run_ctl(ctl_path, host.pid, "STATS");
+            const int rc = wait_host_exit(host);
+            std::uint64_t gen_sub = 0, gen_done = 0, fail_open = 0;
+            if (!off_ok || !on_ok || !done_ok || rc != 0 ||
+                !extract_u64(s_final, "generated_submitted", gen_sub) ||
+                !extract_u64(s_final, "generated_completed", gen_done) ||
+                !extract_u64(s_final, "fail_open_frames", fail_open) ||
+                gen_sub < 6 || gen_done < 6 || fail_open != 0) {
+                std::cerr << "[FAIL] start_off_then_on: off=" << s_off << " final=" << s_final << " rc=" << rc << "\n";
+                ++fails;
+            } else {
+                std::cout << "[PASS] Start OFF (argv-matched target) -> live ON via fgmetal-ctl (pt_off="
+                          << pt_off << " gen_done=" << gen_done << " fail_open=" << fail_open << ")\n";
+            }
+        }
+    }
+
+    // Regression: D3DMetal-style presentAfterMinimumDuration:0.016666667 decoupled presentation
+    // + zero-overhead OFF passthrough (must not stall or starve 3-drawable pool).
+    {
+        const auto t_off_0 = std::chrono::steady_clock::now();
+        auto off_host = spawn_host(
+            host_path, dylib_path,
+            {"--mode", "metal3-drawable", "--present-min-dur", "0.016666667",
+             "--frames", "18", "--delay-ms", "2", "--resize-frame", "0", "--hold-ms", "50"},
+            {"FGMETAL_ENABLE=0", "FGMETAL_METAL4=1", "FGMETAL_LOW_LATENCY=on"});
+        std::string off_log;
+        if (off_host.pid <= 0 || !wait_for_stdout_token(off_host.stdout_fd, "DONE_FRAMES", 4000, off_log)) {
+            std::cerr << "[FAIL] zero_overhead_off: host hung\n";
+            if (off_host.pid > 0) { kill(off_host.pid, SIGKILL); wait_host_exit(off_host); }
+            ++fails;
+        } else {
+            const auto off_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_off_0).count();
+            const std::string st = run_ctl(ctl_path, off_host.pid, "STATS");
+            const int rc = wait_host_exit(off_host);
+            std::uint64_t pt = 0, gen = 0, fo = 0;
+            if (rc != 0 || off_elapsed_ms > 500 ||
+                !extract_u64(st, "passthrough_frames", pt) ||
+                !extract_u64(st, "generated_submitted", gen) ||
+                !extract_u64(st, "fail_open_frames", fo) ||
+                pt < 15 || gen != 0 || fo != 0) {
+                std::cerr << "[FAIL] zero_overhead_off: elapsed=" << off_elapsed_ms << "ms rc=" << rc << " stats=" << st << "\n";
+                ++fails;
+            } else {
+                std::cout << "[PASS] Zero-overhead OFF passthrough (18 frames in " << off_elapsed_ms
+                          << " ms, pt=" << pt << " gen=" << gen << ")\n";
+            }
+        }
+
+        auto d3dm_host = spawn_host(
+            host_path, dylib_path,
+            {"--mode", "metal3-drawable", "--present-min-dur", "0.016666667",
+             "--frames", "20", "--delay-ms", "20", "--resize-frame", "0", "--hold-ms", "400"},
+            {"FGMETAL_ENABLE=1", "FGMETAL_METAL4=1", "FGMETAL_LOW_LATENCY=boost", "FGMETAL_OVERLAY=1"});
+        std::string d3dm_log;
+        if (d3dm_host.pid <= 0 || !wait_for_stdout_token(d3dm_host.stdout_fd, "READY", 4000, d3dm_log)) {
+            std::cerr << "[FAIL] d3dmetal_min_dur_decoupled: did not emit READY\n";
+            if (d3dm_host.pid > 0) { kill(d3dm_host.pid, SIGKILL); wait_host_exit(d3dm_host); }
+            ++fails;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(160));
+            (void)run_ctl(ctl_path, d3dm_host.pid, "OFF");
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            (void)run_ctl(ctl_path, d3dm_host.pid, "ON");
+            const bool done = wait_for_stdout_token(d3dm_host.stdout_fd, "DONE_FRAMES", 8000, d3dm_log);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            const std::string st = run_ctl(ctl_path, d3dm_host.pid, "STATS");
+            const int rc = wait_host_exit(d3dm_host);
+            std::uint64_t gen_done = 0, src = 0, fo = 0, late_m = 0, ovl = 0;
+            if (!done || rc != 0 ||
+                !extract_u64(st, "generated_completed", gen_done) ||
+                !extract_u64(st, "source_presented", src) ||
+                !extract_u64(st, "fail_open_frames", fo) ||
+                !extract_u64(st, "late_m_drops", late_m) ||
+                !extract_u64(st, "overload_skips", ovl) ||
+                gen_done < 8 || src < 18 || fo != 0) {
+                std::cerr << "[FAIL] d3dmetal_min_dur_decoupled: rc=" << rc << " stats=" << st << "\n";
+                ++fails;
+            } else {
+                std::cout << "[PASS] D3DMetal presentAfterMinimumDuration decoupled presenter + ON->OFF->ON (gen_done="
+                          << gen_done << " src=" << src << " late_m=" << late_m << " ovl=" << ovl << " fo=" << fo << ")\n";
+            }
+        }
+    }
+
+    // Worst-case stress: unthrottled burst (--delay-ms 0, low_latency=off) + mid-flight resize +
+    // rapid ON/OFF/OVERLAY/ZSAD storm (stresses kMaxQueuedPresentJobs, token ABA safety, and drain).
+    {
+        auto storm = spawn_host(
+            host_path, dylib_path,
+            {"--mode", "metal3-drawable", "--present-min-dur", "0.016666667",
+             "--frames", "36", "--delay-ms", "0", "--resize-frame", "16", "--hold-ms", "300"},
+            {"FGMETAL_ENABLE=1", "FGMETAL_METAL4=1", "FGMETAL_LOW_LATENCY=off"});
+        std::string storm_log;
+        if (storm.pid <= 0 || !wait_for_stdout_token(storm.stdout_fd, "READY", 4000, storm_log)) {
+            std::cerr << "[FAIL] burst_resize_toggle_storm: did not emit READY\n";
+            if (storm.pid > 0) { kill(storm.pid, SIGKILL); wait_host_exit(storm); }
+            ++fails;
+        } else {
+            const char* cmds[] = {"OVERLAY ON", "OFF", "ZSAD ON", "ON", "OVERLAY OFF", "OFF", "ON", "ZSAD OFF"};
+            for (const char* c : cmds) {
+                (void)run_ctl(ctl_path, storm.pid, c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            const bool done = wait_for_stdout_token(storm.stdout_fd, "DONE_FRAMES", 8000, storm_log);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            const std::string st = run_ctl(ctl_path, storm.pid, "STATS");
+            const int rc = wait_host_exit(storm);
+            std::uint64_t m3 = 0, src = 0, resizes = 0;
+            if (!done || rc != 0 ||
+                !extract_u64(st, "metal3_captures", m3) ||
+                !extract_u64(st, "source_presented", src) ||
+                !extract_u64(st, "resize_resets", resizes) ||
+                m3 < 30 || src < 20 || resizes < 1) {
+                std::cerr << "[FAIL] burst_resize_toggle_storm: done=" << done << " rc=" << rc << " stats=" << st << "\n";
+                ++fails;
+            } else {
+                std::cout << "[PASS] Unthrottled burst + mid-flight resize + rapid ON/OFF/ZSAD/OVERLAY storm (m3="
+                          << m3 << " src=" << src << " resizes=" << resizes << ")\n";
+            }
+        }
+    }
+
     // Regression: fgmetal-ctl must reject 64->32 bit overflowing --pid values (4294967295 -> -1).
     {
         pid_t p = fork();

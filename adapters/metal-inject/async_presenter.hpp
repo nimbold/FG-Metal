@@ -56,6 +56,14 @@ public:
     /// Invoked on exiting `[CAMetalLayer nextDrawable]` with the returned drawable.
     void on_next_drawable_exit(CAMetalLayer* layer, id<CAMetalDrawable> drawable);
 
+    /// Invoked immediately AFTER submitting a frame's present (when no drawable is held)
+    /// to pace the start of the next frame cleanly before input sampling.
+    void on_frame_present_complete(CAMetalLayer* layer, bool fg_active_now);
+
+    /// Drains any pending decoupled async presentations on `layer` before a direct
+    /// passthrough present so `ON -> OFF` transitions preserve strict display order.
+    void drain_pending_before_passthrough(CAMetalLayer* layer);
+
     /// Invoked on `[CAMetalLayer setDrawableSize:]`.
     void on_drawable_size_changed(CAMetalLayer* layer, CGSize new_size);
 

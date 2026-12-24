@@ -426,7 +426,15 @@ kernel void fg_fused_postprocess(
     }
 
     if (!reset && params.recoverMotion != 0u && params.hasCoarseMv != 0u) {
-        if (rgbDistH(a.rgb, b.rgb) > 0.06h && min(rgbDistH(cur.rgb, a.rgb), rgbDistH(cur.rgb, b.rgb)) < 0.025h) {
+        if (!all(isfinite(cur.rgb))) cur.rgb = 0.5h * (a.rgb + b.rgb);
+        const half abDist = rgbDistH(a.rgb, b.rgb);
+        const half nbDiff = max(
+            abDist,
+            max(max(rgbDistH(tileA[selfIdx - 1].rgb, tileB[selfIdx - 1].rgb),
+                    rgbDistH(tileA[selfIdx + 1].rgb, tileB[selfIdx + 1].rgb)),
+                max(rgbDistH(tileA[selfIdx - kPadW].rgb, tileB[selfIdx - kPadW].rgb),
+                    rgbDistH(tileA[selfIdx + kPadW].rgb, tileB[selfIdx + kPadW].rgb))));
+        if (nbDiff > 0.035h) {
             constexpr sampler mvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
             const uint mw = motionTex.get_width(), mh = motionTex.get_height();
             const float2 mv_denom = (params.mvIsCoarse8x != 0u)
@@ -435,20 +443,73 @@ kernel void fg_fused_postprocess(
             const float2 scale = float2(params.mvScaleX, params.mvScaleY);
             const float2 v = float2(motionTex.sample(mvSampler, (float2(gid) + 0.5f) * inv_dim).xy) * scale;
             const float mag = length(v);
-            if (mag >= 2.0f && mag <= 96.0f) {
+
+            bool applyDisoccGuard = false;
+            half guardStrength = 0.0h;
+
+            if (!isfinite(mag) || mag > 96.0f) {
+                applyDisoccGuard = true;
+                guardStrength = 1.0h;
+            } else if (mag >= 2.0f) {
                 const int2 delta = int2(round(v));
                 const int2 pb = int2(gid) - delta / 2, pa = pb + delta;
                 if (all(min(pa, pb) >= 1) && all(max(pa, pb) < int2(w, h) - 1)) {
                     const float2 vb = float2(motionTex.sample(mvSampler, (float2(pb) + 0.5f) * inv_dim).xy) * scale;
-                    if (length(vb - v) <= max(1.0f, 0.12f * mag)) {
-                        const half3 wa = prevColor.read(uint2(pa)).rgb, wb = currColor.read(uint2(pb)).rgb;
-                        half residual = rgbDistH(wa, wb);
-                        for (int i = 0; i < 4; ++i) {
-                            int2 q = (i < 2) ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
-                            residual += rgbDistH(prevColor.read(uint2(pa + q)).rgb, currColor.read(uint2(pb + q)).rgb);
-                        }
-                        cur.rgb = mix(cur.rgb, 0.5h * (wa + wb), 1.0h - smoothstep(0.04h, 0.20h, residual));
+                    const float vbDiff = length(vb - v);
+                    const bool flowConsistent = isfinite(vbDiff) && vbDiff <= max(1.5f, 0.16f * mag);
+                    const half3 wa = prevColor.read(uint2(pa)).rgb, wb = currColor.read(uint2(pb)).rgb;
+                    half residual = rgbDistH(wa, wb);
+                    for (int i = 0; i < 4; ++i) {
+                        int2 q = (i < 2) ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
+                        residual += rgbDistH(prevColor.read(uint2(pa + q)).rgb, currColor.read(uint2(pb + q)).rgb);
                     }
+                    if (flowConsistent && isfinite(residual) && residual < 0.24h) {
+                        // Valid tracked motion: recover endpoint-collapsed midpoints and clamp ringing halos.
+                        if (abDist > 0.06h && min(rgbDistH(cur.rgb, a.rgb), rgbDistH(cur.rgb, b.rgb)) < 0.025h) {
+                            cur.rgb = mix(cur.rgb, 0.5h * (wa + wb), 1.0h - smoothstep(0.04h, 0.20h, residual));
+                        } else {
+                            const half3 wLo = min(wa, wb) - half3(0.04h);
+                            const half3 wHi = max(wa, wb) + half3(0.04h);
+                            const half3 wClamped = clamp(cur.rgb, wLo, wHi);
+                            const half ring = rgbDistH(cur.rgb, wClamped);
+                            if (ring > 0.03h) {
+                                cur.rgb = mix(cur.rgb, wClamped, smoothstep(0.03h, 0.16h, ring) * 0.85h);
+                            }
+                        }
+                    } else {
+                        // Disocclusion or inconsistent optical flow: guard warped artifacts via 3x3 shared hull.
+                        applyDisoccGuard = true;
+                        guardStrength = (flowConsistent && isfinite(residual)) ? smoothstep(0.24h, 0.60h, residual) : 1.0h;
+                    }
+                } else {
+                    applyDisoccGuard = true;
+                    guardStrength = 1.0h;
+                }
+            } else if (nbDiff > 0.08h) {
+                // Zero/tiny coarse flow over fast thin motion (e.g., weapon swing): suppress unsupported outliers.
+                applyDisoccGuard = true;
+                guardStrength = 0.78h;
+            }
+
+            if (applyDisoccGuard && guardStrength > 0.0h) {
+                half3 boxMin = min(a.rgb, b.rgb);
+                half3 boxMax = max(a.rgb, b.rgb);
+                half bestLocal = min(rgbDistH(cur.rgb, a.rgb), rgbDistH(cur.rgb, b.rgb));
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int rowOff = selfIdx + dy * kPadW;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const half3 sa = tileA[rowOff + dx].rgb;
+                        const half3 sb = tileB[rowOff + dx].rgb;
+                        boxMin = min(boxMin, min(sa, sb));
+                        boxMax = max(boxMax, max(sa, sb));
+                        bestLocal = min(bestLocal, min(rgbDistH(cur.rgb, sa), rgbDistH(cur.rgb, sb)));
+                    }
+                }
+                const half outlier = smoothstep(0.04h, 0.18h, bestLocal);
+                if (outlier > 0.0h) {
+                    const half3 clamped = clamp(cur.rgb, boxMin, boxMax);
+                    const half3 safeBlend = mix(clamped, 0.5h * (a.rgb + b.rgb), 0.45h);
+                    cur.rgb = mix(cur.rgb, safeBlend, clamp(guardStrength * outlier * 0.82h, 0.0h, 0.85h));
                 }
             }
         }
