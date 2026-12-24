@@ -65,7 +65,7 @@ struct UpscalerFramePacket {
     std::array<float, 16> view_to_clip{};
 
     [[nodiscard]] bool has_valid_game_motion() const noexcept {
-        return curr_color_texture != nullptr &&
+        return (curr_color_texture != nullptr || hudless_color_texture != nullptr) &&
                motion_vectors_texture != nullptr &&
                depth_texture != nullptr &&
                render_width >= 64u &&

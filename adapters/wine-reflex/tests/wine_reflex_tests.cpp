@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 int main() {
@@ -80,9 +81,9 @@ int main() {
     }
     for (std::uint64_t i = 0; i < wseq; ++i) {
         const auto& m = shm->markers[i % FGMETAL_REFLEX_MARKER_RING];
-        ll.note_marker(m.frame_id,
-                       static_cast<framegen::pacing::LatencyMarkerKind>(m.kind),
-                       m.timestamp_ns);
+        ll.note_marker(m.frame_id.load(std::memory_order_relaxed),
+                       static_cast<framegen::pacing::LatencyMarkerKind>(m.kind.load(std::memory_order_relaxed)),
+                       m.timestamp_ns.load(std::memory_order_relaxed));
     }
 
     // Publish telemetry back through shm -> client reads via fgmetal_reflex_get_latency
@@ -119,6 +120,48 @@ int main() {
     munmap(shm, sizeof(FgMetalReflexShm));
     fgmetal_reflex_close(client);
     fgmetal_reflex_close(host);
+
+    // 5. Regression: negative pid rejected, concurrent O_CREAT|O_EXCL exclusivity,
+    //    and multi-thread fgmetal_reflex_set_marker zero-lost-write stress.
+    if (fgmetal_reflex_open(-1, true) != nullptr) {
+        std::cerr << "[FAIL] negative target_pid was not rejected\n";
+        return 1;
+    }
+    fgmetal_reflex_ctx_t* h1 = fgmetal_reflex_open(pid, true);
+    fgmetal_reflex_ctx_t* h2 = fgmetal_reflex_open(pid, true); // Must attach, not clobber or double-unlink!
+    if (!h1 || !h2) {
+        std::cerr << "[FAIL] concurrent O_CREAT|O_EXCL open failed\n";
+        fgmetal_reflex_close(h2); fgmetal_reflex_close(h1);
+        return 1;
+    }
+    std::thread w1([&] {
+        for (std::uint64_t i = 1; i <= 200; ++i)
+            fgmetal_reflex_set_marker(h1, i, FGMETAL_MARKER_SIMULATION_START, static_cast<std::int64_t>(i * 1000));
+    });
+    std::thread w2([&] {
+        for (std::uint64_t i = 201; i <= 400; ++i)
+            fgmetal_reflex_set_marker(h2, i, FGMETAL_MARKER_RENDER_SUBMIT_END, static_cast<std::int64_t>(i * 1000));
+    });
+    w1.join();
+    w2.join();
+    // Verify h2 closing does NOT unlink the segment owned by h1!
+    fgmetal_reflex_close(h2);
+    int check_fd = shm_open(name, O_RDWR, 0600);
+    if (check_fd < 0) {
+        std::cerr << "[FAIL] non-owner handle unlinked live SHM\n";
+        fgmetal_reflex_close(h1);
+        return 1;
+    }
+    auto* shm2 = static_cast<FgMetalReflexShm*>(
+        mmap(nullptr, sizeof(FgMetalReflexShm), PROT_READ | PROT_WRITE, MAP_SHARED, check_fd, 0));
+    close(check_fd);
+    const auto final_seq = (shm2 != MAP_FAILED) ? shm2->marker_write_seq.load(std::memory_order_acquire) : 0ULL;
+    if (shm2 != MAP_FAILED) munmap(shm2, sizeof(FgMetalReflexShm));
+    fgmetal_reflex_close(h1);
+    if (final_seq != 400ULL) {
+        std::cerr << "[FAIL] multi-thread marker writes lost updates: seq=" << final_seq << " (expected 400)\n";
+        return 1;
+    }
 
     std::cout << "[PASS] Wine Reflex SHM Bridge (markers=" << wseq
               << " p50_us=" << rep.sim_to_present_p50_us

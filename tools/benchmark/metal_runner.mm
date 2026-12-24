@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include "framegen/frame_generator.hpp"
 #include "framegen/metal.hpp"
@@ -140,7 +142,7 @@ std::string next_ppm_token(const std::vector<std::uint8_t>& bytes, std::size_t& 
     while (cursor < bytes.size()) {
         const auto c = bytes[cursor];
         if (c == '#') {
-            while (cursor < bytes.size() && bytes[cursor] != '\n') {
+            while (cursor < bytes.size() && bytes[cursor] != '\n' && bytes[cursor] != '\r') {
                 ++cursor;
             }
         } else if (std::isspace(c)) {
@@ -220,10 +222,20 @@ std::int64_t interpolate_timestamp(std::int64_t previous, std::int64_t current,
 
 Image read_ppm(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        fail("cannot open PPM input: " + path);
+    if (!input) fail("cannot open PPM input: " + path);
+    // Stream in bounded chunks so FIFOs/process substitution work and huge invalid files fail cleanly.
+    constexpr std::size_t kMaxPpmBytes = 512u * 1024u * 1024u;
+    std::vector<std::uint8_t> bytes;
+    std::array<char, 65536> chunk{};
+    while (input) {
+        input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        const auto got = static_cast<std::size_t>(input.gcount());
+        if (got == 0) break;
+        if (bytes.size() + got > kMaxPpmBytes) fail("PPM input exceeds 512 MiB limit: " + path);
+        bytes.insert(bytes.end(),
+                     reinterpret_cast<const std::uint8_t*>(chunk.data()),
+                     reinterpret_cast<const std::uint8_t*>(chunk.data()) + got);
     }
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
     std::size_t cursor{};
     if (next_ppm_token(bytes, cursor) != "P6") {
         fail("benchmark inputs must be binary PPM (P6): " + path);
@@ -372,7 +384,8 @@ void upload_input(id<MTLTexture> texture, const Image& image,
                bytesPerRow:static_cast<NSUInteger>(image.width) * 4];
 }
 
-std::vector<std::uint8_t> readback_texture(id<MTLDevice> device, id<MTLTexture> source,
+std::vector<std::uint8_t> readback_texture(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                           id<MTLTexture> source,
                                            std::uint32_t width, std::uint32_t height) {
     MTLTextureDescriptor* descriptor =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -382,7 +395,6 @@ std::vector<std::uint8_t> readback_texture(id<MTLDevice> device, id<MTLTexture> 
     descriptor.storageMode = MTLStorageModeShared;
     descriptor.usage = MTLTextureUsageUnknown;
     id<MTLTexture> staging = [device newTextureWithDescriptor:descriptor];
-    id<MTLCommandQueue> queue = [device newCommandQueue];
     id<MTLCommandBuffer> command = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
     if (staging == nil || queue == nil || command == nil || blit == nil) {
@@ -586,21 +598,25 @@ public:
         if (!generator_result) {
             fail("FrameGenerator creation failed: " + generator_result.error().message);
         }
-        return BenchmarkContext(native_device, std::move(device),
+        id<MTLCommandQueue> readback_queue = [native_device newCommandQueue];
+        if (readback_queue == nil) fail("Metal could not create a readback command queue");
+        return BenchmarkContext(native_device, readback_queue, std::move(device),
                                 std::move(*generator_result));
     }
 
     [[nodiscard]] id<MTLDevice> native_device() const noexcept { return native_device_; }
+    [[nodiscard]] id<MTLCommandQueue> readback_queue() const noexcept { return readback_queue_; }
     [[nodiscard]] framegen::metal::Device& device() noexcept { return device_; }
     [[nodiscard]] framegen::FrameGenerator& generator() noexcept { return generator_; }
 
 private:
-    BenchmarkContext(id<MTLDevice> native_device, framegen::metal::Device device,
-                     framegen::FrameGenerator generator)
-        : native_device_(native_device), device_(std::move(device)),
-          generator_(std::move(generator)) {}
+    BenchmarkContext(id<MTLDevice> native_device, id<MTLCommandQueue> readback_queue,
+                     framegen::metal::Device device, framegen::FrameGenerator generator)
+        : native_device_(native_device), readback_queue_(readback_queue),
+          device_(std::move(device)), generator_(std::move(generator)) {}
 
     __strong id<MTLDevice> native_device_;
+    __strong id<MTLCommandQueue> readback_queue_;
     framegen::metal::Device device_;
     framegen::FrameGenerator generator_;
 };
@@ -717,23 +733,46 @@ void run_job(const Options& options, BenchmarkContext& context) {
     if (options.output_path != "-") {
         const auto native_output = device.native_texture(quality_generated.texture);
         if (native_output == nil) fail("generated Metal output could not be read back");
-        const auto rgba = readback_texture(native_device, native_output,
-                                           previous.width, previous.height);
+        const auto rgba = readback_texture(native_device, context.readback_queue(),
+                                           native_output, previous.width, previous.height);
         write_ppm(options.output_path, previous.width, previous.height, rgba);
     }
     const double source_with_generation_fps = measured_generation_cycle_total_ns == 0
         ? 0.0
         : static_cast<double>(latency_ns.size()) * 2.0 * 1'000'000'000.0 /
               static_cast<double>(measured_generation_cycle_total_ns);
+    const char* configured_backend = std::getenv("FRAMEGEN_METAL_BACKEND");
+    bool running_rife = false;
+    if (configured_backend != nullptr && configured_backend[0] != '\0') {
+        running_rife = std::string_view(configured_backend) == "RIFE";
+    } else {
+        bool mfx_supported = false;
+        if (@available(macOS 26.0, *)) {
+            if (Class desc_cls = objc_getClass("MTLFXFrameInterpolatorDescriptor")) {
+                SEL sel = sel_registerName("supportsDevice:");
+                if ([desc_cls respondsToSelector:sel]) {
+                    mfx_supported = reinterpret_cast<BOOL (*)(id, SEL, id<MTLDevice>)>(objc_msgSend)(
+                        desc_cls, sel, native_device) != NO;
+                }
+            }
+        }
+        running_rife = !mfx_supported;
+    }
     const char* configured_model_variant =
         std::getenv("FRAMEGEN_METAL_MODEL_VARIANT");
     const std::string_view model_variant = configured_model_variant != nullptr &&
         configured_model_variant[0] != '\0'
         ? std::string_view(configured_model_variant) : std::string_view("QUALITY");
+    const std::string_view backend_kind = running_rife
+        ? std::string_view("practical_rife_v4_26_metal")
+        : std::string_view("ffx_optical_flow_metalfx");
+    const std::string_view model_name = running_rife
+        ? std::string_view("Practical-RIFE v4.26 IFNet_HDv3")
+        : std::string_view("FidelityFX Optical Flow v5 + MetalFX FrameInterpolator");
 
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10)
               << "{\"backend_id\":\"" << generator.backend_id()
-              << "\",\"backend_kind\":\"practical_rife_v4_26_metal\",\"device_id\":\""
+              << "\",\"backend_kind\":\"" << backend_kind << "\",\"device_id\":\""
               << json_escape(device_id) << "\",\"device_name\":\""
               << json_escape(device_name) << "\",\"width\":"
               << previous.width << ",\"height\":" << previous.height
@@ -754,7 +793,7 @@ void run_job(const Options& options, BenchmarkContext& context) {
               << json_escape(model_variant) << "\",\"temporal_policy\":\""
               << json_escape(options.temporal_policy) << "\",\"temporal_debug\":\""
               << json_escape(options.temporal_debug) << "\",\"quality_model\":\""
-              << "TemporalQualityController\",\"model\":\"Practical-RIFE v4.26 IFNet_HDv3\",\"automatic_mask\":\""
+              << "TemporalQualityController\",\"model\":\"" << model_name << "\",\"automatic_mask\":\""
               << (options.hud_mode == "automatic"
                       ? "soft confidence; temporal hysteresis; one-pixel feather"
                       : "not used") << "\"}"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include <metal_stdlib>
 using namespace metal;
 
@@ -5,24 +6,20 @@ struct ExplicitUiParameters {
     float interpolation;
     uint current_ui, alpha_mode, scene_is_srgb, ui_is_srgb, debug_visualization;
 };
-
 struct AutomaticHudParameters {
     float interpolation, engagement_alpha, release_alpha;
     uint current_ui, has_history, debug_visualization, reset_history, has_cut_summary;
     uint has_source_mask, has_ffx_cut, release_moving;
 };
-
 struct TemporalCutTileStats {
     uint histogram_a[16], histogram_b[16];
     float difference_sum, generated_residual_sum;
     uint changed_count, sample_count;
 };
-
 struct TemporalCutSummary {
     float histogram_difference, downsampled_difference, generated_residual, changed_fraction;
     uint scene_cut;
 };
-
 struct TemporalCutTileParameters { uint groups_x, width, height; float interpolation; };
 struct TemporalCutReduceParameters { uint tile_count, force_reset; };
 struct TemporalQualityParameters {
@@ -30,16 +27,26 @@ struct TemporalQualityParameters {
     uint policy, debug_visualization, force_reset, force_real_fallback;
     uint advance_history, reuse_cached_output, current_source, scene_is_srgb, has_hud_mask, recover_motion;
 };
+struct FusedPostprocessParams {
+    uint enableHudStability, enableAutoHud, recoverMotion, hasMaskHistory;
+    uint hasSourceMask, useCurrentUi, resetHistory, hasFfxCut;
+    uint hasCoarseMv, forceFallback, mvIsCoarse8x, fallbackUseCurrent;
+    uint releaseMoving, reserved0, reserved1, reserved2;
+    float mvScaleX, mvScaleY;
+    float engageAlpha, releaseAlpha, thinDeltaMax, thinEdgeMin;
+    float contrastFloor, ratioLow, ratioHigh, absDeltaMax;
+};
 
-inline float3 decode_srgb(float3 v) {
-    return select(pow((v + 0.055f) / 1.055f, float3(2.4f)), v / 12.92f, v <= 0.04045f);
-}
+inline float3 decode_srgb(float3 v) { return select(pow((v + 0.055f) / 1.055f, float3(2.4f)), v / 12.92f, v <= 0.04045f); }
 inline float3 encode_srgb(float3 v) {
     v = max(v, float3(0.0f));
     return select(1.055f * pow(v, float3(1.0f / 2.4f)) - 0.055f, v * 12.92f, v <= 0.0031308f);
 }
 inline float luminance(float3 v) { return dot(v, float3(0.2126f, 0.7152f, 0.0722f)); }
 inline float rgb_dist(float3 a, float3 b) { return (abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b)) / 3.0f; }
+inline half max3h(half3 v) { return max(v.r, max(v.g, v.b)); }
+inline half rgbDistH(half3 a, half3 b) { half3 d = abs(a - b); return (d.r + d.g + d.b) * half(1.0 / 3.0); }
+inline half lumaH(half3 v) { return dot(v, half3(0.2126h, 0.7152h, 0.0722h)); }
 
 inline void cross_coords(uint2 p, uint w, uint h, thread uint2& l, thread uint2& r, thread uint2& u, thread uint2& d) {
     l = uint2(p.x == 0 ? 0 : p.x - 1, p.y);
@@ -49,14 +56,10 @@ inline void cross_coords(uint2 p, uint w, uint h, thread uint2& l, thread uint2&
 }
 
 kernel void framegen_explicit_ui(
-    texture2d<float, access::read> previous [[texture(0)]],
-    texture2d<float, access::read> current [[texture(1)]],
-    texture2d<float, access::read> previous_ui [[texture(2)]],
-    texture2d<float, access::read> current_ui [[texture(3)]],
-    texture2d<float, access::read> generated_scene [[texture(4)]],
-    texture2d<float, access::write> output [[texture(5)]],
-    constant ExplicitUiParameters& params [[buffer(0)]],
-    uint2 pos [[thread_position_in_grid]]) {
+    texture2d<float, access::read> previous [[texture(0)]], texture2d<float, access::read> current [[texture(1)]],
+    texture2d<float, access::read> previous_ui [[texture(2)]], texture2d<float, access::read> current_ui [[texture(3)]],
+    texture2d<float, access::read> generated_scene [[texture(4)]], texture2d<float, access::write> output [[texture(5)]],
+    constant ExplicitUiParameters& params [[buffer(0)]], uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= output.get_width() || pos.y >= output.get_height()) return;
     (void)previous; (void)current;
     const float4 ui_enc = params.current_ui != 0 ? current_ui.read(pos) : previous_ui.read(pos);
@@ -70,7 +73,7 @@ kernel void framegen_explicit_ui(
     else if (params.debug_visualization == 4) display = float3(1.0f - alpha);
     const bool mask_viz = params.debug_visualization == 1 || params.debug_visualization == 2 || params.debug_visualization == 4;
     if (params.scene_is_srgb != 0 && !mask_viz) display = encode_srgb(display);
-    output.write(float4(clamp(display, 0.0f, 1.0f), 1.0f), pos);
+    output.write(float4((params.scene_is_srgb != 0 || mask_viz) ? clamp(display, 0.0f, 1.0f) : max(display, 0.0f), 1.0f), pos);
 }
 
 inline float4 hud_result(float4 gen, float4 source, float raw, float confidence, uint debug) {
@@ -78,35 +81,26 @@ inline float4 hud_result(float4 gen, float4 source, float raw, float confidence,
     if (debug == 2) return float4(confidence, confidence, confidence, 1.0f);
     if (debug == 3) return float4(mix(gen.rgb, float3(0.05f, 1.0f, 0.1f), confidence * 0.7f), 1.0f);
     if (debug == 4) return float4(float3(1.0f - confidence), 1.0f);
-    if (confidence == 0.0f) return gen;
-    return confidence == 1.0f ? source : mix(gen, source, confidence);
+    return confidence == 0.0f ? gen : (confidence == 1.0f ? source : mix(gen, source, confidence));
 }
 
 kernel void framegen_automatic_hud(
-    texture2d<float, access::read> previous [[texture(0)]],
-    texture2d<float, access::read> current [[texture(1)]],
-    texture2d<float, access::read> previous_mask [[texture(2)]],
-    texture2d<float, access::read> generated_scene [[texture(3)]],
-    texture2d<float, access::write> output [[texture(4)]],
-    texture2d<float, access::write> stabilized_mask [[texture(5)]],
-    texture2d<float, access::read> source_mask [[texture(6)]],
-    device const uint* ffx_cut [[buffer(2)]],
-    constant AutomaticHudParameters& params [[buffer(0)]],
-    device const uint* cut_summary_words [[buffer(1)]],
+    texture2d<float, access::read> previous [[texture(0)]], texture2d<float, access::read> current [[texture(1)]],
+    texture2d<float, access::read> previous_mask [[texture(2)]], texture2d<float, access::read> generated_scene [[texture(3)]],
+    texture2d<float, access::write> output [[texture(4)]], texture2d<float, access::write> stabilized_mask [[texture(5)]],
+    texture2d<float, access::read> source_mask [[texture(6)]], device const uint* ffx_cut [[buffer(2)]],
+    constant AutomaticHudParameters& params [[buffer(0)]], device const uint* cut_summary_words [[buffer(1)]],
     uint2 pos [[thread_position_in_grid]]) {
     const uint w = output.get_width(), h = output.get_height();
     if (pos.x >= w || pos.y >= h) return;
     const float4 gen = generated_scene.read(pos);
     if (params.has_source_mask) {
-        const float coverage = source_mask.read(pos).r;
-        const float4 source = params.current_ui ? current.read(pos) : previous.read(pos);
-        // Leave inferred history intact for other requests for this pair.
-        output.write(hud_result(gen, source, coverage, coverage, params.debug_visualization), pos);
+        const float cov = source_mask.read(pos).r;
+        output.write(hud_result(gen, params.current_ui ? current.read(pos) : previous.read(pos), cov, cov, params.debug_visualization), pos);
         return;
     }
     const float4 a = previous.read(pos), b = current.read(pos);
     if (a.a != b.a) {
-        // A fading layer is no longer a stationary opaque stroke.
         stabilized_mask.write(float4(0), pos);
         output.write(hud_result(gen, gen, 0.0f, 0.0f, params.debug_visualization), pos);
         return;
@@ -115,19 +109,15 @@ kernel void framegen_automatic_hud(
     cross_coords(pos, w, h, l, r, u, d);
     const float3 al = previous.read(l).rgb, ar = previous.read(r).rgb, au = previous.read(u).rgb, ad = previous.read(d).rgb;
     const float3 bl = current.read(l).rgb, br = current.read(r).rgb, bu = current.read(u).rgb, bd = current.read(d).rgb;
-
     const float change = rgb_dist(a.rgb, b.rgb);
     const float4 drift = float4(rgb_dist(al, bl), rgb_dist(ar, br), rgb_dist(au, bu), rgb_dist(ad, bd));
     const float nb_motion = 0.25f * (drift.x + drift.y + drift.z + drift.w);
-    // The HUD history must not paint an old endpoint over a moving actor.
-    // Authored masks and unchanged strokes retain their existing paths.
     if (params.release_moving && change >= 0.105f && nb_motion >= 0.06f) {
         stabilized_mask.write(float4(0), pos);
         output.write(hud_result(gen, gen, 0.0f, 0.0f, params.debug_visualization), pos);
         return;
     }
     const float screen_stability = 1.0f - smoothstep(0.012f, 0.105f, change);
-
     const float c_luma = luminance(0.5f * (a.rgb + b.rgb));
     const float l_luma = luminance(0.5f * (al + bl)), r_luma = luminance(0.5f * (ar + br));
     const float u_luma = luminance(0.5f * (au + bu)), d_luma = luminance(0.5f * (ad + bd));
@@ -141,37 +131,26 @@ kernel void framegen_automatic_hud(
                        (params.has_ffx_cut != 0 && ffx_cut[3] != 0);
     const bool has_hist = params.has_history != 0 && !reset;
     const float prior = has_hist ? previous_mask.read(pos).r : 0.0f;
-    // Center-to-neighbor contrast catches symmetric strokes and dots
-    // whose opposite neighbors cancel. Require evidence in both frames.
     const float4 edges = min(
         float4(rgb_dist(a.rgb, al), rgb_dist(a.rgb, ar), rgb_dist(a.rgb, au), rgb_dist(a.rgb, ad)),
         float4(rgb_dist(b.rgb, bl), rgb_dist(b.rgb, br), rgb_dist(b.rgb, bu), rgb_dist(b.rgb, bd)));
     const bool stroke = any((edges < 0.04f) & (drift <= 0.012f)) && any(edges >= 0.20f);
     const bool anchor = change == 0.0f && (stroke || all(edges >= 0.20f));
-    // Prior confidence may decay, but must never generate its own evidence.
-    const float raw = anchor ? 1.0f : screen_stability * max(sharp * 0.16f,
-        max(text_struct * 0.65f, motion_disagree * sharp * 0.25f));
-
+    const float raw = anchor ? 1.0f : screen_stability * max(sharp * 0.16f, max(text_struct * 0.65f, motion_disagree * sharp * 0.25f));
     const float stabilized = reset ? raw : (raw >= prior ? mix(prior, raw, params.engagement_alpha) : mix(prior, raw, params.release_alpha));
     const float nb_prior = has_hist ? 0.25f * (previous_mask.read(l).r + previous_mask.read(r).r +
                                                previous_mask.read(u).r + previous_mask.read(d).r) : 0.0f;
     const float confidence = anchor ? 1.0f : clamp(smoothstep(0.12f, 0.72f, stabilized) * 0.84f + smoothstep(0.12f, 0.72f, nb_prior) * 0.16f, 0.0f, 1.0f);
     stabilized_mask.write(float4(stabilized, 0.0f, 0.0f, 1.0f), pos);
-
     output.write(hud_result(gen, params.current_ui ? b : a, raw, confidence, params.debug_visualization), pos);
 }
 
 kernel void framegen_temporal_cut_tiles(
-    texture2d<float, access::read> previous [[texture(0)]],
-    texture2d<float, access::read> current [[texture(1)]],
-    texture2d<float, access::read> generated [[texture(2)]],
-    device TemporalCutTileStats* tile_stats [[buffer(0)]],
-    constant TemporalCutTileParameters& params [[buffer(1)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint2 local [[thread_position_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint simd_groups [[simdgroups_per_threadgroup]]) {
+    texture2d<float, access::read> previous [[texture(0)]], texture2d<float, access::read> current [[texture(1)]],
+    texture2d<float, access::read> generated [[texture(2)]], device TemporalCutTileStats* tile_stats [[buffer(0)]],
+    constant TemporalCutTileParameters& params [[buffer(1)]], uint2 group [[threadgroup_position_in_grid]],
+    uint2 local [[thread_position_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint simd_groups [[simdgroups_per_threadgroup]]) {
     threadgroup atomic_uint hist_a[16], hist_b[16];
     threadgroup float tg_diff[32], tg_res[32];
     threadgroup uint tg_chg[32], tg_cnt[32];
@@ -182,14 +161,17 @@ kernel void framegen_temporal_cut_tiles(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float d = 0.0f, r = 0.0f;
-    uint c = 0u, s = 0u;
+    float d = 0.0f, r = 0.0f; uint c = 0u, s = 0u;
     const uint bx = group.x * 64 + local.x * 4, by = group.y * 64 + local.y * 4;
     if (bx < params.width && by < params.height) {
         const uint2 p = uint2(min(bx + 2, params.width - 1), min(by + 2, params.height - 1));
-        const float3 a = previous.read(p).rgb, b = current.read(p).rgb, g = generated.read(p).rgb;
-        atomic_fetch_add_explicit(&hist_a[min(uint(luminance(a) * 16.0f), 15u)], 1u, memory_order_relaxed);
-        atomic_fetch_add_explicit(&hist_b[min(uint(luminance(b) * 16.0f), 15u)], 1u, memory_order_relaxed);
+        const float3 ra = previous.read(p).rgb, rb = current.read(p).rgb, rg = generated.read(p).rgb;
+        const float3 a = select(float3(0.0f), ra, isfinite(ra));
+        const float3 b = select(float3(0.0f), rb, isfinite(rb));
+        const float3 g = select(float3(0.0f), rg, isfinite(rg));
+        const float la = clamp(luminance(a), 0.0f, 1.0f), lb = clamp(luminance(b), 0.0f, 1.0f);
+        atomic_fetch_add_explicit(&hist_a[min(uint(la * 16.0f), 15u)], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist_b[min(uint(lb * 16.0f), 15u)], 1u, memory_order_relaxed);
         d = rgb_dist(a, b);
         r = rgb_dist(g, mix(a, b, params.interpolation));
         c = d > 0.22f ? 1u : 0u;
@@ -212,12 +194,9 @@ kernel void framegen_temporal_cut_tiles(
 }
 
 kernel void framegen_temporal_cut_reduce(
-    device const TemporalCutTileStats* tile_stats [[buffer(0)]],
-    device TemporalCutSummary* summary [[buffer(1)]],
-    constant TemporalCutReduceParameters& params [[buffer(2)]],
-    uint lane [[thread_index_in_threadgroup]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
+    device const TemporalCutTileStats* tile_stats [[buffer(0)]], device TemporalCutSummary* summary [[buffer(1)]],
+    constant TemporalCutReduceParameters& params [[buffer(2)]], uint lane [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]], uint simd_id [[simdgroup_index_in_threadgroup]],
     uint simd_groups [[simdgroups_per_threadgroup]]) {
     threadgroup atomic_uint hist_a[16], hist_b[16];
     threadgroup float tg_diff[32], tg_res[32], tg_chg[32], tg_cnt[32];
@@ -264,18 +243,12 @@ inline float2 edge_metrics(float c, float l, float r, float u, float d) {
 }
 
 kernel void framegen_temporal_quality(
-    texture2d<float, access::read> previous [[texture(0)]],
-    texture2d<float, access::read> current [[texture(1)]],
-    texture2d<float, access::read> generated [[texture(2)]],
-    texture2d<float, access::read> previous_generated [[texture(3)]],
-    texture2d<float, access::write> output [[texture(4)]],
-    texture2d<float, access::write> history_output [[texture(5)]],
-    texture2d<float, access::read> hud_mask [[texture(6)]],
-    texture2d<float, access::read> motion [[texture(7)]],
-    device const TemporalCutSummary* cut_summary [[buffer(0)]],
-    device uint* history_valid_state [[buffer(1)]],
-    constant TemporalQualityParameters& params [[buffer(2)]],
-    uint2 p [[thread_position_in_grid]]) {
+    texture2d<float, access::read> previous [[texture(0)]], texture2d<float, access::read> current [[texture(1)]],
+    texture2d<float, access::read> generated [[texture(2)]], texture2d<float, access::read> previous_generated [[texture(3)]],
+    texture2d<float, access::write> output [[texture(4)]], texture2d<float, access::write> history_output [[texture(5)]],
+    texture2d<float, access::read> hud_mask [[texture(6)]], texture2d<float, access::sample> motion [[texture(7)]],
+    device const TemporalCutSummary* cut_summary [[buffer(0)]], device uint* history_valid_state [[buffer(1)]],
+    constant TemporalQualityParameters& params [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
     const uint w = output.get_width(), h = output.get_height();
     if (p.x >= w || p.y >= h) return;
     uint2 l, r, u, d;
@@ -284,7 +257,6 @@ kernel void framegen_temporal_quality(
     const float4 a = previous.read(p), b = current.read(p), g = generated.read(p);
     const float3 al = previous.read(l).rgb, ar = previous.read(r).rgb, au = previous.read(u).rgb, ad = previous.read(d).rgb;
     const float3 bl = current.read(l).rgb, br = current.read(r).rgb, bu = current.read(u).rgb, bd = current.read(d).rgb;
-
     const float4 nearest = params.current_source != 0 ? b : a;
     const bool scene_cut = cut_summary[0].scene_cut != 0;
     const uint hstate = params.force_reset != 0 ? 0u : history_valid_state[0];
@@ -301,8 +273,7 @@ kernel void framegen_temporal_quality(
     best_supp = min(best_supp, min(min(rgb_dist(g.rgb, bl), rgb_dist(g.rgb, br)), min(rgb_dist(g.rgb, bu), rgb_dist(g.rgb, bd))));
     const float disocclusion = smoothstep(0.075f, 0.24f, nb_motion) * smoothstep(0.04f, 0.22f, best_supp);
 
-    const float2 es = edge_metrics(la, lal, lar, lau, lad);
-    const float2 ec = edge_metrics(lb, lbl, lbr, lbu, lbd);
+    const float2 es = edge_metrics(la, lal, lar, lau, lad), ec = edge_metrics(lb, lbl, lbr, lbu, lbd);
     const float2 eg = edge_metrics(luminance(g.rgb), luminance(generated.read(l).rgb), luminance(generated.read(r).rgb),
                                    luminance(generated.read(u).rgb), luminance(generated.read(d).rgb));
     const float high_freq = smoothstep(0.025f, 0.11f, max(eg.y, max(es.y, ec.y)));
@@ -316,8 +287,7 @@ kernel void framegen_temporal_quality(
         const float exp_chg = rgb_dist(a.rgb, b.rgb) * params.history_time_scale;
         t_excess = smoothstep(0.025f, 0.15f, max(0.0f, g_chg - exp_chg - 0.012f)) * (1.0f - smoothstep(0.025f, 0.12f, nb_motion));
     }
-    const float thin_instab = thin * t_excess;
-    const float hf_instab = high_freq * max(t_excess, particle * 0.35f);
+    const float thin_instab = thin * t_excess, hf_instab = high_freq * max(t_excess, particle * 0.35f);
     float conf = 1.0f - clamp(max(disocclusion * 0.92f, max(t_excess * 0.86f, max(thin_instab * 0.95f, hf_instab * 0.78f))), 0.0f, 1.0f);
     const float t_agree = 1.0f - smoothstep(0.025f, 0.15f, t_excess);
     conf = max(conf, max(thin * t_agree, high_freq * t_agree * (1.0f - particle * 0.75f)) * 0.92f);
@@ -332,29 +302,29 @@ kernel void framegen_temporal_quality(
     else if (params.policy == 1) res = mix(nearest, g, smoothstep(0.20f, 0.76f, conf));
     else if (params.policy == 2) res = mix(src_blend, g, smoothstep(0.20f, 0.76f, conf));
     else if (params.policy == 3 && conf < 0.34f) res = nearest;
-    // For live color-only input MetalFX can hold an endpoint even though
-    // backward flow shows translation. Recover only where both projected
-    // patches agree, including their neighbors, and flow remains coherent.
+
     if (params.recover_motion && has_history && !hold_real && !params.reuse_cached_output &&
-        rgb_dist(a.rgb, b.rgb) > 0.06f &&
-        min(rgb_dist(res.rgb, a.rgb), rgb_dist(res.rgb, b.rgb)) < 0.025f) {
-        float2 v = motion.read(p).xy;
-        float magnitude = length(v);
+        rgb_dist(a.rgb, b.rgb) > 0.06f && min(rgb_dist(res.rgb, a.rgb), rgb_dist(res.rgb, b.rgb)) < 0.025f) {
+        // Sample motion via normalized UVs; handle FFX 1/8-res padded grid vs arbitrary-res motion.
+        constexpr sampler mvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        const uint mw = motion.get_width(), mh = motion.get_height();
+        const bool is_coarse_8x = (mw * 8u >= w && mw * 8u < w + 8u) && (mh * 8u >= h && mh * 8u < h + 8u);
+        const float2 mv_denom = is_coarse_8x ? float2(float(mw * 8u), float(mh * 8u)) : float2(w, h);
+        const float2 inv_dim = 1.0f / mv_denom;
+        const float2 v = motion.sample(mvSampler, (float2(p) + 0.5f) * inv_dim).xy;
+        const float magnitude = length(v);
         if (magnitude >= 2.0f && magnitude <= 96.0f) {
-            // Round the full displacement once so odd pixel translations
-            // still compare the same feature in A and B.
-            int2 delta = int2(round(v));
-            int2 pb = int2(p) - delta / 2, pa = pb + delta;
+            const int2 delta = int2(round(v));
+            const int2 pb = int2(p) - delta / 2, pa = pb + delta;
             if (all(min(pa, pb) >= 1) && all(max(pa, pb) < int2(w, h) - 1) &&
-                length(motion.read(uint2(pb)).xy - v) <= max(1.0f, 0.12f * magnitude)) {
-                float3 wa = previous.read(uint2(pa)).rgb, wb = current.read(uint2(pb)).rgb;
+                length(motion.sample(mvSampler, (float2(pb) + 0.5f) * inv_dim).xy - v) <= max(1.0f, 0.12f * magnitude)) {
+                const float3 wa = previous.read(uint2(pa)).rgb, wb = current.read(uint2(pb)).rgb;
                 float residual = rgb_dist(wa, wb);
                 for (int i = 0; i < 4; ++i) {
                     int2 q = i < 2 ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
                     residual += rgb_dist(previous.read(uint2(pa + q)).rgb, current.read(uint2(pb + q)).rgb);
                 }
-                float weight = 1.0f - smoothstep(0.04f, 0.20f, residual);
-                res.rgb = mix(res.rgb, 0.5f * (wa + wb), weight);
+                res.rgb = mix(res.rgb, 0.5f * (wa + wb), 1.0f - smoothstep(0.04f, 0.20f, residual));
             }
         }
     }
@@ -379,9 +349,188 @@ kernel void framegen_temporal_quality(
 }
 
 kernel void framegen_temporal_history_commit(
-    device const TemporalCutSummary* cut_summary [[buffer(0)]],
-    device uint* history_valid_state [[buffer(1)]],
-    constant TemporalQualityParameters& params [[buffer(2)]],
-    uint lane [[thread_position_in_grid]]) {
+    device const TemporalCutSummary* cut_summary [[buffer(0)]], device uint* history_valid_state [[buffer(1)]],
+    constant TemporalQualityParameters& params [[buffer(2)]], uint lane [[thread_position_in_grid]]) {
     if (lane == 0 && params.advance_history != 0) history_valid_state[0] = cut_summary[0].scene_cut != 0 ? 2u : 1u;
+}
+
+// Single-pass tile-cached postprocess kernel for FFX_METALFX.
+constant int kTileW = 16, kTileH = 16, kHalo = 3, kPadW = 22, kPadH = 22, kWinW = 20, kWinH = 20;
+
+kernel void fg_fused_postprocess(
+    texture2d<half, access::read>   prevColor     [[texture(0)]],
+    texture2d<half, access::read>   currColor     [[texture(1)]],
+    texture2d<half, access::read>   mfxInterp     [[texture(2)]],
+    texture2d<half, access::read>   prevHudMask   [[texture(3)]],
+    texture2d<half, access::sample> motionTex     [[texture(4)]],
+    texture2d<half, access::read>   sourceHudMask [[texture(5)]],
+    texture2d<half, access::write>  outColor      [[texture(6)]],
+    texture2d<half, access::write>  nextHudMask   [[texture(7)]],
+    constant FusedPostprocessParams& params       [[buffer(0)]],
+    device const uint*              ffxScdOutput  [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    threadgroup half4 tileA[kPadW * kPadH], tileB[kPadW * kPadH], horiz[kTileW * kWinH];
+    threadgroup half2 dcTile[kWinW * kWinH];
+
+    const int w = int(outColor.get_width()), h = int(outColor.get_height());
+    const int2 origin = int2(tgid) * int2(kTileW, kTileH) - int2(kHalo, kHalo);
+    const uint linear = lid.y * uint(kTileW) + lid.x;
+
+    for (uint i = linear; i < uint(kPadW * kPadH); i += 256u) {
+        int2 p = clamp(origin + int2(int(i) % kPadW, int(i) / kPadW), int2(0), int2(w - 1, h - 1));
+        tileA[i] = prevColor.read(uint2(p));
+        tileB[i] = currColor.read(uint2(p));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int offsets[4] = {1, -1, kPadW, -kPadW};
+    if (params.enableHudStability != 0u) {
+        for (uint i = linear; i < uint(kWinW * kWinH); i += 256u) {
+            int pIdx = (int(i) / kWinW + 1) * kPadW + (int(i) % kWinW + 1);
+            half3 pa = tileA[pIdx].rgb, pb = tileB[pIdx].rgb;
+            half c = 0.0h;
+            for (int k = 0; k < 4; k++) {
+                c = max(c, min(max3h(abs(tileA[pIdx + offsets[k]].rgb - pa)),
+                               max3h(abs(tileB[pIdx + offsets[k]].rgb - pb))));
+            }
+            dcTile[i] = half2(max3h(abs(pb - pa)), c);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = linear; i < uint(kTileW * kWinH); i += 256u) {
+            int base = (int(i) / kTileW) * kWinW + (int(i) % kTileW) + 2;
+            half sumD = 0.0h, maxD = 0.0h, maxC = 0.0h;
+            for (int dx = -2; dx <= 2; dx++) {
+                half2 dc = dcTile[base + dx];
+                sumD += dc.x; maxD = max(maxD, dc.x); maxC = max(maxC, dc.y);
+            }
+            horiz[i] = half4(sumD, maxD, maxC, 0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    const int selfIdx = (int(lid.y) + kHalo) * kPadW + int(lid.x) + kHalo;
+    const half4 a = tileA[selfIdx], b = tileB[selfIdx];
+    const half4 endpoint = (params.useCurrentUi != 0u) ? b : a;
+    const half4 fallback_ep = (params.fallbackUseCurrent != 0u) ? b : a;
+    const bool isCut = (params.hasFfxCut != 0u && ffxScdOutput[3] != 0u) || (params.forceFallback != 0u);
+    const bool reset = (params.resetHistory != 0u) || isCut;
+    half4 cur = isCut ? fallback_ep : mfxInterp.read(gid);
+
+    if (params.hasSourceMask != 0u) {
+        const half cov = sourceHudMask.read(gid).r;
+        outColor.write(cov == 0.0h ? cur : (cov == 1.0h ? endpoint : mix(cur, endpoint, cov)), gid);
+        return;
+    }
+
+    if (!reset && params.recoverMotion != 0u && params.hasCoarseMv != 0u) {
+        if (rgbDistH(a.rgb, b.rgb) > 0.06h && min(rgbDistH(cur.rgb, a.rgb), rgbDistH(cur.rgb, b.rgb)) < 0.025h) {
+            constexpr sampler mvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+            const uint mw = motionTex.get_width(), mh = motionTex.get_height();
+            const float2 mv_denom = (params.mvIsCoarse8x != 0u)
+                ? float2(float(mw * 8u), float(mh * 8u)) : float2(w, h);
+            const float2 inv_dim = 1.0f / mv_denom;
+            const float2 scale = float2(params.mvScaleX, params.mvScaleY);
+            const float2 v = float2(motionTex.sample(mvSampler, (float2(gid) + 0.5f) * inv_dim).xy) * scale;
+            const float mag = length(v);
+            if (mag >= 2.0f && mag <= 96.0f) {
+                const int2 delta = int2(round(v));
+                const int2 pb = int2(gid) - delta / 2, pa = pb + delta;
+                if (all(min(pa, pb) >= 1) && all(max(pa, pb) < int2(w, h) - 1)) {
+                    const float2 vb = float2(motionTex.sample(mvSampler, (float2(pb) + 0.5f) * inv_dim).xy) * scale;
+                    if (length(vb - v) <= max(1.0f, 0.12f * mag)) {
+                        const half3 wa = prevColor.read(uint2(pa)).rgb, wb = currColor.read(uint2(pb)).rgb;
+                        half residual = rgbDistH(wa, wb);
+                        for (int i = 0; i < 4; ++i) {
+                            int2 q = (i < 2) ? int2(i * 2 - 1, 0) : int2(0, i * 2 - 5);
+                            residual += rgbDistH(prevColor.read(uint2(pa + q)).rgb, currColor.read(uint2(pb + q)).rgb);
+                        }
+                        cur.rgb = mix(cur.rgb, 0.5h * (wa + wb), 1.0h - smoothstep(0.04h, 0.20h, residual));
+                    }
+                }
+            }
+        }
+    }
+
+    if (!isCut && params.enableHudStability != 0u) {
+        const half thinDeltaMax = half(params.thinDeltaMax), thinEdgeMin = half(params.thinEdgeMin);
+        const half selfDelta = max3h(abs(b.rgb - a.rgb));
+        if (a.a == b.a && selfDelta <= max(thinDeltaMax, half(params.absDeltaMax))) {
+            bool isThinHud = false;
+            uint matching = 0u;
+            if (selfDelta <= thinDeltaMax) {
+                bool hasStaticNb = false;
+                half weakestEdge = 1.0h, sharedEdge = 0.0h;
+                for (int k = 0; k < 4; k++) {
+                    half3 na = tileA[selfIdx + offsets[k]].rgb, nb = tileB[selfIdx + offsets[k]].rgb;
+                    hasStaticNb = hasStaticNb || (max3h(abs(nb - na)) <= thinDeltaMax);
+                    half ea = max3h(abs(na - a.rgb)), eb = max3h(abs(nb - b.rgb));
+                    matching += uint(max(ea, eb) == 0.0h);
+                    weakestEdge = min(weakestEdge, min(ea, eb));
+                    sharedEdge = max(sharedEdge, min(ea, eb));
+                }
+                isThinHud = (hasStaticNb && sharedEdge >= thinEdgeMin) || (selfDelta == 0.0h && weakestEdge >= thinEdgeMin);
+            }
+            half sumD = 0.0h, maxD = 0.0h, maxC = 0.0h;
+            for (int dy = -2; dy <= 2; dy++) {
+                half4 hv = horiz[(int(lid.y) + 2 + dy) * kTileW + int(lid.x)];
+                sumD += hv.x; maxD = max(maxD, hv.y); maxC = max(maxC, hv.z);
+            }
+            half wRegion = 0.0h;
+            if (maxD <= half(params.absDeltaMax)) {
+                half ratio = mix(sumD * half(1.0 / 25.0), maxD, 0.5h) / max(maxC, half(params.contrastFloor));
+                wRegion = 1.0h - smoothstep(half(params.ratioLow), half(params.ratioHigh), ratio);
+            }
+            if (isThinHud || (selfDelta == 0.0h && matching >= 2u && maxC >= half(params.contrastFloor))) cur = endpoint;
+            else if (wRegion > 0.0h) cur = half4(mix(cur.rgb, 0.5h * (a.rgb + b.rgb), wRegion), cur.a);
+        }
+    }
+
+    if (params.enableAutoHud != 0u) {
+        if (a.a != b.a) { nextHudMask.write(half4(0.0h), gid); outColor.write(cur, gid); return; }
+        const half3 al = tileA[selfIdx - 1].rgb, ar = tileA[selfIdx + 1].rgb;
+        const half3 au = tileA[selfIdx - kPadW].rgb, ad = tileA[selfIdx + kPadW].rgb;
+        const half3 bl = tileB[selfIdx - 1].rgb, br = tileB[selfIdx + 1].rgb;
+        const half3 bu = tileB[selfIdx - kPadW].rgb, bd = tileB[selfIdx + kPadW].rgb;
+        const half change = rgbDistH(a.rgb, b.rgb);
+        const half4 drift = half4(rgbDistH(al, bl), rgbDistH(ar, br), rgbDistH(au, bu), rgbDistH(ad, bd));
+        const half nbMotion = 0.25h * (drift.x + drift.y + drift.z + drift.w);
+        if (params.releaseMoving != 0u && change >= 0.105h && nbMotion >= 0.06h) {
+            nextHudMask.write(half4(0.0h), gid); outColor.write(cur, gid); return;
+        }
+        const half screenStability = 1.0h - smoothstep(0.012h, 0.105h, change);
+        const half cLuma = lumaH(0.5h * (a.rgb + b.rgb));
+        const half lLuma = lumaH(0.5h * (al + bl)), rLuma = lumaH(0.5h * (ar + br));
+        const half uLuma = lumaH(0.5h * (au + bu)), dLuma = lumaH(0.5h * (ad + bd));
+        const half edge = max(abs(lLuma - rLuma), abs(uLuma - dLuma));
+        const half freq = max(abs(cLuma - 0.5h * (lLuma + rLuma)), abs(cLuma - 0.5h * (uLuma + dLuma)));
+        const half textStruct = smoothstep(0.035h, 0.14h, freq) * smoothstep(0.06h, 0.20h, edge);
+        const half motionDisagree = smoothstep(0.018h, 0.09h, nbMotion - change);
+        const half sharp = smoothstep(0.045h, 0.19h, edge);
+
+        const bool hasHist = (params.hasMaskHistory != 0u) && !reset;
+        const half prior = hasHist ? prevHudMask.read(gid).r : 0.0h;
+        const half4 edges = min(
+            half4(rgbDistH(a.rgb, al), rgbDistH(a.rgb, ar), rgbDistH(a.rgb, au), rgbDistH(a.rgb, ad)),
+            half4(rgbDistH(b.rgb, bl), rgbDistH(b.rgb, br), rgbDistH(b.rgb, bu), rgbDistH(b.rgb, bd)));
+        const bool stroke = any((edges < 0.04h) & (drift <= 0.012h)) && any(edges >= 0.20h);
+        const bool anchor = (change == 0.0h) && (stroke || all(edges >= 0.20h));
+        const half raw = anchor ? 1.0h : screenStability * max(sharp * 0.16h, max(textStruct * 0.65h, motionDisagree * sharp * 0.25h));
+        const half stabilized = reset ? raw : (raw >= prior ? mix(prior, raw, half(params.engageAlpha))
+                                                            : mix(prior, raw, half(params.releaseAlpha)));
+        half nbPrior = 0.0h;
+        if (hasHist) {
+            uint2 pl, pr, pu, pd;
+            cross_coords(gid, uint(w), uint(h), pl, pr, pu, pd);
+            nbPrior = 0.25h * (prevHudMask.read(pl).r + prevHudMask.read(pr).r +
+                               prevHudMask.read(pu).r + prevHudMask.read(pd).r);
+        }
+        const half conf = anchor ? 1.0h : clamp(smoothstep(0.12h, 0.72h, stabilized) * 0.84h +
+                                                smoothstep(0.12h, 0.72h, nbPrior) * 0.16h, 0.0h, 1.0h);
+        nextHudMask.write(half4(stabilized, 0.0h, 0.0h, 1.0h), gid);
+        if (conf > 0.0h) cur = (conf == 1.0h) ? endpoint : mix(cur, endpoint, conf);
+    }
+    outColor.write(cur, gid);
 }

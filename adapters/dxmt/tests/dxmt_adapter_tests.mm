@@ -137,6 +137,38 @@ int main() {
 
         fgmetal_dxmt_stats_t st{};
         fgmetal_dxmt_get_stats(sess, &st);
+
+        // Regression: disabled mode performs zero GPU blit and preserves producer sync point,
+        // and config changes to use_zsad / use_metal4 rebuild cleanly.
+        {
+            fgmetal_dxmt_config_t off_cfg = cfg;
+            off_cfg.enabled = false;
+            fgmetal_dxmt_update_config(sess, &off_cfg);
+            id<MTLTexture> bb = make_backbuffer(dev, 512, 288, 128);
+            id<MTLSharedEvent> prod = [dev newSharedEvent];
+            fgmetal_dxmt_frame_submit_t sub{(__bridge void*)bb, (__bridge void*)prod, 77, 30, 600'000'000LL, false};
+            fgmetal_dxmt_frame_result_t res{};
+            if (!fgmetal_dxmt_submit_present(sess, &sub, &res) || res.generated ||
+                res.completion_event != (__bridge void*)prod || res.completion_value != 77) {
+                std::cerr << "[FAIL] DXMT disabled zero-blit passthrough failed\n";
+                fgmetal_dxmt_destroy(sess);
+                return 1;
+            }
+            fgmetal_dxmt_config_t zsad_cfg = cfg;
+            zsad_cfg.use_zsad = true;
+            fgmetal_dxmt_update_config(sess, &zsad_cfg);
+            // Regression: reset clears last_ts_ns and in_flight_gens so restarted timestamps from small values work.
+            fgmetal_dxmt_reset(sess);
+            fgmetal_dxmt_frame_submit_t rsub1{(__bridge void*)bb, nullptr, 0, 1, 10'000'000LL, false};
+            fgmetal_dxmt_frame_submit_t rsub2{(__bridge void*)bb, nullptr, 0, 2, 26'666'667LL, false};
+            fgmetal_dxmt_frame_result_t rr1{}, rr2{};
+            if (!fgmetal_dxmt_submit_present(sess, &rsub1, &rr1) || rr1.generated ||
+                !fgmetal_dxmt_submit_present(sess, &rsub2, &rr2) || !rr2.generated) {
+                std::cerr << "[FAIL] DXMT post-reset generation failed\n";
+                fgmetal_dxmt_destroy(sess);
+                return 1;
+            }
+        }
         fgmetal_dxmt_destroy(sess);
 
         if (st.frames_submitted != 12 || st.frames_generated != 9 ||

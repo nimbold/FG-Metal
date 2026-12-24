@@ -107,17 +107,15 @@ private:
         std::uint64_t frame_id{0};
         std::int64_t sim_start_ns{0};
         std::int64_t submit_ns{0};
-        std::int64_t gpu_start_ns{0};
-        std::int64_t gpu_end_ns{0};
         bool has_sim_start{false};
         bool has_submit{false};
-        bool has_gpu{false};
     };
 
     static constexpr std::size_t kFrameRingSize = 16;
     static constexpr std::size_t kLatencyHistorySize = 128;
 
-    FrameSlot& slot_for_locked(std::uint64_t frame_id) noexcept;
+    FrameSlot* slot_for_locked(std::uint64_t frame_id) noexcept;
+    [[nodiscard]] const FrameSlot* find_slot_locked(std::uint64_t frame_id) const noexcept;
     [[nodiscard]] std::int64_t compute_target_period_locked() const noexcept;
     [[nodiscard]] std::int64_t compute_sleep_locked(std::int64_t now_ns) noexcept;
 
@@ -132,7 +130,6 @@ private:
     double gpu_queue_wait_ema_ns_{0.0};
     double cpu_prep_ema_ns_{0.0};
     std::int64_t last_frame_anchor_ns_{0};
-    std::int64_t last_gpu_end_ns_{0};
     std::int64_t last_sleep_ns_{0};
     std::uint64_t frames_paced_{0};
     std::uint64_t queue_drain_events_{0};
@@ -141,6 +138,9 @@ private:
     std::array<std::int64_t, kLatencyHistorySize> sim_to_present_samples_{};
     std::size_t sample_head_{0};
     std::size_t sample_count_{0};
+    mutable std::int64_t cached_p50_ns_{0};
+    mutable std::int64_t cached_p95_ns_{0};
+    mutable bool latency_stats_dirty_{false};
 };
 
 } // namespace framegen::pacing

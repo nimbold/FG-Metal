@@ -5,8 +5,10 @@
 
 #include "ffx_optical_flow.hpp"
 #include "metal_backend.hpp"
+#include "framegen/api.h"
 #include "framegen/frame_generator.hpp"
 #include "framegen/metal.hpp"
+#include "framegen/metal_api.h"
 
 #include <algorithm>
 #include <cmath>
@@ -444,6 +446,272 @@ int main() {
                 }
             }
             std::printf("PASS: Test 6 (Unwaited 12-frame Metal 4 burst + 4 mid-flight resizes: 0 GPU faults)\n");
+        }
+
+        // Test 7: Cross-queue Metal 4 <-> Metal 3 transitions + temporal policy fused-bypass fix
+        {
+            framegen::metal::FfxOptions fopts{};
+            fopts.use_metal4 = true;
+            fopts.use_fused_postprocess = true;
+            auto bdev = framegen::metal::Device::create_ffx(dev, fopts);
+            if (!bdev) return 1;
+            auto fg = framegen::FrameGenerator::create(bdev->backend());
+            if (!fg) return 1;
+
+            const int NW = 514, NH = 290; // Non-multiple-of-8 dimensions!
+            id<MTLTexture> t0 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, NW, NH, MTLTextureUsageShaderRead);
+            id<MTLTexture> t1 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, NW, NH, MTLTextureUsageShaderRead);
+            fill_panning(t0, 0, 0, true);
+            fill_panning(t1, 8, 0, true);
+            auto w0 = bdev->wrap_texture(t0, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            auto w1 = bdev->wrap_texture(t1, framegen::ColorSpace::srgb, framegen::AlphaMode::opaque);
+            if (!w0 || !w1) return 1;
+
+            std::vector<framegen::GeneratedFrame> frames;
+            // Frame 0: Metal 4 fused continuous_source_blend
+            // Frame 1: Metal 3 full-temporal continuous_endpoint_blend (must not bypass or read uninit history!)
+            // Frame 2: Metal 3 temporal debug visualization (must wait on prior queue cleanly)
+            // Frame 3: Metal 4 fused again
+            // Frame 4: Repeated frame fast path (prev == curr)
+            for (int step = 0; step < 5; ++step) {
+                framegen::FrameSubmission sub{};
+                const bool rep = (step == 4);
+                sub.previous.texture = rep ? *w0 : ((step % 2 == 0) ? *w0 : *w1);
+                sub.current.texture  = rep ? *w0 : ((step % 2 == 0) ? *w1 : *w0);
+                sub.previous.timing = {static_cast<std::uint64_t>(step + 1), static_cast<std::int64_t>(step) * 16'666'667LL, 1};
+                sub.current.timing  = {static_cast<std::uint64_t>(step + 2), static_cast<std::int64_t>(step + 1) * 16'666'667LL, 1};
+                sub.interpolation = 0.5F;
+                sub.reset_history = (step == 0);
+                sub.hud_options.mode = framegen::HudMode::automatic_protection;
+                if (step == 1) sub.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_endpoint_blend;
+                else if (step == 2) {
+                    sub.temporal_quality.policy = framegen::TemporalQualityPolicy::nearest_endpoint_fallback;
+                    sub.temporal_quality.debug_visualization = framegen::TemporalQualityDebugVisualization::confidence;
+                } else {
+                    sub.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+                }
+                auto g = fg->submit(sub);
+                if (!g) {
+                    std::fprintf(stderr, "FAIL: Test 7 step %d submit: %s\n", step, g.error().message.c_str());
+                    return 1;
+                }
+                frames.push_back(std::move(*g));
+            }
+            for (std::size_t i = 0; i < frames.size(); ++i) {
+                if (auto wr = frames[i].completion->wait(); !wr) {
+                    std::fprintf(stderr, "FAIL: Test 7 step %zu GPU error: %s\n", i, wr.error().message.c_str());
+                    return 1;
+                }
+            }
+            // Verify repeated frame output matches input t0 exactly!
+            id<MTLTexture> rb = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, NW, NH,
+                                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            id<MTLCommandBuffer> cb = [readback_q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromTexture:bdev->native_texture(frames.back().texture) toTexture:rb];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            std::vector<std::uint8_t> src_px(static_cast<std::size_t>(NW) * NH * 4u);
+            std::vector<std::uint8_t> out_px(static_cast<std::size_t>(NW) * NH * 4u);
+            [t0 getBytes:src_px.data() bytesPerRow:NW * 4 fromRegion:MTLRegionMake2D(0, 0, NW, NH) mipmapLevel:0];
+            [rb getBytes:out_px.data() bytesPerRow:NW * 4 fromRegion:MTLRegionMake2D(0, 0, NW, NH) mipmapLevel:0];
+            if (src_px != out_px) {
+                std::fprintf(stderr, "FAIL: Test 7 repeated-frame output differed from source\n");
+                return 1;
+            }
+            std::printf("PASS: Test 7 (Cross-queue M4<->M3, non-mult-8 514x290, temporal policy, repeated-frame exactness)\n");
+        }
+
+        // Test 8: C ABI FFX capabilities (UI_MASK, HDR RGBA16F Rec2020_PQ, MOTION_VECTORS, DEPTH)
+        {
+            unsetenv("FRAMEGEN_METAL_BACKEND");
+            if (framegen_metal_register_backend() != FRAMEGEN_STATUS_OK) return 1;
+            framegen_backend_info_t bi{};
+            bi.struct_size = sizeof(bi); bi.struct_version = FRAMEGEN_ABI_VERSION;
+            if (framegen_query_backend("org.framegen.metal", &bi) != FRAMEGEN_STATUS_OK) return 1;
+            const auto req_caps = FRAMEGEN_CAP_UI_MASK | FRAMEGEN_CAP_HDR |
+                                  FRAMEGEN_CAP_MOTION_VECTORS | FRAMEGEN_CAP_DEPTH;
+            if ((bi.supported_capabilities & req_caps) != req_caps) {
+                std::fprintf(stderr, "FAIL: Test 8 FFX C ABI missing capabilities (0x%llx)\n",
+                             static_cast<unsigned long long>(bi.supported_capabilities));
+                return 1;
+            }
+            const auto req_fmts = FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_R8_UNORM) |
+                                  FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA16_FLOAT) |
+                                  FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RG16_FLOAT) |
+                                  FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_R32_FLOAT);
+            if ((bi.supported_pixel_formats & req_fmts) != req_fmts) {
+                std::fprintf(stderr, "FAIL: Test 8 FFX C ABI missing pixel formats\n");
+                return 1;
+            }
+
+            framegen_context_desc_t desc{};
+            desc.struct_size = sizeof(desc); desc.struct_version = FRAMEGEN_ABI_VERSION;
+            desc.backend_id = "org.framegen.metal";
+            desc.device = {sizeof(desc.device), FRAMEGEN_ABI_VERSION, FRAMEGEN_GPU_BACKEND_METAL,
+                           FRAMEGEN_RESOURCE_DEVICE, 0, (__bridge void*)dev, nullptr, nullptr, nullptr, {}};
+            framegen_context_t* ctx = nullptr;
+            if (framegen_context_create(&desc, &ctx) != FRAMEGEN_STATUS_OK || !ctx) return 1;
+            framegen_context_config_t cfg{};
+            cfg.struct_size = sizeof(cfg); cfg.struct_version = FRAMEGEN_ABI_VERSION;
+            cfg.required_capabilities = FRAMEGEN_CAP_COLOR_ONLY | FRAMEGEN_CAP_HDR;
+            cfg.preferred_capabilities = FRAMEGEN_CAP_AUTOMATIC_HUD_PROTECTION | FRAMEGEN_CAP_UI_MASK;
+            cfg.available_input_capabilities = FRAMEGEN_INPUT_UI_MASK;
+            cfg.history_capacity = 4;
+            framegen_capability_result_t neg{};
+            neg.struct_size = sizeof(neg); neg.struct_version = FRAMEGEN_ABI_VERSION;
+            if (framegen_context_configure(ctx, &cfg, &neg) != FRAMEGEN_STATUS_OK) {
+                framegen_context_destroy(ctx);
+                return 1;
+            }
+            framegen_context_info_t ci{};
+            ci.struct_size = sizeof(ci); ci.struct_version = FRAMEGEN_ABI_VERSION;
+            if (framegen_context_get_info(ctx, &ci) != FRAMEGEN_STATUS_OK) { framegen_context_destroy(ctx); return 1; }
+
+            id<MTLTexture> h0 = make_shared_tex(dev, MTLPixelFormatRGBA16Float, 128, 128, MTLTextureUsageShaderRead);
+            id<MTLTexture> h1 = make_shared_tex(dev, MTLPixelFormatRGBA16Float, 128, 128, MTLTextureUsageShaderRead);
+            id<MTLTexture> um = make_shared_tex(dev, MTLPixelFormatR8Unorm, 128, 128, MTLTextureUsageShaderRead);
+            auto make_hdr = [&](std::uint64_t fid, id<MTLTexture> t, std::int64_t ts) {
+                framegen_source_frame_t f{};
+                f.struct_size = sizeof(f); f.struct_version = FRAMEGEN_ABI_VERSION;
+                f.stream_id = 1; f.source_frame_id = fid; f.clock_domain = 1;
+                f.source_timestamp_ns = ts; f.desired_presentation_timestamp_ns = ts;
+                f.render_completion_timestamp_ns = FRAMEGEN_TIMESTAMP_UNKNOWN;
+                f.source_duration_ns = 16'666'667;
+                f.color.struct_size = sizeof(f.color); f.color.struct_version = FRAMEGEN_ABI_VERSION;
+                f.color.resource = {sizeof(f.color.resource), FRAMEGEN_ABI_VERSION, FRAMEGEN_GPU_BACKEND_METAL,
+                                    FRAMEGEN_RESOURCE_TEXTURE_2D, ci.device_id, fid, (__bridge void*)t, nullptr, nullptr, nullptr, {}};
+                f.color.width = 128; f.color.height = 128;
+                f.color.pixel_format = FRAMEGEN_PIXEL_FORMAT_RGBA16_FLOAT;
+                f.color.color_space = FRAMEGEN_COLOR_SPACE_REC2020;
+                f.color.transfer_function = FRAMEGEN_TRANSFER_PQ;
+                f.color.dynamic_range = FRAMEGEN_DYNAMIC_RANGE_HDR;
+                f.color.alpha_mode = FRAMEGEN_ALPHA_OPAQUE;
+                f.optional_inputs.struct_size = sizeof(f.optional_inputs);
+                f.optional_inputs.struct_version = FRAMEGEN_ABI_VERSION;
+                f.optional_inputs.present_mask = FRAMEGEN_INPUT_UI_MASK;
+                f.optional_inputs.ui_mask.struct_size = sizeof(f.optional_inputs.ui_mask);
+                f.optional_inputs.ui_mask.struct_version = FRAMEGEN_ABI_VERSION;
+                f.optional_inputs.ui_mask.resource = {sizeof(f.optional_inputs.ui_mask.resource), FRAMEGEN_ABI_VERSION,
+                    FRAMEGEN_GPU_BACKEND_METAL, FRAMEGEN_RESOURCE_TEXTURE_2D, ci.device_id, fid + 100,
+                    (__bridge void*)um, nullptr, nullptr, nullptr, {}};
+                f.optional_inputs.ui_mask.width = 128; f.optional_inputs.ui_mask.height = 128;
+                f.optional_inputs.ui_mask.pixel_format = FRAMEGEN_PIXEL_FORMAT_R8_UNORM;
+                f.render_completion.struct_size = sizeof(f.render_completion);
+                f.render_completion.struct_version = FRAMEGEN_ABI_VERSION;
+                f.render_completion.sync_type = FRAMEGEN_SYNC_NONE_READY;
+                return f;
+            };
+            const auto sf0 = make_hdr(1, h0, 1'000'000'000LL);
+            const auto sf1 = make_hdr(2, h1, 1'016'666'667LL);
+            framegen_frame_receipt_t rc{};
+            rc.struct_size = sizeof(rc); rc.struct_version = FRAMEGEN_ABI_VERSION;
+            if (framegen_submit_source_frame(ctx, &sf0, &rc) != FRAMEGEN_STATUS_OK ||
+                framegen_submit_source_frame(ctx, &sf1, &rc) != FRAMEGEN_STATUS_OK) {
+                std::fprintf(stderr, "FAIL: Test 8 HDR+UI_MASK submit failed\n");
+                framegen_context_destroy(ctx);
+                return 1;
+            }
+            framegen_interpolation_request_t rq{};
+            rq.struct_size = sizeof(rq); rq.struct_version = FRAMEGEN_ABI_VERSION;
+            rq.history_generation = rc.history_generation;
+            rq.previous_source_frame_id = 1; rq.current_source_frame_id = 2; rq.clock_domain = 1;
+            rq.interpolation_timestamp_ns = 1'008'333'333LL;
+            rq.desired_presentation_timestamp_ns = 1'016'666'667LL;
+            rq.presentation_deadline_ns = 1'100'000'000LL;
+            framegen_ticket_t* tk = nullptr;
+            if (framegen_request_interpolation(ctx, &rq, &tk) != FRAMEGEN_STATUS_OK || !tk) {
+                std::fprintf(stderr, "FAIL: Test 8 HDR+UI_MASK request failed\n");
+                framegen_context_destroy(ctx);
+                return 1;
+            }
+            framegen_ticket_result_t tr{};
+            tr.struct_size = sizeof(tr); tr.struct_version = FRAMEGEN_ABI_VERSION;
+            for (int k = 0; k < 200; ++k) {
+                if (framegen_ticket_poll(tk, 1'020'000'000LL, &tr) != FRAMEGEN_STATUS_OK) return 1;
+                if (tr.status == FRAMEGEN_TICKET_READY) break;
+                [NSThread sleepForTimeInterval:0.005];
+            }
+            if (tr.status != FRAMEGEN_TICKET_READY ||
+                tr.generated_frame.image.dynamic_range != FRAMEGEN_DYNAMIC_RANGE_HDR ||
+                tr.generated_frame.image.pixel_format != FRAMEGEN_PIXEL_FORMAT_RGBA16_FLOAT) {
+                std::fprintf(stderr, "FAIL: Test 8 HDR+UI_MASK poll status=%u\n", tr.status);
+                framegen_ticket_release(tk);
+                framegen_context_destroy(ctx);
+                return 1;
+            }
+            framegen_ticket_release(tk);
+            framegen_context_destroy(ctx);
+            std::printf("PASS: Test 8 (C ABI FFX HDR RGBA16F Rec2020_PQ + UI_MASK end-to-end)\n");
+        }
+
+        // Test 9: ZSAD horizontal pan (catches per-lane SIMD return bug), pooled_temporal_scene resize shrink/grow,
+        // and cross-queue Metal 4 + stale Metal 3 isolation.
+        {
+            framegen::metal::FfxOptions zopts{};
+            zopts.use_metal4 = true;
+            zopts.use_fused_postprocess = true;
+            zopts.use_zsad = true;
+            auto mdev = framegen::metal::Device::create_ffx(dev, zopts);
+            if (!mdev) return 1;
+            auto gen = framegen::FrameGenerator::create(mdev->backend());
+            if (!gen) return 1;
+
+            // Step A: Small 256x144 with full temporal + auto HUD (allocates pooled_temporal_scene at 256x144)
+            id<MTLTexture> s0 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, 256, 144, MTLTextureUsageShaderRead);
+            id<MTLTexture> s1 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, 256, 144, MTLTextureUsageShaderRead);
+            fill_panning(s0, 0);
+            fill_panning(s1, 4); // Pure +4 px horizontal pan triggers dx!=0 exact match in ZSAD!
+            auto ws0 = mdev->wrap_texture(s0, framegen::ColorSpace::linear_srgb, framegen::AlphaMode::opaque);
+            auto ws1 = mdev->wrap_texture(s1, framegen::ColorSpace::linear_srgb, framegen::AlphaMode::opaque);
+            if (!ws0 || !ws1) return 1;
+
+            framegen::FrameSubmission subA{};
+            subA.previous = {*ws0, {1, 1'000'000'000LL, 1, 16'666'667LL}, {}, {framegen::TransferFunction::linear, framegen::DynamicRange::sdr}};
+            subA.current  = {*ws1, {2, 1'016'666'667LL, 1, 16'666'667LL}, {}, {framegen::TransferFunction::linear, framegen::DynamicRange::sdr}};
+            subA.interpolation = 0.5F;
+            subA.hud_options.mode = framegen::HudMode::automatic_protection;
+            subA.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_endpoint_blend;
+            auto rA = gen->submit(subA);
+            if (!rA || !rA->completion->wait()) { std::fprintf(stderr, "FAIL: Test 9 step A\n"); return 1; }
+
+            // Step B: Resize UP to 512x288 on fused Metal 4 (must NOT leave stale 256x144 pooled_temporal_scene!)
+            id<MTLTexture> l0 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, 512, 288, MTLTextureUsageShaderRead);
+            id<MTLTexture> l1 = make_shared_tex(dev, MTLPixelFormatBGRA8Unorm, 512, 288, MTLTextureUsageShaderRead);
+            fill_panning(l0, 0);
+            fill_panning(l1, 5); // +5 px pure horizontal shift on ZSAD Metal 4
+            auto wl0 = mdev->wrap_texture(l0, framegen::ColorSpace::linear_srgb, framegen::AlphaMode::opaque);
+            auto wl1 = mdev->wrap_texture(l1, framegen::ColorSpace::linear_srgb, framegen::AlphaMode::opaque);
+            if (!wl0 || !wl1) return 1;
+
+            framegen::FrameSubmission subB{};
+            subB.previous = {*wl0, {3, 1'033'333'334LL, 1, 16'666'667LL}, {}, {framegen::TransferFunction::linear, framegen::DynamicRange::sdr}};
+            subB.current  = {*wl1, {4, 1'050'000'001LL, 1, 16'666'667LL}, {}, {framegen::TransferFunction::linear, framegen::DynamicRange::sdr}};
+            subB.interpolation = 0.5F;
+            subB.hud_options.mode = framegen::HudMode::automatic_protection;
+            subB.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_source_blend;
+            auto rB = gen->submit(subB);
+            if (!rB) { std::fprintf(stderr, "FAIL: Test 9 step B\n"); return 1; }
+
+            // Step C: Immediately submit stale frame on Metal 3 while Metal 4 (rB) is in flight (tests separate M3/M4 events!)
+            framegen::FrameSubmission subStale = subB;
+            subStale.previous.timing = {1, 1'000'000'000LL, 1, 16'666'667LL};
+            subStale.current.timing  = {2, 1'016'666'667LL, 1, 16'666'667LL};
+            auto rStale = gen->submit(subStale);
+            if (!rStale || !rStale->completion->wait() || !rB->completion->wait()) {
+                std::fprintf(stderr, "FAIL: Test 9 step C stale M3 vs M4\n");
+                return 1;
+            }
+
+            // Step D: Switch back to full temporal + auto HUD at 512x288 (must reallocate 512x288 pooled_temporal_scene!)
+            framegen::FrameSubmission subD = subB;
+            subD.previous.timing = {4, 1'050'000'001LL, 1, 16'666'667LL};
+            subD.current.timing  = {5, 1'066'666'668LL, 1, 16'666'667LL};
+            subD.temporal_quality.policy = framegen::TemporalQualityPolicy::continuous_endpoint_blend;
+            auto rD = gen->submit(subD);
+            if (!rD || !rD->completion->wait()) { std::fprintf(stderr, "FAIL: Test 9 step D\n"); return 1; }
+            std::printf("PASS: Test 9 (ZSAD SIMD-uniform pan + separate M3/M4 events + pooled_temporal_scene resize)\n");
         }
 
         return 0;

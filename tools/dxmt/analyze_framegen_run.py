@@ -9,6 +9,7 @@ never inferred from a nearby event with different semantics.
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import gzip
 import math
@@ -153,12 +154,17 @@ def percentile(values: list[int], fraction: float) -> float | None:
 def show_metric(label: str, values: list[int], divisor: float = 1_000_000.0) -> str:
     if not values:
         return f"{label}: n=0 (unavailable)"
+    ordered = sorted(values)
+    n = len(ordered)
+    p50 = ordered[max(0, math.ceil(0.50 * n) - 1)]
+    p95 = ordered[max(0, math.ceil(0.95 * n) - 1)]
+    p99 = ordered[max(0, math.ceil(0.99 * n) - 1)]
     return (
-        f"{label}: n={len(values)} "
-        f"p50={percentile(values, 0.50) / divisor:.3f} "
-        f"p95={percentile(values, 0.95) / divisor:.3f} "
-        f"p99={percentile(values, 0.99) / divisor:.3f} "
-        f"max={max(values) / divisor:.3f}"
+        f"{label}: n={n} "
+        f"p50={p50 / divisor:.3f} "
+        f"p95={p95 / divisor:.3f} "
+        f"p99={p99 / divisor:.3f} "
+        f"max={ordered[-1] / divisor:.3f}"
     )
 
 
@@ -392,10 +398,19 @@ def summarize_rows(native: list[dict[str, str]], app: list[dict[str, str]]) -> s
     source_zero_ids: set[tuple[str, str]] = set()
 
     for group_key, ordered in visible_by_epoch.items():
+        # Precompute next source row per index in O(N) instead of O(N^2) slicing.
+        next_source_rows: list[dict[str, str] | None] = [None] * len(ordered)
+        upcoming_source: dict[str, str] | None = None
+        for idx in range(len(ordered) - 1, -1, -1):
+            next_source_rows[idx] = upcoming_source
+            if ordered[idx].get("event") in SOURCE_DISPLAY_EVENTS:
+                upcoming_source = ordered[idx]
+        last_source_row: dict[str, str] | None = None
         last_source_id = 0
         previous_source_id: int | None = None
         for index, event in enumerate(ordered):
             if event.get("event") in SOURCE_DISPLAY_EVENTS:
+                last_source_row = event
                 source_id = _int(event, "source_id") or 0
                 if source_id < last_source_id:
                     source_regressions += 1
@@ -428,14 +443,8 @@ def summarize_rows(native: list[dict[str, str]], app: list[dict[str, str]]) -> s
                 if not immediate_b and pair_b > 0:
                     immediate_missing_endpoint_ids.add((group_key[0], str(pair_b)))
 
-            previous_source = next(
-                (row for row in reversed(ordered[:index]) if row.get("event") in SOURCE_DISPLAY_EVENTS),
-                None,
-            )
-            next_source = next(
-                (row for row in ordered[index + 1:] if row.get("event") in SOURCE_DISPLAY_EVENTS),
-                None,
-            )
+            previous_source = last_source_row
+            next_source = next_source_rows[index]
             nearest_a = previous_source is not None and _int(previous_source, "source_id") == pair_a
             nearest_b = next_source is not None and _int(next_source, "source_id") == pair_b
             if nearest_a and nearest_b:
@@ -805,38 +814,42 @@ def summarize_rows(native: list[dict[str, str]], app: list[dict[str, str]]) -> s
         for left, right in zip(positive_result_times, positive_result_times[1:])
     ]
     long_feedback_gaps = [gap for gap in feedback_intervals if gap > 25_000_000]
+    # Pre-index terminal & feedback rows by target_ns for O(log N + k) gap correlation.
+    terminal_by_target = sorted(
+        (t, (_text(row, "terminal_class") or ""))
+        for row in terminal_rows
+        if (t := _int(row, "target_ns")) is not None
+    )
+    terminal_targets = [item[0] for item in terminal_by_target]
+    zero_feedback_targets = sorted(
+        t for row in feedback_results
+        if (_int(row, "actual_presented_ns") or 0) <= 0
+        and (t := _int(row, "target_ns")) is not None
+    )
+    missed_classes = {
+        "source_deadline_missed", "generated_deadline_dropped",
+        "drawable_unavailable", "command_buffer_unavailable",
+        "queue_overflow", "worker_exception", "stale_epoch",
+        "shutdown_drain",
+    }
     gap_correlations = Counter()
     for left, right in zip(positive_result_times, positive_result_times[1:]):
         if right - left <= 25_000_000:
             continue
-        in_target_window = [
-            row for row in terminal_rows
-            if (target := _int(row, "target_ns")) is not None
-            and left < target < right
-        ]
-        in_target_results = [
-            row for row in feedback_results
-            if (target := _int(row, "target_ns")) is not None
-            and left < target < right
-        ]
-        if any((_int(row, "actual_presented_ns") or 0) <= 0
-               for row in in_target_results):
+        z_lo = bisect.bisect_right(zero_feedback_targets, left)
+        if z_lo < len(zero_feedback_targets) and zero_feedback_targets[z_lo] < right:
             gap_correlations["zero_feedback_in_target_window"] += 1
+            continue
+        t_lo = bisect.bisect_right(terminal_targets, left)
+        t_hi = bisect.bisect_left(terminal_targets, right)
+        missed = [
+            cls for _, cls in terminal_by_target[t_lo:t_hi] if cls in missed_classes
+        ]
+        if missed:
+            for cls in missed:
+                gap_correlations[cls.lower()] += 1
         else:
-            missed = [
-                row for row in in_target_window
-                if (_text(row, "terminal_class") or "") in {
-                    "source_deadline_missed", "generated_deadline_dropped",
-                    "drawable_unavailable", "command_buffer_unavailable",
-                    "queue_overflow", "worker_exception", "stale_epoch",
-                    "shutdown_drain",
-                }
-            ]
-            if missed:
-                for row in missed:
-                    gap_correlations[_text(row, "terminal_class").lower()] += 1
-            else:
-                gap_correlations["positive_feedback_spacing_or_target_phase"] += 1
+            gap_correlations["positive_feedback_spacing_or_target_phase"] += 1
     selected_kinds = Counter(_kind(row) for row in stage_rows)
     late_generated_feedback = sum(
         (_int(row, "actual_presented_ns") or 0) > (_int(row, "source_b_scheduled_ns") or 0)

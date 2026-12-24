@@ -8,42 +8,45 @@
 #
 # Options:
 #   --dylib PATH         Path to libfgmetal_inject.dylib (auto-detected if omitted)
-#   --low-latency MODE   off | on | boost (default: on)
+#   --low-latency MODE   off | on | boost
 #   --overlay            Enable minimal GPU corner status pill
 #   --zsad               Enable illumination-invariant ZSAD optical flow
-#   --fps-cap HZ         Explicit source FPS cap (default: 0 = auto VRR cap)
+#   --fps-cap HZ         Explicit source FPS cap (0 = auto VRR cap)
 #   --no-metal4          Force Metal 3 path instead of Metal 4
 #   --target NAME        Only attach to process matching substring NAME
 #   --log PATH           Append diagnostic log lines to PATH
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 DYLIB="${FGMETAL_DYLIB:-}"
-LOW_LATENCY="${FGMETAL_LOW_LATENCY:-on}"
-OVERLAY="${FGMETAL_HUD_OVERLAY:-0}"
-ZSAD="${FGMETAL_ZSAD:-0}"
-FPS_CAP="${FGMETAL_FPS_CAP:-0}"
-METAL4="${FGMETAL_METAL4:-1}"
-TARGET="${FGMETAL_TARGET_PROCESS:-}"
-LOG_PATH="${FGMETAL_LOG_PATH:-}"
+need_arg() {
+  if [[ $2 -lt 2 || "$3" == "--" ]]; then
+    echo "Error: option '$1' requires an argument." >&2
+    exit 2
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dylib) DYLIB="$2"; shift 2 ;;
-    --low-latency) LOW_LATENCY="$2"; shift 2 ;;
-    --overlay) OVERLAY="1"; shift ;;
-    --zsad) ZSAD="1"; shift ;;
-    --fps-cap) FPS_CAP="$2"; shift 2 ;;
-    --no-metal4) METAL4="0"; shift ;;
-    --target) TARGET="$2"; shift 2 ;;
-    --log) LOG_PATH="$2"; shift 2 ;;
+    --dylib)       need_arg "$1" $# "${2:-}"; DYLIB="$2"; shift 2 ;;
+    --low-latency) need_arg "$1" $# "${2:-}"; export FGMETAL_LOW_LATENCY="$2"; shift 2 ;;
+    --overlay)     export FGMETAL_HUD_OVERLAY="1"; shift ;;
+    --zsad)        export FGMETAL_ZSAD="1"; shift ;;
+    --fps-cap)     need_arg "$1" $# "${2:-}"; export FGMETAL_FPS_CAP="$2"; shift 2 ;;
+    --no-metal4)   export FGMETAL_METAL4="0"; shift ;;
+    --target)      need_arg "$1" $# "${2:-}"; export FGMETAL_TARGET_PROCESS="$2"; shift 2 ;;
+    --log)         need_arg "$1" $# "${2:-}"; export FGMETAL_LOG_PATH="$2"; shift 2 ;;
     --) shift; break ;;
     -h|--help)
       sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
+      ;;
+    -*)
+      echo "Error: unknown option '$1'. Use '--' before the target command." >&2
+      exit 2
       ;;
     *) break ;;
   esac
@@ -71,23 +74,9 @@ if [[ -z "${DYLIB}" || ! -f "${DYLIB}" ]]; then
   echo "Error: libfgmetal_inject.dylib not found. Build FG-Metal first or pass --dylib <path>." >&2
   exit 1
 fi
+# Canonicalize to an absolute path so child processes that chdir() still locate the dylib.
+DYLIB="$(cd -- "$(dirname -- "${DYLIB}")" && pwd)/$(basename -- "${DYLIB}")"
 
-export FGMETAL_ENABLE="${FGMETAL_ENABLE:-1}"
-export FGMETAL_METAL4="${METAL4}"
-export FGMETAL_LOW_LATENCY="${LOW_LATENCY}"
-export FGMETAL_HUD_OVERLAY="${OVERLAY}"
-export FGMETAL_ZSAD="${ZSAD}"
-export FGMETAL_FPS_CAP="${FPS_CAP}"
-export FGMETAL_HUD_MODE="${FGMETAL_HUD_MODE:-auto}"
-
-if [[ -n "${TARGET}" ]]; then
-  export FGMETAL_TARGET_PROCESS="${TARGET}"
-fi
-if [[ -n "${LOG_PATH}" ]]; then
-  export FGMETAL_LOG_PATH="${LOG_PATH}"
-fi
-
-# Preserve any existing DYLD_INSERT_LIBRARIES without duplicating our dylib.
 if [[ -n "${DYLD_INSERT_LIBRARIES:-}" ]]; then
   case ":${DYLD_INSERT_LIBRARIES}:" in
     *":${DYLIB}:"*) ;;
@@ -97,4 +86,4 @@ else
   export DYLD_INSERT_LIBRARIES="${DYLIB}"
 fi
 
-exec "$@"
+exec -- "$@"

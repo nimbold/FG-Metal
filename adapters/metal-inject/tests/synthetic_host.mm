@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     int hold_ms = 350;
     bool use_srgb = false;
     bool recreate_layer_midway = false;
+    bool redundant_set_size = false;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -51,6 +52,8 @@ int main(int argc, char** argv) {
             use_srgb = true;
         } else if (std::strcmp(argv[i], "--recreate-layer") == 0) {
             recreate_layer_midway = true;
+        } else if (std::strcmp(argv[i], "--redundant-set-size") == 0) {
+            redundant_set_size = true;
         }
     }
 
@@ -103,6 +106,9 @@ int main(int argc, char** argv) {
                 layer = make_layer(CGSizeMake(640, 384));
             } else if (resize_frame > 0 && f == resize_frame) {
                 layer.drawableSize = CGSizeMake(640, 384);
+            } else if (redundant_set_size) {
+                // Simulate engines (e.g. DXMT/SDL/MoltenVK) calling setDrawableSize every frame with unchanged size!
+                layer.drawableSize = layer.drawableSize;
             }
 
             @autoreleasepool {

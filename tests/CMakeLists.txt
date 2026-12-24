@@ -95,6 +95,7 @@ add_executable(framegen-property-and-model-tests
 )
 target_link_libraries(framegen-property-and-model-tests PRIVATE framegen::core)
 target_include_directories(framegen-property-and-model-tests PRIVATE
+    ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src/core
     ${PROJECT_SOURCE_DIR}/src/quality
 )

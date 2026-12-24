@@ -1,7 +1,11 @@
 #include "framegen/api.h"
 #include "framegen/backend.hpp"
+#include "framegen/frame_generator.hpp"
+#include "framegen/low_latency.hpp"
 #include "framegen/pacing.hpp"
 #include "framegen/texture.hpp"
+#include "framegen/vrr_pacer.hpp"
+#include "adapters/dxvk/swapchain_ab_ledger.hpp"
 #include "backend_registry.hpp"
 #include "temporal_quality_controller.hpp"
 
@@ -141,7 +145,8 @@ public:
         std::strncpy(r.backend_id, id_.c_str(), sizeof(r.backend_id) - 1);
         r.backend_type = FRAMEGEN_GPU_BACKEND_TEST;
         r.available = 1;
-        r.supported_capabilities = FRAMEGEN_CAP_COLOR_ONLY | FRAMEGEN_CAP_ARBITRARY_INTERPOLATION_TIME;
+        r.supported_capabilities = FRAMEGEN_CAP_COLOR_ONLY | FRAMEGEN_CAP_ARBITRARY_INTERPOLATION_TIME |
+            FRAMEGEN_CAP_AUTOMATIC_HUD_PROTECTION | FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER;
         r.required_capabilities = FRAMEGEN_CAP_COLOR_ONLY;
         r.supported_pixel_formats = FRAMEGEN_PIXEL_FORMAT_BIT(FRAMEGEN_PIXEL_FORMAT_RGBA8_UNORM);
         r.max_width = 4096;
@@ -970,6 +975,322 @@ void model_check_c_api_ticket_lifecycle() {
     PROP_CHECK(explored == 400);
 }
 
+// Prop 8 (08aeff6, ec5d51c, 5207584 + audit): LowLatencyController invariants
+void prop_low_latency_invariants() {
+    // 1. Refresh-rate monotonicity across [1..1000] Hz (catches 24 Hz -> 58 Hz bug)
+    {
+        double prev_cap = 0.0;
+        for (double hz : {1.0, 24.0, 29.9, 30.0, 48.0, 60.0, 90.0, 120.0, 144.0, 240.0, 360.0, 480.0, 1000.0}) {
+            LowLatencyController ll({LowLatencyMode::on, true, 2.0, hz, 0.0, 200'000});
+            const double cap = ll.telemetry().effective_source_cap_hz;
+            PROP_CHECK(std::isfinite(cap) && cap > 0.0);
+            PROP_CHECK(cap + 1e-6 >= prev_cap);
+            prev_cap = cap;
+        }
+    }
+    // 2. Stale frame_id ring protection (frame_id=1 must not clobber frame_id=17)
+    {
+        LowLatencyController ll({LowLatencyMode::on, false, 2.0, 60.0, 0.0, 200'000});
+        ll.note_marker(17, LatencyMarkerKind::simulation_start, 200'000'000LL);
+        ll.note_frame_submitted(17, 202'000'000LL);
+        // Late callback for frame 1 (1 % 16 == 17 % 16) arrives after frame 17
+        ll.note_gpu_completed(1, 10'000'000LL, 20'000'000LL, 0);
+        ll.note_frame_presented(1, 25'000'000LL);
+        // Frame 17 completes & presents: must still record its true 10ms sim-to-present!
+        ll.note_frame_presented(17, 210'000'000LL);
+        const auto tel = ll.telemetry();
+        PROP_CHECK(tel.sim_to_present_p50_ns == 10'000'000LL);
+    }
+    // 3. Extreme int64_t sleep bounds, queue_drain_events soundness, & p50/p95 parity
+    {
+        std::mt19937_64 rng(0xEC5D51CULL);
+        LowLatencyController ll({LowLatencyMode::on_plus_boost, true, 2.0, 120.0, 0.0, 200'000});
+        std::deque<std::int64_t> window;
+        std::uint64_t prev_drains = 0;
+        std::int64_t clock = 1'000'000'000LL;
+        for (std::uint64_t f = 1; f <= 300; ++f) {
+            const std::int64_t now = (f == 299) ? (std::numeric_limits<std::int64_t>::max() - 500)
+                                   : (f == 300) ? std::numeric_limits<std::int64_t>::max()
+                                                : clock;
+            const std::int64_t sl = ll.compute_pre_frame_sleep_ns(now);
+            PROP_CHECK(sl >= 0 && sl <= 100'000'000LL);
+            const auto t_mid = ll.telemetry();
+            if (sl == 0) PROP_CHECK(t_mid.queue_drain_events == prev_drains);
+            prev_drains = t_mid.queue_drain_events;
+
+            const std::int64_t sim = clock;
+            const std::int64_t sub = sim + static_cast<std::int64_t>(1'000'000 + (rng() % 3'000'000));
+            const std::int64_t skew = static_cast<std::int64_t>(rng() % 15'000'000) - 3'000'000;
+            const std::int64_t g0 = std::max<std::int64_t>(1, sub + skew);
+            const std::int64_t g1 = g0 + static_cast<std::int64_t>(5'000'000 + (rng() % 8'000'000));
+            const std::int64_t e2e = static_cast<std::int64_t>(6'000'000 + (rng() % 20'000'000));
+            ll.note_marker(f, LatencyMarkerKind::simulation_start, sim);
+            ll.note_frame_submitted(f, sub);
+            ll.note_gpu_completed(f, g0, g1, 0);
+            ll.note_fg_gpu_completed(static_cast<std::int64_t>(3'000'000 + (rng() % 3'000'000)));
+            ll.note_frame_presented(f, sim + e2e);
+            window.push_back(e2e);
+            if (window.size() > 128) window.pop_front();
+            if (f % 17 == 0) {
+                std::vector<std::int64_t> sorted(window.begin(), window.end());
+                std::sort(sorted.begin(), sorted.end());
+                const auto tel = ll.telemetry();
+                PROP_CHECK(tel.sim_to_present_p50_ns == sorted[sorted.size() / 2]);
+                PROP_CHECK(tel.sim_to_present_p95_ns == sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)]);
+            }
+            clock += static_cast<std::int64_t>(8'000'000 + (rng() % 25'000'000));
+        }
+    }
+}
+
+// Prop 9 (dc70664, 5207584): VrrFramePacer invariants under extreme inputs & cap changes
+void prop_vrr_pacer_invariants() {
+    std::mt19937_64 rng(0xDC70664ULL);
+    VrrFramePacer pacer;
+    const std::array<double, 10> weird_vals{
+        std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(), -60.0, 0.0, 1e-308, 1e-9, 58.0, 116.0, 1e308};
+    std::int64_t now = 1'000'000'000LL;
+    for (int i = 0; i < 1500; ++i) {
+        const double fps = (i % 5 == 0) ? weird_vals[rng() % weird_vals.size()]
+                                        : (30.0 + static_cast<double>(rng() % 210));
+        const double mult = (i % 7 == 0) ? weird_vals[rng() % weird_vals.size()]
+                                         : (1.0 + static_cast<double>(rng() % 3));
+        const std::int64_t t = (i % 29 == 0) ? (std::numeric_limits<std::int64_t>::max() - 100)
+                             : (i % 31 == 0) ? (now - 5'000'000LL) : now;
+        const std::int64_t dl = pacer.compute_wait_deadline_ns(t, fps, mult);
+        PROP_CHECK(dl >= 0);
+        if (dl > 0) PROP_CHECK(dl > t);
+        const double mfps = pacer.record_present_and_get_ema_fps(t, mult);
+        PROP_CHECK(std::isfinite(mfps) && mfps >= 0.0);
+        now += static_cast<std::int64_t>(5'000'000 + (rng() % 30'000'000));
+    }
+    // Catch-up spacing invariant: slightly late frame (<25% period) leaves >= 75% period to next slot
+    pacer.reset();
+    constexpr std::int64_t period = 10'000'000LL; // 100 Hz
+    PROP_CHECK(pacer.compute_wait_deadline_ns(1'000'000'000LL, 100.0, 1.0) == 0);
+    // Arrive 2ms late (20% of period)
+    PROP_CHECK(pacer.compute_wait_deadline_ns(1'012'000'000LL, 100.0, 1.0) == 0);
+    // Next frame right away must wait until 1'020'000'000 (>= 0.75 * period from 1'012'000'000)
+    const auto next_dl = pacer.compute_wait_deadline_ns(1'012'000'000LL, 100.0, 1.0);
+    PROP_CHECK(next_dl - 1'012'000'000LL >= (period * 3) / 4);
+}
+
+// Model Checker 4 (Invariant I7): Exhaustive bounded BFS over DXVK SwapchainAbLedger
+void model_check_swapchain_ab_ledger() {
+    using namespace framegen::adapters::dxvk;
+    for (std::uint32_t max_if : {1u, 2u}) {
+        struct StateKey {
+            std::size_t active_jobs;
+            std::uint64_t src_pins, out_pins, uncomp_metal;
+            bool has_seed;
+            auto operator<=>(const StateKey&) const = default;
+        };
+        std::set<StateKey> visited;
+        std::queue<std::vector<int>> q;
+        q.push({});
+        std::size_t explored = 0;
+        // Ops: 0=present_new_fresh_out, 1=present_same_src, 2=present_aliased_out,
+        //      3=metal_complete_oldest, 4=vulkan_consume_oldest, 5=stale_gen_op, 6=reset
+        while (!q.empty() && explored < 600) {
+            const auto path = q.front();
+            q.pop();
+            ++explored;
+
+            SwapchainAbLedger ledger({max_if, true});
+            std::vector<AbJobTicket> active_tickets;
+            std::uint64_t next_fid = 1;
+            std::uint64_t last_src_alloc = 10;
+            std::uint64_t next_out_alloc = 100;
+
+            bool has_seed = false;
+            for (int op : path) {
+                AbJobTicket tk{};
+                if (op == 0) {
+                    last_src_alloc = (last_src_alloc == 10) ? 20 : 10;
+                    const auto r = ledger.on_present({next_fid, last_src_alloc, next_fid, 1, static_cast<std::int64_t>(next_fid) * 1000}, next_out_alloc++, tk);
+                    ++next_fid;
+                    if (r == SubmitOutcome::seeded_first) has_seed = true;
+                    if (r == SubmitOutcome::job_created) active_tickets.push_back(tk);
+                } else if (op == 1) {
+                    const auto r = ledger.on_present({next_fid, last_src_alloc, next_fid, 1, static_cast<std::int64_t>(next_fid) * 1000}, next_out_alloc++, tk);
+                    ++next_fid;
+                    if (r == SubmitOutcome::seeded_first) has_seed = true;
+                    if (r == SubmitOutcome::job_created) active_tickets.push_back(tk);
+                } else if (op == 2 && !active_tickets.empty()) {
+                    // Attempt to alias an active output allocation ID — must be rejected!
+                    last_src_alloc = (last_src_alloc == 10) ? 20 : 10;
+                    const auto aliased = active_tickets.front().output_allocation_id;
+                    const auto r = ledger.on_present({next_fid, last_src_alloc, next_fid, 1, static_cast<std::int64_t>(next_fid) * 1000}, aliased, tk);
+                    ++next_fid;
+                    PROP_CHECK(r != SubmitOutcome::job_created);
+                } else if (op == 3 && !active_tickets.empty()) {
+                    (void)ledger.mark_metal_complete(active_tickets.front().job_id, active_tickets.front().generation);
+                } else if (op == 4 && !active_tickets.empty()) {
+                    if (ledger.mark_vulkan_consumed(active_tickets.front().job_id, active_tickets.front().generation)) {
+                        active_tickets.erase(active_tickets.begin());
+                    }
+                } else if (op == 5 && !active_tickets.empty()) {
+                    const auto& front = active_tickets.front();
+                    PROP_CHECK(!ledger.mark_metal_complete(front.job_id, front.generation + 1));
+                    PROP_CHECK(!ledger.mark_vulkan_consumed(front.job_id, front.generation + 1));
+                } else if (op == 6) {
+                    const auto prev_gen = ledger.current_generation();
+                    const auto new_gen = ledger.trigger_reset();
+                    PROP_CHECK(new_gen == prev_gen + 1);
+                    has_seed = false;
+                    // Stale-gen vulkan consume must be rejected; retire_abandoned_output drains cleanly.
+                    for (const auto& t : active_tickets) {
+                        PROP_CHECK(!ledger.mark_vulkan_consumed(t.job_id, t.generation));
+                        PROP_CHECK(ledger.retire_abandoned_output(t.job_id));
+                    }
+                    active_tickets.clear();
+                    PROP_CHECK(ledger.is_drained());
+                }
+
+                const auto st = ledger.stats();
+                PROP_CHECK(st.active_jobs <= max_if);
+                PROP_CHECK(st.active_output_pins == st.active_jobs);
+                PROP_CHECK(st.active_source_pins <= 2 * st.active_jobs);
+                PROP_CHECK(st.active_source_pins % 2 == 0);
+                PROP_CHECK(st.total_jobs_created == st.total_jobs_retired + st.active_jobs);
+                // Distinct active output allocation IDs
+                std::set<std::uint64_t> seen_out;
+                for (const auto& t : active_tickets) PROP_CHECK(seen_out.insert(t.output_allocation_id).second);
+            }
+
+            if (path.size() < 5) {
+                const auto st = ledger.stats();
+                StateKey sk{st.active_jobs, st.active_source_pins, st.active_output_pins,
+                            st.active_source_pins / 2, has_seed};
+                if (visited.insert(sk).second || path.size() < 3) {
+                    for (int op = 0; op <= 6; ++op) {
+                        auto next = path;
+                        next.push_back(op);
+                        q.push(std::move(next));
+                    }
+                }
+            }
+        }
+        PROP_CHECK(explored >= 150);
+    }
+}
+
+// Prop 10 (audit): PresentationScheduler exact int64 interpolation above 2^53 (arm64 long double bug)
+void prop_presentation_scheduler_full_int64_interpolation() {
+    std::mt19937_64 rng(0x53B17ULL);
+    const std::array<std::int64_t, 5> bases{
+        (1LL << 54) + 13, (1LL << 60) + 777, std::numeric_limits<std::int64_t>::max() - 100'000'000LL,
+        std::numeric_limits<std::int64_t>::min() + 1000, -1'000'000'000LL};
+    for (std::int64_t base : bases) {
+        for (int trial = 0; trial < 40; ++trial) {
+            const float frac = std::uniform_real_distribution<float>(0.01F, 0.99F)(rng);
+            PresentationScheduler sched({.interpolation_fraction = frac});
+            const std::int64_t span = 1 + static_cast<std::int64_t>(rng() % 10'000);
+            const std::int64_t t0 = base;
+            const std::int64_t t1 = base + span;
+            PROP_CHECK(sched.submit_source_frame({1, 1, t0}, t0).has_value());
+            auto req = sched.submit_source_frame({2, 1, t1}, t0);
+            PROP_CHECK(req.has_value() && req->has_value());
+            const std::int64_t mid = (*req)->interpolation_timestamp_ns;
+            PROP_CHECK(mid >= t0 && mid <= t1);
+        }
+    }
+}
+
+// Prop 11 (7fdb1fe + audit): C API extended struct idempotency, export failure after presentation,
+// odd-interval midpoint tolerance, and moved-from FrameGenerator safety.
+void prop_c_api_extended_struct_and_export_and_move_safety() {
+    auto ctrl = ensure_prop_provider();
+    auto* ctx = make_prop_context(2);
+    // Re-configure with HUD + temporal quality + WITHOUT arbitrary interpolation time
+    {
+        framegen_context_config_t cfg{};
+        init_abi(cfg);
+        cfg.required_capabilities = FRAMEGEN_CAP_COLOR_ONLY;
+        cfg.preferred_capabilities = FRAMEGEN_CAP_AUTOMATIC_HUD_PROTECTION | FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER;
+        cfg.max_in_flight_requests = 2;
+        cfg.history_capacity = 4;
+        framegen_capability_result_t cap{};
+        init_abi(cap);
+        PROP_CHECK(framegen_context_configure(ctx, &cfg, &cap) == FRAMEGEN_STATUS_OK);
+    }
+    // Extended struct_size with identical semantic fields must NOT reset history_generation!
+    struct ExtendedHud { framegen_hud_options_t base; std::uint64_t extra; };
+    struct ExtendedTq  { framegen_temporal_quality_options_t base; std::uint64_t extra; };
+    ExtendedHud eh{};
+    init_abi(eh.base);
+    eh.base.struct_size = sizeof(ExtendedHud);
+    eh.base.mode = FRAMEGEN_HUD_MODE_AUTOMATIC_PROTECTION;
+    eh.base.ui_temporal_source = FRAMEGEN_UI_SOURCE_NEAREST_PRESENTATION;
+    eh.base.debug_visualization = FRAMEGEN_HUD_DEBUG_DISABLED;
+    PROP_CHECK(framegen_context_set_hud_options(ctx, &eh.base) == FRAMEGEN_STATUS_OK);
+    framegen_context_info_t info0{}, info1{};
+    init_abi(info0); init_abi(info1);
+    PROP_CHECK(framegen_context_get_info(ctx, &info0) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_context_set_hud_options(ctx, &eh.base) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_context_get_info(ctx, &info1) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(info0.history_generation == info1.history_generation);
+
+    ExtendedTq et{};
+    init_abi(et.base);
+    et.base.struct_size = sizeof(ExtendedTq);
+    et.base.policy = FRAMEGEN_TEMPORAL_QUALITY_CONTINUOUS_SOURCE_BLEND;
+    et.base.debug_visualization = FRAMEGEN_TEMPORAL_QUALITY_DEBUG_DISABLED;
+    PROP_CHECK(framegen_context_set_temporal_quality_options(ctx, &et.base) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_context_get_info(ctx, &info0) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_context_set_temporal_quality_options(ctx, &et.base) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_context_get_info(ctx, &info1) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(info0.history_generation == info1.history_generation);
+
+    // Odd-interval midpoint (7fdb1fe): 16'666'667 ns span -> +8'333'333 and +8'333'334 accepted, +8'333'335 rejected
+    const auto f0 = make_source_frame(1, 1'000'000'000LL);
+    const auto f1 = make_source_frame(2, 1'016'666'667LL);
+    framegen_frame_receipt_t r{};
+    init_abi(r);
+    PROP_CHECK(framegen_submit_source_frame(ctx, &f0, &r) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(framegen_submit_source_frame(ctx, &f1, &r) == FRAMEGEN_STATUS_OK);
+    framegen_interpolation_request_t req{};
+    init_abi(req);
+    req.history_generation = r.history_generation;
+    req.previous_source_frame_id = 1; req.current_source_frame_id = 2; req.clock_domain = 1;
+    req.desired_presentation_timestamp_ns = 1'025'000'000LL;
+    req.presentation_deadline_ns = 1'040'000'000LL;
+    framegen_ticket_t* tk = nullptr;
+    req.interpolation_timestamp_ns = 1'008'333'335LL; // off by 2 ns from midpoint -> must reject
+    PROP_CHECK(framegen_request_interpolation(ctx, &req, &tk) == FRAMEGEN_STATUS_CAPABILITY_UNAVAILABLE && !tk);
+    req.interpolation_timestamp_ns = 1'008'333'333LL; // floor midpoint of odd span -> must accept!
+    PROP_CHECK(framegen_request_interpolation(ctx, &req, &tk) == FRAMEGEN_STATUS_OK && tk);
+
+    // Export failure AFTER presentation_notified must never report READY with null handles!
+    framegen_ticket_result_t res{};
+    init_abi(res);
+    PROP_CHECK(framegen_ticket_poll(tk, 1'020'000'000LL, &res) == FRAMEGEN_STATUS_OK && res.status == FRAMEGEN_TICKET_READY);
+    framegen_presentation_event_t ev{};
+    init_abi(ev); init_abi(ev.consumer_completion);
+    ev.disposition = FRAMEGEN_PRESENTED_GENERATED_FRAME;
+    ev.ticket_id = res.ticket_id; ev.source_frame_id = 2; ev.clock_domain = 1;
+    ev.presentation_timestamp_ns = 1'025'000'000LL;
+    ev.consumer_completion.sync_type = FRAMEGEN_SYNC_NONE_READY;
+    PROP_CHECK(framegen_notify_presentation(ctx, &ev) == FRAMEGEN_STATUS_OK);
+    ctrl->bad_export_image = true;
+    PROP_CHECK(framegen_ticket_poll(tk, 1'025'000'000LL, &res) == FRAMEGEN_STATUS_OK);
+    PROP_CHECK(res.status == FRAMEGEN_TICKET_FAILED && res.error_status != FRAMEGEN_STATUS_OK);
+    PROP_CHECK(res.generated_frame.image.resource.native_handle == nullptr);
+    framegen_ticket_release(tk);
+    framegen_context_destroy(ctx);
+
+    // Moved-from FrameGenerator must fail cleanly instead of null-deref crashing
+    auto be = std::make_shared<PropBackend>(kPropBackend, ctrl);
+    auto g1 = FrameGenerator::create(be);
+    PROP_CHECK(g1.has_value());
+    FrameGenerator g2 = std::move(*g1);
+    PROP_CHECK(g1->backend_id().empty() && g1->device_id() == 0);
+    auto sub_res = g1->submit(FrameSubmission{});
+    PROP_CHECK(!sub_res.has_value() && sub_res.error().code == ErrorCode::invalid_argument);
+    PROP_CHECK(g2.device_id() == kPropDevId);
+}
+
 } // namespace
 
 int main() {
@@ -995,6 +1316,16 @@ int main() {
         std::cout << "[pass] model_check_temporal_controller_exhaustive\n";
         model_check_c_api_ticket_lifecycle();
         std::cout << "[pass] model_check_c_api_ticket_lifecycle\n";
+        prop_low_latency_invariants();
+        std::cout << "[pass] prop_low_latency_invariants\n";
+        prop_vrr_pacer_invariants();
+        std::cout << "[pass] prop_vrr_pacer_invariants\n";
+        model_check_swapchain_ab_ledger();
+        std::cout << "[pass] model_check_swapchain_ab_ledger\n";
+        prop_presentation_scheduler_full_int64_interpolation();
+        std::cout << "[pass] prop_presentation_scheduler_full_int64_interpolation\n";
+        prop_c_api_extended_struct_and_export_and_move_safety();
+        std::cout << "[pass] prop_c_api_extended_struct_and_export_and_move_safety\n";
 
         // Regression: unrepresentable latency overflow is not recorded as 0.
         {
@@ -1078,6 +1409,73 @@ int main() {
             PROP_CHECK(res.status == FRAMEGEN_TICKET_READY);
             framegen_ticket_release(tk);
             framegen_context_destroy(ctx);
+        }
+        // Regression: consecutive display opportunities within +-tolerance after generated_frame
+        // must NOT jump backwards to real_frame_fallback or clobber traces_.
+        {
+            PresentationScheduler sched(SchedulerConfig{});
+            PROP_CHECK(sched.submit_source_frame({1, 1, 0}, 0).has_value());
+            auto req = sched.submit_source_frame({2, 1, 33'333'334}, 33'333'334);
+            PROP_CHECK(req.has_value() && req->has_value());
+            PROP_CHECK(sched.note_interpolation_submitted((*req)->request_id, 34'000'000).has_value());
+            auto ready = sched.note_generated_ready((*req)->request_id, 35'000'000);
+            PROP_CHECK(ready.has_value() && *ready);
+            // First opportunity establishes initial timing_generation=1 and lands at -tolerance: must present generated_frame!
+            const auto d1 = sched.on_display_opportunity({1, 36'000'000, 40'000'000, 41'666'668, 16'666'666});
+            PROP_CHECK(d1.disposition == PresentationDisposition::generated_frame);
+            // Next 60 Hz vsync lands at +tolerance: must NOT emit real_frame_fallback or clobber d1's trace!
+            const auto d2 = sched.on_display_opportunity({1, 52'000'000, 56'000'000, 58'333'334, 16'666'666});
+            PROP_CHECK(d2.disposition == PresentationDisposition::real_frame);
+            PROP_CHECK(d2.generation_request_id == 0);
+            const auto d3 = sched.on_display_opportunity({1, 60'000'000, 64'000'000, 66'666'668, 16'666'666});
+            PROP_CHECK(d3.disposition == PresentationDisposition::real_frame && d3.source_frame_id == 2);
+            PROP_CHECK(sched.diagnostics().real_frame_fallbacks == 0);
+            PROP_CHECK(sched.diagnostics().deadline_misses == 0);
+            // Trace for d1 must remain intact.
+            sched.note_actual_presentation(d1, 41'666'668);
+            const auto diag = sched.diagnostics();
+            PROP_CHECK(diag.generated_frames_presented == 1);
+            PROP_CHECK(diag.recent_frames.size() >= 1 && diag.recent_frames[0].decision_id == d1.decision_id &&
+                       diag.recent_frames[0].disposition == PresentationDisposition::generated_frame);
+        }
+        // Regression: SwapchainAbLedger cross-role aliasing & stale-gen vs double-release classification.
+        {
+            using namespace framegen::adapters::dxvk;
+            SwapchainAbLedger ledger({2, true});
+            AbJobTicket tk1{}, tk2{};
+            PROP_CHECK(ledger.on_present({1, 10, 1, 1, 1000}, 100, tk1) == SubmitOutcome::seeded_first);
+            PROP_CHECK(ledger.on_present({2, 20, 2, 1, 2000}, 100, tk1) == SubmitOutcome::job_created);
+            // Output aliasing active Metal source (10) must be rejected while !metal_completed
+            PROP_CHECK(ledger.on_present({3, 30, 3, 1, 3000}, 10, tk2) == SubmitOutcome::rejected_output_alias);
+            // New source aliasing active output (100) must be rejected while job 1 active
+            PROP_CHECK(ledger.on_present({3, 100, 3, 1, 3000}, 101, tk2) == SubmitOutcome::rejected_output_alias);
+            // Complete Metal on job 1, then call mark_metal_complete with WRONG generation -> stale_generation, not double_release
+            PROP_CHECK(ledger.mark_metal_complete(tk1.job_id, tk1.generation));
+            const auto before_st = ledger.stats();
+            PROP_CHECK(!ledger.mark_metal_complete(tk1.job_id, tk1.generation + 1));
+            const auto after_st = ledger.stats();
+            PROP_CHECK(after_st.rejected_stale_generation == before_st.rejected_stale_generation + 1);
+            PROP_CHECK(after_st.double_release_attempts == before_st.double_release_attempts);
+            // After Metal complete, source 10 is no longer pinned by Metal -> reusing 10 as output is now valid
+            PROP_CHECK(ledger.on_present({3, 30, 3, 1, 3000}, 10, tk2) == SubmitOutcome::job_created);
+        }
+        // Regression: LowLatencyController non-mutating lookup on note_gpu_completed & no-op markers.
+        {
+            using namespace framegen::pacing;
+            LowLatencyController ll({.mode = LowLatencyMode::on});
+            ll.note_marker(1, LatencyMarkerKind::simulation_start, 1'000'000'000LL);
+            ll.note_frame_submitted(1, 1'002'000'000LL);
+            // No-op marker for frame_id=17 (same ring bucket 17 % 16 == 1) must NOT evict frame 1!
+            ll.note_marker(17, LatencyMarkerKind::simulation_end, 1'003'000'000LL);
+            ll.note_gpu_completed(17, 1'003'000'000LL, 1'009'000'000LL, 0);
+            ll.note_frame_presented(1, 1'014'000'000LL);
+            PROP_CHECK(ll.telemetry().sim_to_present_p50_ns == 14'000'000LL);
+        }
+        // Regression: VrrFramePacer never returns negative deadlines on negative now_ns.
+        {
+            framegen::pacing::VrrFramePacer vp;
+            PROP_CHECK(vp.compute_wait_deadline_ns(-20'000'000LL, 60.0) == 0);
+            PROP_CHECK(vp.compute_wait_deadline_ns(-15'000'000LL, 60.0) == 0);
         }
         std::cout << "[pass] audit_regressions\n";
         return 0;

@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 namespace framegen::metal::detail {
 
@@ -51,26 +52,21 @@ private:
 
 struct AutomaticHudState final {
     std::array<std::shared_ptr<MetalTextureResource>, 3> mask_history;
-    std::uint32_t width{};
-    std::uint32_t height{};
+    std::uint32_t width{}, height{}, history_index{};
     TextureDescriptor pair_descriptor{};
-    FrameColorMetadata pair_prev_color{};
-    FrameColorMetadata pair_curr_color{};
-    std::uint32_t history_index{};
-    bool history_valid{};
-    bool pair_has_prior_history{};
-    std::uint64_t pair_clock_domain{};
-    std::uint64_t pair_prev_seq{};
-    std::uint64_t pair_curr_seq{};
-    std::int64_t pair_prev_ts_ns{unknown_timestamp_ns};
-    std::int64_t pair_curr_ts_ns{unknown_timestamp_ns};
-    float pair_engagement_alpha{1.0F};
-    float pair_release_alpha{1.0F};
+    FrameColorMetadata pair_prev_color{}, pair_curr_color{};
+    bool history_valid{}, pair_has_prior_history{};
+    std::uint64_t pair_clock_domain{}, pair_prev_seq{}, pair_curr_seq{};
+    std::int64_t pair_prev_ts_ns{unknown_timestamp_ns}, pair_curr_ts_ns{unknown_timestamp_ns};
+    float pair_engagement_alpha{1.0F}, pair_release_alpha{1.0F};
 };
+
+struct Metal4CompletionState;
 
 struct OutputPoolSlot final {
     __strong id<MTLTexture> texture;
     std::weak_ptr<MetalTextureResource> in_use;
+    __strong id<MTLSharedEvent> signaled_event;
     std::uint64_t signaled_value{0};
 };
 
@@ -79,12 +75,10 @@ struct OutputTexturePool final {
     __strong id<MTLHeap> heap;
     __strong id<MTLResidencySet> residency_set API_AVAILABLE(macos(26.0));
     std::array<OutputPoolSlot, kCapacity> slots{};
-    std::uint32_t width{0};
-    std::uint32_t height{0};
+    std::uint32_t width{0}, height{0};
     MTLPixelFormat format{MTLPixelFormatInvalid};
     std::size_t cursor{0};
-    std::uint64_t allocations{0};
-    std::uint64_t reuses{0};
+    std::uint64_t allocations{0}, reuses{0};
 };
 
 class MetalBackendStreamState final : public BackendStreamState {
@@ -99,30 +93,27 @@ public:
     std::array<std::shared_ptr<MetalTextureResource>, 2> temporal_history;
     TextureDescriptor temporal_history_descriptor{};
     FrameColorMetadata temporal_history_color_metadata{};
-    std::uint32_t temporal_history_width{};
-    std::uint32_t temporal_history_height{};
-    std::uint32_t temporal_history_index{};
-    __strong id<MTLBuffer> temporal_history_valid_buffer;
-    __strong id<MTLBuffer> temporal_cut_tile_buffer;
-    __strong id<MTLBuffer> temporal_cut_summary_buffer;
-    __strong id<MTLBuffer> dummy_cut_buffer;
-    std::uint32_t temporal_cut_group_count_x{};
-    std::uint32_t temporal_cut_group_count_y{};
+    std::uint32_t temporal_history_width{}, temporal_history_height{}, temporal_history_index{};
+    __strong id<MTLBuffer> temporal_history_valid_buffer, temporal_cut_tile_buffer;
+    __strong id<MTLBuffer> temporal_cut_summary_buffer, dummy_cut_buffer;
+    std::uint32_t temporal_cut_group_count_x{}, temporal_cut_group_count_y{};
     bool temporal_history_initialized{};
     std::atomic<std::uint64_t> temporal_async_reset_epoch{0};
     std::uint64_t temporal_handled_reset_epoch{0};
 
-    __strong id<MTLTexture> pooled_rife_scene;
-    __strong id<MTLTexture> pooled_temporal_scene;
-    std::uint32_t pooled_scene_width{};
-    std::uint32_t pooled_scene_height{};
+    __strong id<MTLTexture> pooled_rife_scene, pooled_temporal_scene;
+    std::uint32_t pooled_scene_width{}, pooled_scene_height{};
 
     OutputTexturePool output_pool;
-
     std::unique_ptr<FfxOpticalFlowPipeline> ffx_of_pipeline;
     FrameTiming ffx_last_timing{};
     TextureDescriptor ffx_last_descriptor{};
     FrameColorMetadata ffx_last_color{};
+
+    // Cross-queue ordering between Metal 4 (`mtl4_queue_`) and Metal 3 (`queue_`).
+    __strong id<MTLSharedEvent> last_event;
+    std::uint64_t last_event_value{0};
+    bool last_queue_was_mtl4{false};
 
     // Metal 4 fused postprocess scratch (stream-local).
     __strong id<MTL4ArgumentTable> mtl4_post_args API_AVAILABLE(macos(26.0));
@@ -134,16 +125,9 @@ public:
 class MetalBackend final : public FrameGenerationBackend {
 public:
     MetalBackend(id<MTLDevice> device, id<MTLCommandQueue> queue,
-                 id<MTLComputePipelineState> explicit_ui_pipeline,
-                 id<MTLComputePipelineState> automatic_hud_pipeline,
-                 id<MTLComputePipelineState> temporal_cut_tiles_pipeline,
-                 id<MTLComputePipelineState> temporal_cut_reduce_pipeline,
-                 id<MTLComputePipelineState> temporal_quality_pipeline,
-                 id<MTLComputePipelineState> temporal_history_commit_pipeline,
-                 id<MTLComputePipelineState> fused_postprocess_pipeline,
+                 std::array<id<MTLComputePipelineState>, 7> post_psos,
                  id<MTLSharedEvent> completion_event,
-                 std::shared_ptr<MetalRifeModel> rife_model,
-                 RifeMode rife_mode,
+                 std::shared_ptr<MetalRifeModel> rife_model, RifeMode rife_mode,
                  std::shared_ptr<const FfxKernels> ffx_kernels,
                  std::uint64_t device_id, FfxOptions options = {});
 
@@ -159,21 +143,20 @@ private:
     struct Mtl4Slot {
         __strong id<MTL4CommandAllocator> allocator API_AVAILABLE(macos(26.0));
         __strong id<MTL4CommandBuffer> command_buffer API_AVAILABLE(macos(26.0));
+        __strong id<MTLResidencySet> io_residency_set API_AVAILABLE(macos(26.0));
+        std::vector<__strong id<MTLAllocation>> cached_allocs;
+        std::shared_ptr<Metal4CompletionState> last_completion;
         std::uint64_t signaled_value{0};
     };
 
     __strong id<MTLDevice> device_;
     __strong id<MTLCommandQueue> queue_;
     __strong id<MTL4CommandQueue> mtl4_queue_ API_AVAILABLE(macos(26.0));
+    __strong id<MTLSharedEvent> mtl4_completion_event_;
     std::array<Mtl4Slot, kMtl4AllocatorSlots> mtl4_slots_{};
     std::size_t mtl4_slot_cursor_{0};
-    __strong id<MTLComputePipelineState> explicit_ui_pipeline_;
-    __strong id<MTLComputePipelineState> automatic_hud_pipeline_;
-    __strong id<MTLComputePipelineState> temporal_cut_tiles_pipeline_;
-    __strong id<MTLComputePipelineState> temporal_cut_reduce_pipeline_;
-    __strong id<MTLComputePipelineState> temporal_quality_pipeline_;
-    __strong id<MTLComputePipelineState> temporal_history_commit_pipeline_;
-    __strong id<MTLComputePipelineState> fused_postprocess_pipeline_;
+    // 0:explicit_ui 1:auto_hud 2:cut_tiles 3:cut_reduce 4:temporal 5:history_commit 6:fused_post
+    std::array<__strong id<MTLComputePipelineState>, 7> psos_{};
     __strong id<MTLSharedEvent> completion_event_;
     std::shared_ptr<MetalRifeModel> rife_model_;
     RifeMode rife_mode_;
@@ -182,6 +165,7 @@ private:
     std::uint64_t device_id_;
     std::shared_ptr<const std::uint8_t> backend_identity_;
     std::uint64_t next_event_value_{1};
+    std::uint64_t next_mtl4_event_value_{1};
     std::mutex submission_mutex_;
 };
 

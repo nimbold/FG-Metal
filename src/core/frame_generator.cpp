@@ -70,6 +70,9 @@ FrameGenerator& FrameGenerator::operator=(const FrameGenerator& other) {
 }
 
 Result<GeneratedFrame> FrameGenerator::submit(const FrameSubmission& submission) {
+    if (!backend_) {
+        return std::unexpected(error(ErrorCode::invalid_argument, "frame generator has no active backend"));
+    }
     const auto& previous = submission.previous.texture;
     const auto& current = submission.current.texture;
     if (!previous || !current) {
@@ -179,7 +182,7 @@ Result<GeneratedFrame> FrameGenerator::submit(const FrameSubmission& submission)
     return std::move(frame);
 }
 
-std::string_view FrameGenerator::backend_id() const noexcept { return backend_->backend_id(); }
-std::uint64_t FrameGenerator::device_id() const noexcept { return backend_->device_id(); }
+std::string_view FrameGenerator::backend_id() const noexcept { return backend_ ? backend_->backend_id() : std::string_view{}; }
+std::uint64_t FrameGenerator::device_id() const noexcept { return backend_ ? backend_->device_id() : 0; }
 
 } // namespace framegen

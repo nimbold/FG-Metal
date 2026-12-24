@@ -160,6 +160,7 @@ public:
     [[nodiscard]] id<MTLTexture> coarse_motion_texture() const noexcept;
     [[nodiscard]] id<MTLTexture> fullres_motion_texture() const noexcept;
     [[nodiscard]] id<MTLResidencySet> residency_set() const noexcept API_AVAILABLE(macos(26.0));
+    [[nodiscard]] id<MTL4FXFrameInterpolator> active_mfx4_interpolator(bool game_motion) const noexcept API_AVAILABLE(macos(26.0));
     [[nodiscard]] std::uint64_t pyramid_cache_hits() const noexcept;
 
 private:

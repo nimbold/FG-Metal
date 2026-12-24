@@ -40,10 +40,10 @@ enum FgMetalReflexSleepMode {
 };
 
 typedef struct FgMetalReflexMarkerEntry {
-    uint64_t frame_id;
-    int64_t  timestamp_ns;
-    uint32_t kind;
-    uint32_t reserved;
+    FGMETAL_ATOMIC(uint64_t) frame_id;
+    FGMETAL_ATOMIC(int64_t)  timestamp_ns;
+    FGMETAL_ATOMIC(uint32_t) kind;
+    FGMETAL_ATOMIC(uint32_t) reserved;
 } FgMetalReflexMarkerEntry;
 
 typedef struct FgMetalReflexShm {

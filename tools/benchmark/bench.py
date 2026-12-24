@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import itertools
 import json
 import math
+import operator
 import os
 import platform
 import re
@@ -517,22 +519,48 @@ def distribution(values: list[float]) -> dict[str, Any]:
     }
 
 
+_LUMA_R = tuple(0.2126 * v for v in range(256))
+_LUMA_G = tuple(0.7152 * v for v in range(256))
+_LUMA_B = tuple(0.0722 * v for v in range(256))
+_SRGB_LIN = tuple(
+    (v / 255.0) / 12.92 if (v / 255.0) <= 0.04045 else (((v / 255.0) + 0.055) / 1.055) ** 2.4
+    for v in range(256)
+)
+_LAB_DELTA = 6.0 / 29.0
+_LAB_DELTA3 = _LAB_DELTA ** 3
+_LAB_LIN_SCALE = 1.0 / (3.0 * _LAB_DELTA * _LAB_DELTA)
+_LAB_LIN_OFF = 4.0 / 29.0
+_INV_095047 = 1.0 / 0.95047
+_INV_108883 = 1.0 / 1.08883
+_ABS_ERR_SCALE = 1.0 / (3.0 * 255.0)
+
+
 def _luminance(rgb: bytes, pixel: int) -> float:
     offset = pixel * 3
-    return 0.2126 * rgb[offset] + 0.7152 * rgb[offset + 1] + 0.0722 * rgb[offset + 2]
+    return _LUMA_R[rgb[offset]] + _LUMA_G[rgb[offset + 1]] + _LUMA_B[rgb[offset + 2]]
+
+
+def _luminance_map(rgb: bytes) -> list[float]:
+    add = operator.add
+    return list(map(
+        add,
+        map(add, map(_LUMA_R.__getitem__, rgb[0::3]), map(_LUMA_G.__getitem__, rgb[1::3])),
+        map(_LUMA_B.__getitem__, rgb[2::3]),
+    ))
 
 
 def _integral(values: list[float], width: int, height: int) -> list[float]:
     stride = width + 1
-    result = [0.0] * (stride * (height + 1))
-    for y in range(height):
-        row_sum = 0.0
-        src = y * width
-        dst = (y + 1) * stride
-        above = y * stride
-        for x in range(width):
-            row_sum += values[src + x]
-            result[dst + x + 1] = result[above + x + 1] + row_sum
+    if width <= 0 or height <= 0:
+        return [0.0] * (stride * (height + 1))
+    result = [0.0] * stride
+    prev = result
+    acc = itertools.accumulate
+    add = operator.add
+    for src in range(0, width * height, width):
+        row = [0.0, *map(add, prev[1:], acc(values[src:src + width]))]
+        result.extend(row)
+        prev = row
     return result
 
 
@@ -544,111 +572,160 @@ def _rect_sum(integral: list[float], width: int, x0: int, y0: int, x1: int, y1: 
 
 def _ssim_map_mean(reference_luma: list[float], candidate_luma: list[float],
                    mask: list[float], width: int, height: int) -> float:
-    count = width * height
-    weighted = [[0.0] * count for _ in range(5)]
-    for i, weight in enumerate(mask):
-        if weight <= 0:
-            continue
-        x, y = reference_luma[i], candidate_luma[i]
-        weighted[0][i] = weight
-        weighted[1][i] = weight * x
-        weighted[2][i] = weight * y
-        weighted[3][i] = weight * x * x
-        weighted[4][i] = weight * y * y
-    # Cross products use a sixth integral image.
-    cross = [mask[i] * reference_luma[i] * candidate_luma[i] for i in range(count)]
-    integrals = [_integral(item, width, height) for item in weighted]
-    cross_integral = _integral(cross, width, height)
+    mul = operator.mul
+    w1 = list(map(mul, mask, reference_luma))
+    w2 = list(map(mul, mask, candidate_luma))
+    i0 = _integral(mask, width, height)
+    i1 = _integral(w1, width, height)
+    i2 = _integral(w2, width, height)
+    i3 = _integral(list(map(mul, w1, reference_luma)), width, height)
+    i4 = _integral(list(map(mul, w2, candidate_luma)), width, height)
+    ic = _integral(list(map(mul, w1, candidate_luma)), width, height)
+
+    stride = width + 1
     c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
-    scores, score_weights = [], []
-    for index, center_weight in enumerate(mask):
-        if center_weight <= 0:
-            continue
-        x, y = index % width, index // width
-        x0, x1 = max(0, x - SSIM_RADIUS), min(width, x + SSIM_RADIUS + 1)
-        y0, y1 = max(0, y - SSIM_RADIUS), min(height, y + SSIM_RADIUS + 1)
-        n = _rect_sum(integrals[0], width, x0, y0, x1, y1)
-        if n <= 0:
-            continue
-        mx = _rect_sum(integrals[1], width, x0, y0, x1, y1) / n
-        my = _rect_sum(integrals[2], width, x0, y0, x1, y1) / n
-        vx = max(0.0, _rect_sum(integrals[3], width, x0, y0, x1, y1) / n - mx * mx)
-        vy = max(0.0, _rect_sum(integrals[4], width, x0, y0, x1, y1) / n - my * my)
-        cov = _rect_sum(cross_integral, width, x0, y0, x1, y1) / n - mx * my
-        denominator = (mx * mx + my * my + c1) * (vx + vy + c2)
-        score = ((2 * mx * my + c1) * (2 * cov + c2) / denominator
-                 if denominator else 1.0)
-        scores.append(max(-1.0, min(1.0, score)))
-        score_weights.append(center_weight)
-    if not scores:
+    x0s = [max(0, x - SSIM_RADIUS) for x in range(width)]
+    x1s = [min(width, x + SSIM_RADIUS + 1) for x in range(width)]
+    score_sum = 0.0
+    weight_sum = 0.0
+    for y in range(height):
+        r0 = max(0, y - SSIM_RADIUS) * stride
+        r1 = min(height, y + SSIM_RADIUS + 1) * stride
+        row_off = y * width
+        for x in range(width):
+            center_weight = mask[row_off + x]
+            if center_weight <= 0.0:
+                continue
+            x0, x1 = x0s[x], x1s[x]
+            p00, p01, p10, p11 = r0 + x0, r0 + x1, r1 + x0, r1 + x1
+            n = i0[p11] - i0[p01] - i0[p10] + i0[p00]
+            if n <= 0.0:
+                continue
+            inv_n = 1.0 / n
+            mx = (i1[p11] - i1[p01] - i1[p10] + i1[p00]) * inv_n
+            my = (i2[p11] - i2[p01] - i2[p10] + i2[p00]) * inv_n
+            vx = (i3[p11] - i3[p01] - i3[p10] + i3[p00]) * inv_n - mx * mx
+            if vx < 0.0:
+                vx = 0.0
+            vy = (i4[p11] - i4[p01] - i4[p10] + i4[p00]) * inv_n - my * my
+            if vy < 0.0:
+                vy = 0.0
+            cov = (ic[p11] - ic[p01] - ic[p10] + ic[p00]) * inv_n - mx * my
+            denominator = (mx * mx + my * my + c1) * (vx + vy + c2)
+            score = ((2.0 * mx * my + c1) * (2.0 * cov + c2) / denominator
+                     if denominator else 1.0)
+            if score < -1.0:
+                score = -1.0
+            elif score > 1.0:
+                score = 1.0
+            score_sum += score * center_weight
+            weight_sum += center_weight
+    if weight_sum <= 0.0:
         raise ValueError("SSIM region mask has no active centers")
-    return sum(a * b for a, b in zip(scores, score_weights)) / sum(score_weights)
+    return score_sum / weight_sum
 
 
 def _downsample(values: list[float], width: int, height: int) -> tuple[list[float], int, int]:
     nw, nh = max(1, (width + 1) // 2), max(1, (height + 1) // 2)
     result = [0.0] * (nw * nh)
-    for y in range(nh):
-        for x in range(nw):
-            points = [values[sy * width + sx]
-                      for sy in range(2 * y, min(height, 2 * y + 2))
-                      for sx in range(2 * x, min(width, 2 * x + 2))]
-            result[y * nw + x] = sum(points) / len(points)
+    full_w = width // 2
+    full_h = height // 2
+    odd_w = width & 1
+    for y in range(full_h):
+        r0 = (2 * y) * width
+        r1 = r0 + width
+        dst = y * nw
+        for x in range(full_w):
+            sx = 2 * x
+            result[dst + x] = (values[r0 + sx] + values[r0 + sx + 1]
+                               + values[r1 + sx] + values[r1 + sx + 1]) * 0.25
+        if odd_w:
+            sx = width - 1
+            result[dst + full_w] = (values[r0 + sx] + values[r1 + sx]) * 0.5
+    if height & 1:
+        r0 = (height - 1) * width
+        dst = full_h * nw
+        for x in range(full_w):
+            sx = 2 * x
+            result[dst + x] = (values[r0 + sx] + values[r0 + sx + 1]) * 0.5
+        if odd_w:
+            result[dst + full_w] = values[r0 + width - 1]
     return result, nw, nh
 
 
 def _lab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
-    def linear(channel: int) -> float:
-        value = channel / 255.0
-        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
-
-    r, g, b = (linear(v) for v in rgb)
-    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
-    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b)
-    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
-    delta = 6 / 29
-    def f(value: float) -> float:
-        return value ** (1 / 3) if value > delta ** 3 else value / (3 * delta * delta) + 4 / 29
-    fx, fy, fz = f(x), f(y), f(z)
-    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+    r = _SRGB_LIN[rgb[0]]
+    g = _SRGB_LIN[rgb[1]]
+    b = _SRGB_LIN[rgb[2]]
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) * _INV_095047
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) * _INV_108883
+    cbrt = math.cbrt
+    fx = cbrt(x) if x > _LAB_DELTA3 else x * _LAB_LIN_SCALE + _LAB_LIN_OFF
+    fy = cbrt(y) if y > _LAB_DELTA3 else y * _LAB_LIN_SCALE + _LAB_LIN_OFF
+    fz = cbrt(z) if z > _LAB_DELTA3 else z * _LAB_LIN_SCALE + _LAB_LIN_OFF
+    return 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
 
 
-def _edge_map(rgb: bytes, width: int, height: int) -> list[float]:
-    gray = [_luminance(rgb, i) for i in range(width * height)]
-    edges = [0.0] * (width * height)
+def _edge_map(rgb: bytes, width: int, height: int,
+              gray: list[float] | None = None) -> list[float]:
+    if width < 3 or height < 3:
+        return [0.0] * (width * height)
+    if gray is None:
+        gray = _luminance_map(rgb)
+    add, sub, mul, hypot = operator.add, operator.sub, operator.mul, math.hypot
+    rep2 = itertools.repeat(2.0)
+    rep_q = itertools.repeat(0.25)
+    rep_cap = itertools.repeat(255.0)
+    hdiff = []
+    hsum = []
+    for y in range(height):
+        row = gray[y * width:(y + 1) * width]
+        l, c, r = row[:-2], row[1:-1], row[2:]
+        hdiff.append(list(map(sub, r, l)))
+        hsum.append(list(map(add, map(add, l, r), map(mul, c, rep2))))
+    edges = [0.0] * width
     for y in range(1, height - 1):
-        for x in range(1, width - 1):
-            i = y * width + x
-            gx = (-gray[i - width - 1] + gray[i - width + 1] - 2 * gray[i - 1]
-                  + 2 * gray[i + 1] - gray[i + width - 1] + gray[i + width + 1]) / 4
-            gy = (-gray[i - width - 1] - 2 * gray[i - width] - gray[i - width + 1]
-                  + gray[i + width - 1] + 2 * gray[i + width] + gray[i + width + 1]) / 4
-            edges[i] = min(255.0, math.hypot(gx, gy))
+        gx = map(mul, map(add, map(add, hdiff[y - 1], hdiff[y + 1]), map(mul, hdiff[y], rep2)), rep_q)
+        gy = map(mul, map(sub, hsum[y + 1], hsum[y - 1]), rep_q)
+        edges.append(0.0)
+        edges.extend(map(min, rep_cap, map(hypot, gx, gy)))
+        edges.append(0.0)
+    edges.extend([0.0] * width)
     return edges
 
 
 def _edge_distance(edge: list[bool], width: int, height: int) -> list[float]:
     """Two-pass 3x3 chamfer distance transform with diagonal cost sqrt(2)."""
-    inf = EDGE_CHAMFER_CAP_PX + 2
+    inf = EDGE_CHAMFER_CAP_PX + 2.0
     dist = [0.0 if value else inf for value in edge]
-    diagonal = math.sqrt(2.0)
+    diag = math.sqrt(2.0)
+    w = width
     for y in range(height):
-        for x in range(width):
-            i = y * width + x
+        row = y * w
+        prev = row - w
+        for x in range(w):
+            i = row + x
             best = dist[i]
-            if x: best = min(best, dist[i - 1] + 1.0)
-            if y: best = min(best, dist[i - width] + 1.0)
-            if x and y: best = min(best, dist[i - width - 1] + diagonal)
-            if x + 1 < width and y: best = min(best, dist[i - width + 1] + diagonal)
+            if x and dist[i - 1] + 1.0 < best: best = dist[i - 1] + 1.0
+            if y:
+                p = prev + x
+                if dist[p] + 1.0 < best: best = dist[p] + 1.0
+                if x and dist[p - 1] + diag < best: best = dist[p - 1] + diag
+                if x + 1 < w and dist[p + 1] + diag < best: best = dist[p + 1] + diag
             dist[i] = best
     for y in range(height - 1, -1, -1):
-        for x in range(width - 1, -1, -1):
-            i = y * width + x
+        row = y * w
+        nxt = row + w
+        for x in range(w - 1, -1, -1):
+            i = row + x
             best = dist[i]
-            if x + 1 < width: best = min(best, dist[i + 1] + 1.0)
-            if y + 1 < height: best = min(best, dist[i + width] + 1.0)
-            if x + 1 < width and y + 1 < height: best = min(best, dist[i + width + 1] + diagonal)
-            if x and y + 1 < height: best = min(best, dist[i + width - 1] + diagonal)
+            if x + 1 < w and dist[i + 1] + 1.0 < best: best = dist[i + 1] + 1.0
+            if y + 1 < height:
+                n = nxt + x
+                if dist[n] + 1.0 < best: best = dist[n] + 1.0
+                if x + 1 < w and dist[n + 1] + diag < best: best = dist[n + 1] + diag
+                if x and dist[n - 1] + diag < best: best = dist[n - 1] + diag
             dist[i] = best
     return dist
 
@@ -713,71 +790,147 @@ def edge_similarity(reference_edges: list[float], candidate_edges: list[float],
 
 def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
                    width: int, height: int, ref_edges: list[float] | None = None,
-                   cand_edges: list[float] | None = None) -> dict[str, Any]:
+                   cand_edges: list[float] | None = None,
+                   ref_luma: list[float] | None = None,
+                   cand_luma: list[float] | None = None) -> dict[str, Any]:
     """Compute masked pixel, SSIM, multiscale perceptual, and edge metrics."""
-    selected = [i for i, enabled in enumerate(mask) if enabled]
-    if not selected:
+    total_pixels = width * height
+    if len(mask) != total_pixels:
+        raise ValueError("evaluation mask length does not match image dimensions")
+    if len(reference) != total_pixels * 3 or len(candidate) != total_pixels * 3:
+        raise ValueError("image byte length does not match image dimensions")
+    active_count = total_pixels - mask.count(0)
+    if active_count == 0:
         raise ValueError("evaluation mask has no active pixels")
-    abs_errors: list[float] = []
-    delta_es: list[float] = []
-    squared_sum = 0
-    for pixel in selected:
-        off = pixel * 3
-        a = tuple(reference[off:off + 3])
-        b = tuple(candidate[off:off + 3])
-        differences = [abs(a[c] - b[c]) for c in range(3)]
-        abs_errors.append(sum(differences) / (3 * 255.0))
-        squared_sum += sum(d * d for d in differences)
-        lab_a, lab_b = _lab(a), _lab(b)
-        delta_es.append(math.sqrt(sum((lab_a[c] - lab_b[c]) ** 2 for c in range(3))))
-    mse = squared_sum / (len(selected) * 3)
-    # Keep PSNR finite and bounded for JSON; the perfect-match flag distinguishes
-    # an exact match from a finite score that reaches the same cap.
+    full_mask = active_count == total_pixels
+    left, top, right, bottom = (0, 0, width, height) if full_mask else _mask_bounds(mask, width)
+
+    if reference == candidate:
+        abs_errors = [0.0] * active_count
+        squared_sum = 0
+        mean_delta_e = 0.0
+        over_1 = over_5 = 0
+        pixel_max = 0.0
+        pixel_mean = 0.0
+        pixel_p95 = 0.0
+    else:
+        abs_errors = []
+        delta_e_sum = 0.0
+        squared_sum = 0
+        over_1 = 0
+        over_5 = 0
+        pixel_max = 0.0
+        srgb_lin, cbrt, sqrt = _SRGB_LIN, math.cbrt, math.sqrt
+        d3, lscale, loff = _LAB_DELTA3, _LAB_LIN_SCALE, _LAB_LIN_OFF
+        inv_x, inv_z, err_scale = _INV_095047, _INV_108883, _ABS_ERR_SCALE
+        if full_mask:
+            pixel_iter = range(total_pixels)
+        elif right - left == width:
+            pixel_iter = [i for i in range(top * width, bottom * width) if mask[i]]
+        else:
+            pixel_iter = [i for start in range(top * width, bottom * width, width)
+                          for i in range(start + left, start + right) if mask[i]]
+        append_err = abs_errors.append
+        for pixel in pixel_iter:
+            off = pixel * 3
+            ar, ag, ab = reference[off], reference[off + 1], reference[off + 2]
+            br, bg, bb = candidate[off], candidate[off + 1], candidate[off + 2]
+            if ar == br and ag == bg and ab == bb:
+                append_err(0.0)
+                continue
+            dr = ar - br if ar >= br else br - ar
+            dg = ag - bg if ag >= bg else bg - ag
+            db = ab - bb if ab >= bb else bb - ab
+            err = (dr + dg + db) * err_scale
+            append_err(err)
+            if err > pixel_max:
+                pixel_max = err
+            if err >= 0.01:
+                over_1 += 1
+                if err >= 0.05:
+                    over_5 += 1
+            squared_sum += dr * dr + dg * dg + db * db
+            lr, lg, lb = srgb_lin[ar], srgb_lin[ag], srgb_lin[ab]
+            vx = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) * inv_x
+            vy = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb
+            vz = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) * inv_z
+            fxa = cbrt(vx) if vx > d3 else vx * lscale + loff
+            fya = cbrt(vy) if vy > d3 else vy * lscale + loff
+            fza = cbrt(vz) if vz > d3 else vz * lscale + loff
+            lr, lg, lb = srgb_lin[br], srgb_lin[bg], srgb_lin[bb]
+            vx = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) * inv_x
+            vy = 0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb
+            vz = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) * inv_z
+            fxb = cbrt(vx) if vx > d3 else vx * lscale + loff
+            fyb = cbrt(vy) if vy > d3 else vy * lscale + loff
+            fzb = cbrt(vz) if vz > d3 else vz * lscale + loff
+            dl = 116.0 * (fya - fyb)
+            da = 500.0 * ((fxa - fya) - (fxb - fyb))
+            db_ = 200.0 * ((fya - fza) - (fyb - fzb))
+            delta_e_sum += sqrt(dl * dl + da * da + db_ * db_)
+        mean_delta_e = delta_e_sum / active_count
+        pixel_mean = statistics.fmean(abs_errors)
+        pixel_p95 = percentile(abs_errors, 95)
+
+    mse = squared_sum / (active_count * 3)
     psnr = 120.0 if mse == 0 else min(120.0, 10 * math.log10(255.0 * 255.0 / mse))
-    # Only nonzero weights contribute to any SSIM window. Keep entire
-    # coarsest pooling cells so every scale includes the original neighbors,
-    # including partially filled cells on odd-sized right and bottom edges.
-    left, top, right, bottom = _mask_bounds(mask, width)
-    cell = 1 << (len(MS_SSIM_WEIGHTS) - 1)
-    left, top = left // cell * cell, top // cell * cell
-    right = min(width, ((right + cell - 1) // cell) * cell)
-    bottom = min(height, ((bottom + cell - 1) // cell) * cell)
-    rw, rh = right - left, bottom - top
 
-    def pixels():
-        for row in range(top * width, bottom * width, width):
-            yield from range(row + left, row + right)
-
-    r = [_luminance(reference, i) for i in pixels()]
-    c = [_luminance(candidate, i) for i in pixels()]
-    m = [float(bool(mask[i])) for i in pixels()]
-    level_scores = []
-    # The full frame determines how many scales exist, even for a one-pixel crop.
     levels = min(len(MS_SSIM_WEIGHTS), (max(width, height) - 1).bit_length() + 1)
-    for level in range(levels):
-        level_scores.append(_ssim_map_mean(r, c, m, rw, rh))
-        if level + 1 == levels:
-            break
-        r, rw2, rh2 = _downsample(r, rw, rh)
-        c, _, _ = _downsample(c, rw, rh)
-        m, _, _ = _downsample(m, rw, rh)
-        rw, rh = rw2, rh2
+    if reference == candidate:
+        level_scores = [1.0] * levels
+    else:
+        cell = 1 << (len(MS_SSIM_WEIGHTS) - 1)
+        s_left, s_top = left // cell * cell, top // cell * cell
+        s_right = min(width, ((right + cell - 1) // cell) * cell)
+        s_bottom = min(height, ((bottom + cell - 1) // cell) * cell)
+        rw, rh = s_right - s_left, s_bottom - s_top
+        if rw == width and rh == height:
+            r = list(ref_luma) if ref_luma is not None else _luminance_map(reference)
+            c = list(cand_luma) if cand_luma is not None else _luminance_map(candidate)
+            m = [1.0] * total_pixels if full_mask else [1.0 if v else 0.0 for v in mask]
+        elif ref_luma is not None and cand_luma is not None:
+            r, c, m = [], [], []
+            for row in range(s_top * width, s_bottom * width, width):
+                a0, a1 = row + s_left, row + s_right
+                r.extend(ref_luma[a0:a1])
+                c.extend(cand_luma[a0:a1])
+                m.extend(1.0 if v else 0.0 for v in mask[a0:a1])
+        else:
+            r, c, m = [], [], []
+            add = operator.add
+            for row in range(s_top * width, s_bottom * width, width):
+                a0, a1 = row + s_left, row + s_right
+                b0, b1 = a0 * 3, a1 * 3
+                r.extend(map(add, map(add, map(_LUMA_R.__getitem__, reference[b0:b1:3]),
+                                      map(_LUMA_G.__getitem__, reference[b0 + 1:b1:3])),
+                             map(_LUMA_B.__getitem__, reference[b0 + 2:b1:3])))
+                c.extend(map(add, map(add, map(_LUMA_R.__getitem__, candidate[b0:b1:3]),
+                                      map(_LUMA_G.__getitem__, candidate[b0 + 1:b1:3])),
+                             map(_LUMA_B.__getitem__, candidate[b0 + 2:b1:3])))
+                m.extend(1.0 if v else 0.0 for v in mask[a0:a1])
+        level_scores = []
+        for level in range(levels):
+            level_scores.append(_ssim_map_mean(r, c, m, rw, rh))
+            if level + 1 == levels:
+                break
+            r, rw2, rh2 = _downsample(r, rw, rh)
+            c, _, _ = _downsample(c, rw, rh)
+            m, _, _ = _downsample(m, rw, rh)
+            rw, rh = rw2, rh2
+
     ssim_score = max(0.0, min(1.0, level_scores[0]))
     weights = MS_SSIM_WEIGHTS[:len(level_scores)]
     weight_sum = sum(weights)
     weights = tuple(value / weight_sum for value in weights)
     ms_ssim = math.exp(sum(weight * math.log(max(1e-12, max(0.0, min(1.0, score))))
                            for weight, score in zip(weights, level_scores)))
-    mean_delta_e = statistics.fmean(delta_es)
     color_similarity = math.exp(-mean_delta_e / 25.0)
     perceptual_similarity = (ms_ssim ** 0.75) * (color_similarity ** 0.25)
     if ref_edges is None:
-        ref_edges = _edge_map(reference, width, height)
+        ref_edges = _edge_map(reference, width, height, ref_luma)
     if cand_edges is None:
-        cand_edges = _edge_map(candidate, width, height)
+        cand_edges = ref_edges if candidate == reference else _edge_map(candidate, width, height, cand_luma)
     edges = edge_similarity(ref_edges, cand_edges, mask, width, height)
-    over_1 = sum(value >= 0.01 for value in abs_errors)
-    over_5 = sum(value >= 0.05 for value in abs_errors)
     return {
         "psnr_db": psnr,
         "psnr_perfect_match": mse == 0,
@@ -790,14 +943,14 @@ def evaluate_frame(reference: bytes, candidate: bytes, mask: bytes,
             "or canonical MS-SSIM"
         ),
         "cielab_delta_e76_mean": mean_delta_e,
-        "pixel_abs_error_norm_mean": statistics.fmean(abs_errors),
-        "pixel_abs_error_norm_p95": percentile(abs_errors, 95),
-        "frame_max_pixel_error_norm": max(abs_errors),
-        "pixels_over_1pct_error_fraction": over_1 / len(abs_errors),
+        "pixel_abs_error_norm_mean": pixel_mean,
+        "pixel_abs_error_norm_p95": pixel_p95,
+        "frame_max_pixel_error_norm": pixel_max,
+        "pixels_over_1pct_error_fraction": over_1 / active_count,
         "pixels_over_1pct_error_count": over_1,
-        "pixels_over_5pct_error_fraction": over_5 / len(abs_errors),
+        "pixels_over_5pct_error_fraction": over_5 / active_count,
         "pixels_over_5pct_error_count": over_5,
-        "active_pixel_count": len(selected),
+        "active_pixel_count": active_count,
         "edge_location": edges,
     }
 
@@ -826,17 +979,23 @@ def _union_mask(*masks: bytes) -> bytes:
 def _temporal_pixel_errors(before: bytes, after: bytes, gt_before: bytes, gt_after: bytes,
                            mask: bytes, dt_frames: float,
                            retain_map: bool = False) -> tuple[list[float], list[list[int]]]:
+    inv = 1.0 / (3.0 * 255.0 * dt_frames)
+    if before == gt_before and after == gt_after:
+        return [0.0] * (len(mask) - mask.count(0)), []
     values = []
     error_map = []
+    app_v, app_e = values.append, error_map.append
     for pixel, enabled in enumerate(mask):
         if not enabled:
             continue
         off = pixel * 3
-        difference = sum(abs((after[off + c] - before[off + c]) -
-                             (gt_after[off + c] - gt_before[off + c])) for c in range(3))
-        values.append(difference / (3 * 255.0 * dt_frames))
-        if retain_map and difference:
-            error_map.append([pixel, difference])
+        d0 = (after[off] - before[off]) - (gt_after[off] - gt_before[off])
+        d1 = (after[off + 1] - before[off + 1]) - (gt_after[off + 1] - gt_before[off + 1])
+        d2 = (after[off + 2] - before[off + 2]) - (gt_after[off + 2] - gt_before[off + 2])
+        diff = (d0 if d0 >= 0 else -d0) + (d1 if d1 >= 0 else -d1) + (d2 if d2 >= 0 else -d2)
+        app_v(diff * inv)
+        if retain_map and diff:
+            app_e([pixel, diff])
     return values, error_map
 
 
@@ -845,20 +1004,22 @@ def _acceleration_pixel_errors(previous: list[float], middle: list[float], follo
                                gt_following: list[float], mask: bytes,
                                dt_left: float, dt_right: float,
                                retain_map: bool = False) -> tuple[list[float], list[list[float]]]:
-    divisor = (dt_left + dt_right) / 2.0
+    inv_l = 1.0 / dt_left
+    inv_r = 1.0 / dt_right
+    inv_div = 2.0 / ((dt_left + dt_right) * 255.0)
     values = []
     error_map = []
+    app_v, app_e = values.append, error_map.append
     for pixel, enabled in enumerate(mask):
         if not enabled:
             continue
-        pred = ((following[pixel] - middle[pixel]) / dt_right
-                - (middle[pixel] - previous[pixel]) / dt_left) / divisor
-        truth = ((gt_following[pixel] - gt_middle[pixel]) / dt_right
-                 - (gt_middle[pixel] - gt_previous[pixel]) / dt_left) / divisor
-        error = abs(pred - truth) / 255.0
-        values.append(error)
+        pred = (following[pixel] - middle[pixel]) * inv_r - (middle[pixel] - previous[pixel]) * inv_l
+        truth = (gt_following[pixel] - gt_middle[pixel]) * inv_r - (gt_middle[pixel] - gt_previous[pixel]) * inv_l
+        diff = pred - truth
+        error = (diff if diff >= 0.0 else -diff) * inv_div
+        app_v(error)
         if retain_map and error:
-            error_map.append([pixel, error])
+            app_e([pixel, error])
     return values, error_map
 
 
@@ -873,8 +1034,17 @@ def temporal_metrics(timeline: list[dict[str, Any]], width: int, height: int,
         raise ValueError("timeline samples must use the same evaluation mask labels")
     regions = ("all", *mask_labels)
     unit_ns = 1e9 / high_rate_fps
-    edge_reconstructed = [_edge_map(item["rgb"], width, height) for item in timeline]
-    edge_reference = [_edge_map(item["reference_rgb"], width, height) for item in timeline]
+    all_mask = bytes([255]) * (width * height)
+    edge_reconstructed = []
+    edge_reference = []
+    for item in timeline:
+        e_rec = item.get("_edges") or _edge_map(item["rgb"], width, height)
+        if item["rgb"] == item["reference_rgb"]:
+            e_ref = e_rec
+        else:
+            e_ref = item.get("_ref_edges") or _edge_map(item["reference_rgb"], width, height)
+        edge_reconstructed.append(e_rec)
+        edge_reference.append(e_ref)
     residual: dict[str, dict[str, list[float]]] = {
         region: {"mean": [], "p95": [], "max": []} for region in regions
     }
@@ -894,7 +1064,7 @@ def temporal_metrics(timeline: list[dict[str, Any]], width: int, height: int,
         if dt <= 0:
             raise ValueError("timeline timestamps must be strictly increasing")
         for region in regions:
-            mask = (bytes([255]) * (width * height) if region == "all"
+            mask = (all_mask if region == "all"
                     else _union_mask(left["masks"][region], right["masks"][region]))
             values, strict_error_map = _temporal_pixel_errors(
                 left["rgb"], right["rgb"], left["reference_rgb"],
@@ -921,8 +1091,13 @@ def temporal_metrics(timeline: list[dict[str, Any]], width: int, height: int,
         dt_right = (after["time_ns"] - middle["time_ns"]) / unit_ns
         if dt_left <= 0 or dt_right <= 0:
             raise ValueError("timeline timestamps must be strictly increasing")
+        inv_l = 1.0 / dt_left
+        inv_r = 1.0 / dt_right
+        inv_c = 2.0 / ((dt_left + dt_right) * 3.0 * 255.0)
+        b_rgb, m_rgb, a_rgb = before["rgb"], middle["rgb"], after["rgb"]
+        b_ref, m_ref, a_ref = before["reference_rgb"], middle["reference_rgb"], after["reference_rgb"]
         for region in regions:
-            mask = (bytes([255]) * (width * height) if region == "all"
+            mask = (all_mask if region == "all"
                     else _union_mask(before["masks"][region], middle["masks"][region],
                                      after["masks"][region]))
             edge_values, strict_edge_error_map = _acceleration_pixel_errors(
@@ -930,24 +1105,19 @@ def temporal_metrics(timeline: list[dict[str, Any]], width: int, height: int,
                 edge_reference[i - 1], edge_reference[i], edge_reference[i + 1], mask,
                 dt_left, dt_right, region in strict_pixel_labels,
             )
-            # Color flicker uses per-pixel RGB acceleration, including exact
-            # source frames that surround generated frames.
             color_values = []
             strict_color_error_map = []
+            keep_strict = region in strict_pixel_labels
             for pixel, enabled in enumerate(mask):
                 if not enabled:
                     continue
                 off = pixel * 3
-                total = 0.0
-                for channel in range(3):
-                    pred = (((after["rgb"][off + channel] - middle["rgb"][off + channel]) / dt_right)
-                            - ((middle["rgb"][off + channel] - before["rgb"][off + channel]) / dt_left)) / ((dt_left + dt_right) / 2)
-                    truth = (((after["reference_rgb"][off + channel] - middle["reference_rgb"][off + channel]) / dt_right)
-                             - ((middle["reference_rgb"][off + channel] - before["reference_rgb"][off + channel]) / dt_left)) / ((dt_left + dt_right) / 2)
-                    total += abs(pred - truth)
-                error = total / (3 * 255.0)
+                d0 = ((a_rgb[off] - m_rgb[off]) - (a_ref[off] - m_ref[off])) * inv_r - ((m_rgb[off] - b_rgb[off]) - (m_ref[off] - b_ref[off])) * inv_l
+                d1 = ((a_rgb[off + 1] - m_rgb[off + 1]) - (a_ref[off + 1] - m_ref[off + 1])) * inv_r - ((m_rgb[off + 1] - b_rgb[off + 1]) - (m_ref[off + 1] - b_ref[off + 1])) * inv_l
+                d2 = ((a_rgb[off + 2] - m_rgb[off + 2]) - (a_ref[off + 2] - m_ref[off + 2])) * inv_r - ((m_rgb[off + 2] - b_rgb[off + 2]) - (m_ref[off + 2] - b_ref[off + 2])) * inv_l
+                error = ((d0 if d0 >= 0.0 else -d0) + (d1 if d1 >= 0.0 else -d1) + (d2 if d2 >= 0.0 else -d2)) * inv_c
                 color_values.append(error)
-                if region in strict_pixel_labels and error:
+                if keep_strict and error:
                     strict_color_error_map.append([pixel, error])
             color_stats, edge_stats = distribution(color_values), distribution(edge_values)
             flicker[region]["mean"].append(color_stats["mean"] or 0.0)
@@ -1684,11 +1854,18 @@ def _run(args: argparse.Namespace) -> int:
             if time_ns in timeline_by_time:
                 raise ValueError("two generated targets resolve to the same timestamp")
             timeline_by_time[time_ns] = item
-            ref_edges, generated_edges = _edge_map(reference, width, height), _edge_map(generated, width, height)
+            ref_luma = _luminance_map(reference)
+            generated_luma = ref_luma if generated == reference else _luminance_map(generated)
+            ref_edges = _edge_map(reference, width, height, ref_luma)
+            generated_edges = ref_edges if generated == reference else _edge_map(generated, width, height, generated_luma)
+            item["_ref_edges"] = ref_edges
+            item["_edges"] = generated_edges
+            all_mask_frame = bytes([255]) * (width * height)
             region_metrics = {}
             for region in regions:
-                mask = bytes([255]) * (width * height) if region == "all" else masks[region]
-                values = evaluate_frame(reference, generated, mask, width, height, ref_edges, generated_edges)
+                mask = all_mask_frame if region == "all" else masks[region]
+                values = evaluate_frame(reference, generated, mask, width, height,
+                                        ref_edges, generated_edges, ref_luma, generated_luma)
                 region_metrics[region] = values
                 bucket = quality_samples[region]
                 bucket["psnr_db"].append(values["psnr_db"])

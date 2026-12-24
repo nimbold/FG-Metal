@@ -1200,6 +1200,55 @@ class BenchmarkMetricTests(unittest.TestCase):
             [row["timestamps_ns"] for row in transitions],
             [[0, 16_666_667], [33_333_334, 50_000_001]])
 
+    def test_vectorized_metric_primitives_match_naive_reference(self) -> None:
+        rng = random.Random(1337)
+        for w, h in ((7, 5), (19, 23), (32, 18)):
+            rgb = rng.randbytes(w * h * 3)
+            # 1. Luminance map parity
+            luma_fast = bench._luminance_map(rgb)
+            luma_ref = [0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2]
+                        for i in range(w * h)]
+            self.assertEqual(luma_fast, luma_ref)
+            # 2. Integral image parity
+            integ_fast = bench._integral(luma_fast, w, h)
+            stride = w + 1
+            integ_ref = [0.0] * (stride * (h + 1))
+            for y in range(h):
+                rs = 0.0
+                for x in range(w):
+                    rs += luma_ref[y * w + x]
+                    integ_ref[(y + 1) * stride + x + 1] = integ_ref[y * stride + x + 1] + rs
+            for a, b in zip(integ_fast, integ_ref):
+                self.assertAlmostEqual(a, b, places=9)
+            # 3. Separable Sobel edge map parity
+            edge_fast = bench._edge_map(rgb, w, h)
+            edge_ref = [0.0] * (w * h)
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    i = y * w + x
+                    gx = (-luma_ref[i - w - 1] + luma_ref[i - w + 1] - 2 * luma_ref[i - 1]
+                          + 2 * luma_ref[i + 1] - luma_ref[i + w - 1] + luma_ref[i + w + 1]) / 4
+                    gy = (-luma_ref[i - w - 1] - 2 * luma_ref[i - w] - luma_ref[i - w + 1]
+                          + luma_ref[i + w - 1] + 2 * luma_ref[i + w] + luma_ref[i + w + 1]) / 4
+                    edge_ref[i] = min(255.0, math.hypot(gx, gy))
+            for a, b in zip(edge_fast, edge_ref):
+                self.assertAlmostEqual(a, b, places=10)
+            # 4. Downsample parity (odd & even edges)
+            ds_fast, nw, nh = bench._downsample(luma_fast, w, h)
+            for y in range(nh):
+                for x in range(nw):
+                    pts = [luma_ref[sy * w + sx]
+                           for sy in range(2 * y, min(h, 2 * y + 2))
+                           for sx in range(2 * x, min(w, 2 * x + 2))]
+                    self.assertAlmostEqual(ds_fast[y * nw + x], sum(pts) / len(pts), places=11)
+        # 5. Degenerate zero-width integral & mismatched mask/image buffer validation
+        self.assertEqual(bench._integral([], 0, 0), [0.0])
+        self.assertEqual(bench._integral([], 0, 4), [0.0] * 5)
+        with self.assertRaises(ValueError):
+            bench.evaluate_frame(b"\x00" * 12, b"\x00" * 12, b"\x00", 2, 2)
+        with self.assertRaises(ValueError):
+            bench.evaluate_frame(b"\x00" * 3, b"\x00" * 3, b"\xff" * 4, 2, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -424,6 +424,27 @@ class AnalyzeFramegenRunTests(unittest.TestCase):
         self.assertIn("zero_feedback_with_stage_records=1", summary)
         self.assertIn("callback_to_worker_wake_ms: n=1 p50=1.000", summary)
 
+    def test_linear_bracketing_and_bisect_gap_correlation_handle_large_runs(self) -> None:
+        native = []
+        t = 1_000_000_000
+        for i in range(1, 201):
+            t += 40_000_000 if (i % 40 == 0) else 16_000_000
+            native.append(row("source_displayed", presenter_id=1, epoch=1, source_id=i,
+                              actual_presented_ns=t, presentation_seq=i * 2 - 1, target_ns=t))
+            native.append(row("generated_displayed", presenter_id=1, epoch=1, source_id=i + 1,
+                              pair_a_id=i, pair_b_id=i + 1, actual_presented_ns=t + 8_000_000,
+                              presentation_seq=i * 2, target_ns=t + 8_000_000))
+            native.append(row("presentation_feedback_result", presenter_id=1, epoch=1, kind=1,
+                              source_id=i, actual_presented_ns=t, target_ns=t))
+            if i % 40 == 0:
+                native.append(row("display_tick_terminal", presenter_id=1, epoch=1, tick_id=i,
+                                  terminal_class="drawable_unavailable", target_ns=t - 15_000_000))
+        summary = analyzer.summarize_rows(native, [])
+        self.assertIn("displayed_generated_frames=200 immediate_A_G_B_triples=199", summary)
+        self.assertIn("nearest_source_pair_brackets=199", summary)
+        self.assertIn("long_positive_feedback_gaps_over_25ms=5", summary)
+        self.assertIn("correlated_target_window_outcomes=drawable_unavailable:5", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

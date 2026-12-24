@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <errno.h>
 #include <fcntl.h>
 #include <memory>
 #include <mutex>
@@ -28,11 +29,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace framegen::inject {
-
 namespace {
 
 thread_local bool t_in_internal_hook = false;
@@ -43,18 +41,10 @@ std::int64_t steady_now_ns() noexcept {
         .count();
 }
 
-std::int64_t media_time_offset_ns() noexcept {
-    static const std::int64_t offset = []() {
-        const std::int64_t steady = steady_now_ns();
-        const std::int64_t media = static_cast<std::int64_t>(CACurrentMediaTime() * 1e9);
-        return steady - media;
-    }();
-    return offset;
-}
-
 std::int64_t media_sec_to_steady_ns(double sec) noexcept {
-    if (!(sec > 0.0) || !std::isfinite(sec)) return 0;
-    return static_cast<std::int64_t>(sec * 1e9) + media_time_offset_ns();
+    static const std::int64_t offset =
+        steady_now_ns() - static_cast<std::int64_t>(CACurrentMediaTime() * 1e9);
+    return (sec > 0.0 && std::isfinite(sec)) ? (static_cast<std::int64_t>(sec * 1e9) + offset) : 0;
 }
 
 MTLPixelFormat storage_format_for_capture(MTLPixelFormat fmt) noexcept {
@@ -63,35 +53,22 @@ MTLPixelFormat storage_format_for_capture(MTLPixelFormat fmt) noexcept {
     return fmt;
 }
 
-void classify_metal_format(MTLPixelFormat fmt,
-                           ColorSpace& out_cs,
-                           AlphaMode& out_alpha,
-                           FrameColorMetadata& out_meta,
-                           bool& out_supported) noexcept {
-    out_alpha = AlphaMode::opaque;
-    out_supported = true;
+struct FormatInfo { ColorSpace cs{ColorSpace::unknown}; AlphaMode alpha{AlphaMode::opaque}; FrameColorMetadata meta{}; bool supported{false}; };
+
+FormatInfo classify_metal_format(MTLPixelFormat fmt) noexcept {
     switch (fmt) {
         case MTLPixelFormatBGRA8Unorm:
         case MTLPixelFormatRGBA8Unorm:
-            out_cs = ColorSpace::linear_srgb;
-            out_meta = {TransferFunction::linear, DynamicRange::sdr};
-            break;
+            return {ColorSpace::linear_srgb, AlphaMode::opaque, {TransferFunction::linear, DynamicRange::sdr}, true};
         case MTLPixelFormatBGRA8Unorm_sRGB:
         case MTLPixelFormatRGBA8Unorm_sRGB:
-            out_cs = ColorSpace::srgb;
-            out_meta = {TransferFunction::srgb, DynamicRange::sdr};
-            break;
+            return {ColorSpace::srgb, AlphaMode::opaque, {TransferFunction::srgb, DynamicRange::sdr}, true};
         case MTLPixelFormatRGB10A2Unorm:
         case MTLPixelFormatBGR10A2Unorm:
         case MTLPixelFormatRGBA16Float:
-            out_cs = ColorSpace::linear_srgb;
-            out_meta = {TransferFunction::linear, DynamicRange::hdr};
-            break;
+            return {ColorSpace::linear_srgb, AlphaMode::opaque, {TransferFunction::linear, DynamicRange::hdr}, true};
         default:
-            out_cs = ColorSpace::unknown;
-            out_meta = {};
-            out_supported = false;
-            break;
+            return {};
     }
 }
 
@@ -100,170 +77,151 @@ NSString* const kPresentBlitShaderSource = @R"(
 using namespace metal;
 
 struct PresentOverlayUniforms {
-    uint overlay_enabled;
-    uint is_interpolated;
-    uint is_metal4;
-    uint low_latency_mode;
+    uint overlay_enabled, is_interpolated, is_metal4, low_latency_mode;
 };
-
-struct VertexOut {
-    float4 position [[position]];
-    float2 uv;
-};
+struct VertexOut { float4 position [[position]]; float2 uv; };
 
 vertex VertexOut fg_present_vs(uint vid [[vertex_id]]) {
-    float2 pos[3] = {
-        float2(-1.0, -1.0),
-        float2( 3.0, -1.0),
-        float2(-1.0,  3.0)
-    };
-    float2 uv[3] = {
-        float2(0.0, 1.0),
-        float2(2.0, 1.0),
-        float2(0.0, -1.0)
-    };
-    VertexOut o;
-    o.position = float4(pos[vid], 0.0, 1.0);
-    o.uv = uv[vid];
-    return o;
+    float2 pos[3] = {{-1.0, -1.0}, {3.0, -1.0}, {-1.0, 3.0}};
+    float2 uv[3]  = {{ 0.0,  1.0}, {2.0,  1.0}, { 0.0, -1.0}};
+    return {float4(pos[vid], 0.0, 1.0), uv[vid]};
 }
 
-fragment float4 fg_present_fs(VertexOut in [[stage_in]],
-                              texture2d<float> srcTex [[texture(0)]],
+inline float4 eval_pill(float2 px, constant PresentOverlayUniforms& u) {
+    if (px.x < 14.0 || px.x > 156.0 || px.y < 14.0 || px.y > 34.0) return float4(0.0);
+    float2 d0 = px - float2(26.0, 24.0);
+    if (dot(d0, d0) <= 22.0) {
+        return float4(u.is_metal4 ? float3(0.10, 0.88, 0.78) : float3(0.22, 0.68, 0.98), 0.92);
+    }
+    if (px.x >= 40.0 && px.x <= 92.0 && px.y >= 20.0 && px.y <= 28.0) {
+        bool active_half = u.is_interpolated ? (px.x >= 66.0) : (px.x < 66.0);
+        return float4(active_half ? float3(0.18, 0.92, 0.50) : float3(0.16, 0.24, 0.30), 0.90);
+    }
+    if (px.x >= 102.0 && px.x <= 146.0 && px.y >= 20.0 && px.y <= 28.0) {
+        float3 ll = (u.low_latency_mode == 2u) ? float3(1.00, 0.78, 0.18)
+                  : (u.low_latency_mode == 1u) ? float3(0.95, 0.58, 0.15)
+                                               : float3(0.25, 0.28, 0.32);
+        return float4(ll, 0.90);
+    }
+    return float4(float3(0.06, 0.08, 0.11), 0.76);
+}
+
+fragment float4 fg_present_fs(VertexOut in [[stage_in]], texture2d<float> srcTex [[texture(0)]],
                               constant PresentOverlayUniforms& u [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
     float4 col = srcTex.sample(s, in.uv);
-
     if (u.overlay_enabled != 0u) {
-        float2 px = in.position.xy;
-        // Minimal top-left GPU-only status pill (zero CPU font/AppKit overhead)
-        if (px.x >= 14.0 && px.x <= 156.0 && px.y >= 14.0 && px.y <= 34.0) {
-            float3 bg = float3(0.06, 0.08, 0.11);
-            float2 d0 = px - float2(26.0, 24.0);
-            float3 badge = (u.is_metal4 != 0u) ? float3(0.10, 0.88, 0.78) : float3(0.22, 0.68, 0.98);
-            if (dot(d0, d0) <= 22.0) {
-                col.rgb = mix(col.rgb, badge, 0.92);
-            } else if (px.x >= 40.0 && px.x <= 92.0 && px.y >= 20.0 && px.y <= 28.0) {
-                bool active_half = (u.is_interpolated != 0u) ? (px.x >= 66.0) : (px.x < 66.0);
-                float3 bar = active_half ? float3(0.18, 0.92, 0.50) : float3(0.16, 0.24, 0.30);
-                col.rgb = mix(col.rgb, bar, 0.90);
-            } else if (px.x >= 102.0 && px.x <= 146.0 && px.y >= 20.0 && px.y <= 28.0) {
-                float3 ll = (u.low_latency_mode == 2u) ? float3(1.00, 0.78, 0.18)
-                          : (u.low_latency_mode == 1u) ? float3(0.95, 0.58, 0.15)
-                                                       : float3(0.25, 0.28, 0.32);
-                col.rgb = mix(col.rgb, ll, 0.90);
-            } else {
-                col.rgb = mix(col.rgb, bg, 0.76);
-            }
-        }
+        float4 p = eval_pill(in.position.xy, u);
+        if (p.a > 0.0) col.rgb = mix(col.rgb, p.rgb, p.a);
     }
     return col;
 }
+
+fragment float4 fg_overlay_only_fs(VertexOut in [[stage_in]],
+                                   constant PresentOverlayUniforms& u [[buffer(0)]]) {
+    return eval_pill(in.position.xy, u);
+}
 )";
 
-struct PresentOverlayUniforms {
-    std::uint32_t overlay_enabled{0};
-    std::uint32_t is_interpolated{0};
-    std::uint32_t is_metal4{0};
-    std::uint32_t low_latency_mode{1};
-};
+struct PresentOverlayUniforms { std::uint32_t overlay_enabled, is_interpolated, is_metal4, low_latency_mode; };
 
-double query_layer_refresh_hz(CAMetalLayer* layer) noexcept {
-    Class nsScreenCls = objc_getClass("NSScreen");
-    if (nsScreenCls) {
-        id mainScreen = ((id(*)(id, SEL))objc_msgSend)(nsScreenCls, sel_registerName("mainScreen"));
-        if (mainScreen && [mainScreen respondsToSelector:sel_registerName("maximumFramesPerSecond")]) {
-            NSInteger fps = ((NSInteger(*)(id, SEL))objc_msgSend)(
-                mainScreen, sel_registerName("maximumFramesPerSecond"));
-            if (fps >= 30 && fps <= 240) {
-                return static_cast<double>(fps);
+double query_layer_refresh_hz() noexcept {
+    // [NSScreen mainScreen] is AppKit main-thread only; fall back safely on worker threads.
+    if ([NSThread isMainThread]) {
+        if (Class cls = objc_getClass("NSScreen")) {
+            id screen = ((id(*)(id, SEL))objc_msgSend)(cls, sel_registerName("mainScreen"));
+            if (screen && [screen respondsToSelector:sel_registerName("maximumFramesPerSecond")]) {
+                NSInteger fps = ((NSInteger(*)(id, SEL))objc_msgSend)(screen, sel_registerName("maximumFramesPerSecond"));
+                if (fps >= 30 && fps <= 240) return static_cast<double>(fps);
             }
         }
     }
-    (void)layer;
     return 60.0;
 }
 
-struct WeakLayerRef {
-    __weak CAMetalLayer* layer{nil};
-};
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(c)); }
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
 
-struct PendingDrawableRecord {
-    __weak CAMetalLayer* layer{nil};
-    CapturedDrawableInfo info{};
-    std::uint64_t created_seq{0};
-};
+const std::string& cached_process_name_json() {
+    static const std::string name = json_escape(current_process_name());
+    return name;
+}
+
+void present_drawable_on_cb(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                            PresentMode mode, double val) {
+    if (mode == PresentMode::at_time && val > 0.0) [cb presentDrawable:drawable atTime:val];
+    else if (mode == PresentMode::after_minimum_duration && val > 0.0) [cb presentDrawable:drawable afterMinimumDuration:val];
+    else [cb presentDrawable:drawable];
+}
+
+void present_drawable_direct(id<CAMetalDrawable> drawable, PresentMode mode, double val) {
+    if (!drawable) return;
+    InternalHookGuard guard;
+    if (mode == PresentMode::at_time && val > 0.0) [drawable presentAtTime:val];
+    else if (mode == PresentMode::after_minimum_duration && val > 0.0) [drawable presentAfterMinimumDuration:val];
+    else [drawable present];
+}
+
+struct WeakLayerRef { __weak CAMetalLayer* layer{nil}; };
+struct PendingDrawableRecord { __weak CAMetalLayer* layer{nil}; CapturedDrawableInfo info{}; std::uint64_t created_seq{0}; };
 
 struct Mtl4CaptureSlot {
     __strong id<MTL4CommandBuffer> cb API_AVAILABLE(macos(26.0)) {nil};
     __strong id<MTL4CommandAllocator> alloc API_AVAILABLE(macos(26.0)) {nil};
+    __strong id<MTLResidencySet> residency_set API_AVAILABLE(macos(26.0)) {nil};
+    __strong id<MTLTexture> cached_src{nil}, cached_dst{nil};
     std::uint64_t signaled_value{0};
 };
 
 struct LayerSession {
-    static constexpr std::uint32_t kCaptureRingSize = 3;
+    static constexpr std::uint32_t kCaptureRingSize = 4;
     static constexpr std::uint32_t kMtl4CaptureSlots = 8;
 
     mutable std::mutex mutex;
+    mutable std::mutex present_order_mutex;
     __weak CAMetalLayer* owner_layer{nil};
     __strong id<MTLDevice> device{nil};
     __strong id<MTLCommandQueue> present_queue{nil};
-    __strong id<MTLSharedEvent> capture_event{nil};
-    __strong id<MTLSharedEvent> present_order_event{nil};
+    __strong id<MTLSharedEvent> capture_event{nil}, present_order_event{nil};
+    std::uint64_t next_capture_value{1}, next_present_order_value{1};
 
-    std::uint64_t next_capture_value{1};
-    std::uint64_t next_present_order_value{1};
-
-    // Private GPU-resident capture ring (zero CPU readback).
-    // `capture_ring_views` holds pixel-format views matching `pixel_format`
-    // (critical when the swapchain is sRGB so Metal 3/4 blits match exact formats).
-    std::array<__strong id<MTLTexture>, kCaptureRingSize> capture_ring{};
-    std::array<__strong id<MTLTexture>, kCaptureRingSize> capture_ring_views{};
-    std::array<std::uint64_t, kCaptureRingSize> slot_capture_val{};
-    std::array<std::uint64_t, kCaptureRingSize> slot_sequence{};
+    std::array<__strong id<MTLTexture>, kCaptureRingSize> capture_ring{}, capture_ring_views{};
+    std::array<std::uint64_t, kCaptureRingSize> slot_capture_val{}, slot_sequence{};
     std::array<std::int64_t, kCaptureRingSize> slot_timestamp_ns{};
-    std::uint32_t width{0};
-    std::uint32_t height{0};
+    std::array<std::shared_ptr<GpuCompletion>, kCaptureRingSize> slot_fg_completion{};
+    std::uint32_t width{0}, height{0}, next_slot{0}, prev_slot{0};
     MTLPixelFormat pixel_format{MTLPixelFormatInvalid};
-    std::uint32_t next_slot{0};
-    std::uint32_t prev_slot{0};
-    bool has_prev_frame{false};
-    bool needs_history_reset{true};
+    bool has_prev_frame{false}, needs_history_reset{true};
     std::atomic<std::uint64_t> sequence_counter{0};
     std::int64_t last_frame_ts_ns{0};
     double ema_source_period_sec{1.0 / 60.0};
 
-    // Metal 4 capture slots (macOS 26+): independent CB + allocator + event fence per slot.
     std::array<Mtl4CaptureSlot, kMtl4CaptureSlots> mtl4_slots{};
     std::uint32_t mtl4_slot_cursor{0};
-    __strong id<MTLResidencySet> mtl4_capture_residency API_AVAILABLE(macos(26.0)) {nil};
-    std::unordered_set<const void*> mtl4_resident_ptrs;
 
-    // Blit + HUD overlay pipeline (compiled lazily per pixelFormat)
     __strong id<MTLLibrary> blit_library{nil};
-    __strong id<MTLRenderPipelineState> blit_pso{nil};
+    __strong id<MTLRenderPipelineState> blit_pso{nil}, overlay_only_pso{nil};
     MTLPixelFormat blit_pso_format{MTLPixelFormatInvalid};
 
-    // Core FG-Metal device + generator
     metal::Device fg_device;
     std::unique_ptr<FrameGenerator> generator;
-    bool generator_configured_metal4{true};
-    bool generator_configured_zsad{false};
-    std::uint32_t gen_crop_x{0}, gen_crop_y{0}, gen_crop_w{0}, gen_crop_h{0};
+    bool gen_m4{true}, gen_zsad{false};
+    std::uint32_t gen_cx{0}, gen_cy{0}, gen_cw{0}, gen_ch{0};
 
-    // Low-latency queue-drain controller
     pacing::LowLatencyController low_latency;
     double refresh_hz{60.0};
 
-    // Telemetry counters
-    std::atomic<std::uint64_t> metal3_captures{0};
-    std::atomic<std::uint64_t> metal4_captures{0};
-    std::atomic<std::uint64_t> generated_submitted{0};
-    std::atomic<std::uint64_t> generated_completed{0};
-    std::atomic<std::uint64_t> source_presented{0};
-    std::atomic<std::uint64_t> passthrough_frames{0};
-    std::atomic<std::uint64_t> fail_open_frames{0};
-    std::atomic<std::uint64_t> resize_resets{0};
+    std::atomic<std::uint64_t> metal3_captures{0}, metal4_captures{0};
+    std::atomic<std::uint64_t> generated_submitted{0}, generated_completed{0};
+    std::atomic<std::uint64_t> source_presented{0}, passthrough_frames{0};
+    std::atomic<std::uint64_t> fail_open_frames{0}, resize_resets{0};
 
     bool ensure_device_locked(id<MTLDevice> dev, const RuntimeConfig& cfg) {
         if (!dev) return false;
@@ -272,847 +230,695 @@ struct LayerSession {
             present_queue = [dev newCommandQueue];
             capture_event = [dev newSharedEvent];
             present_order_event = [dev newSharedEvent];
-            blit_library = nil;
-            blit_pso = nil;
+            blit_library = nil; blit_pso = nil; overlay_only_pso = nil;
             blit_pso_format = MTLPixelFormatInvalid;
-            generator.reset();
-            fg_device = metal::Device{};
-            for (auto& s : mtl4_slots) s = Mtl4CaptureSlot{};
+            generator.reset(); fg_device = metal::Device{};
+            mtl4_slots = {};
             reset_capture_ring_locked();
         }
-        const bool need_rebuild =
-            !generator ||
-            generator_configured_metal4 != cfg.use_metal4 ||
-            generator_configured_zsad != cfg.use_zsad ||
-            gen_crop_x != cfg.content_offset_x ||
-            gen_crop_y != cfg.content_offset_y ||
-            gen_crop_w != cfg.content_width ||
-            gen_crop_h != cfg.content_height;
-
-        if (need_rebuild) {
+        const bool rebuild = !generator || gen_m4 != cfg.use_metal4 || gen_zsad != cfg.use_zsad ||
+                             gen_cx != cfg.content_offset_x || gen_cy != cfg.content_offset_y ||
+                             gen_cw != cfg.content_width || gen_ch != cfg.content_height;
+        if (rebuild) {
             metal::FfxOptions opts{};
             opts.use_fused_postprocess = true;
-            opts.use_metal4 = cfg.use_metal4;
-            opts.use_zsad = cfg.use_zsad;
-            opts.content_offset_x = cfg.content_offset_x;
-            opts.content_offset_y = cfg.content_offset_y;
-            opts.content_width = cfg.content_width;
-            opts.content_height = cfg.content_height;
+            opts.use_metal4 = cfg.use_metal4; opts.use_zsad = cfg.use_zsad;
+            opts.content_offset_x = cfg.content_offset_x; opts.content_offset_y = cfg.content_offset_y;
+            opts.content_width = cfg.content_width; opts.content_height = cfg.content_height;
             auto dev_res = metal::Device::create_ffx(dev, opts);
-            if (!dev_res.has_value()) {
-                log_message("Device::create_ffx failed: %s", dev_res.error().message.c_str());
-                return false;
-            }
-            auto gen_res = FrameGenerator::create(dev_res.value().backend());
-            if (!gen_res.has_value()) {
-                log_message("FrameGenerator::create failed: %s", gen_res.error().message.c_str());
-                return false;
-            }
-            fg_device = std::move(dev_res.value());
-            generator = std::make_unique<FrameGenerator>(std::move(gen_res.value()));
-            generator_configured_metal4 = cfg.use_metal4;
-            generator_configured_zsad = cfg.use_zsad;
-            gen_crop_x = cfg.content_offset_x;
-            gen_crop_y = cfg.content_offset_y;
-            gen_crop_w = cfg.content_width;
-            gen_crop_h = cfg.content_height;
+            if (!dev_res) { log_message("Device::create_ffx failed: %s", dev_res.error().message.c_str()); return false; }
+            auto gen_res = FrameGenerator::create(dev_res->backend());
+            if (!gen_res) { log_message("FrameGenerator::create failed: %s", gen_res.error().message.c_str()); return false; }
+            fg_device = std::move(*dev_res);
+            generator = std::make_unique<FrameGenerator>(std::move(*gen_res));
+            gen_m4 = cfg.use_metal4; gen_zsad = cfg.use_zsad;
+            gen_cx = cfg.content_offset_x; gen_cy = cfg.content_offset_y;
+            gen_cw = cfg.content_width; gen_ch = cfg.content_height;
             needs_history_reset = true;
         }
         return present_queue != nil && capture_event != nil && present_order_event != nil && generator != nullptr;
     }
 
     void reset_capture_ring_locked() {
-        for (auto& t : capture_ring) t = nil;
-        for (auto& v : capture_ring_views) v = nil;
-        width = 0;
-        height = 0;
+        capture_ring = {}; capture_ring_views = {};
+        slot_fg_completion = {};
+        width = height = next_slot = prev_slot = 0;
         pixel_format = MTLPixelFormatInvalid;
-        next_slot = 0;
-        prev_slot = 0;
-        has_prev_frame = false;
-        needs_history_reset = true;
+        has_prev_frame = false; needs_history_reset = true;
         if (@available(macOS 26.0, *)) {
-            // Drop reference cleanly; in-flight Metal 4 capture CBs retain their own copy.
-            mtl4_capture_residency = nil;
-            mtl4_resident_ptrs.clear();
+            for (auto& s : mtl4_slots) { s.residency_set = nil; s.cached_src = nil; s.cached_dst = nil; }
         }
     }
 
     bool ensure_capture_ring_locked(id<MTLTexture> sample_tex) {
         if (!device || !sample_tex) return false;
-        const std::uint32_t w = static_cast<std::uint32_t>(sample_tex.width);
-        const std::uint32_t h = static_cast<std::uint32_t>(sample_tex.height);
+        const auto w = static_cast<std::uint32_t>(sample_tex.width), h = static_cast<std::uint32_t>(sample_tex.height);
         const MTLPixelFormat fmt = sample_tex.pixelFormat;
         if (w < 64u || h < 64u) return false;
-
-        if (width == w && height == h && pixel_format == fmt && capture_ring[0] != nil) {
-            return true;
-        }
-
-        if (width != 0 || height != 0) {
-            resize_resets.fetch_add(1, std::memory_order_relaxed);
-        }
+        if (width == w && height == h && pixel_format == fmt && capture_ring[0] != nil) return true;
+        if (width != 0 || height != 0) resize_resets.fetch_add(1, std::memory_order_relaxed);
         reset_capture_ring_locked();
 
         const MTLPixelFormat storage_fmt = storage_format_for_capture(fmt);
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:storage_fmt
-                                                                                      width:w
-                                                                                     height:h
-                                                                                  mipmapped:NO];
+                                                                                      width:w height:h mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
-
         for (std::uint32_t i = 0; i < kCaptureRingSize; ++i) {
             capture_ring[i] = [device newTextureWithDescriptor:td];
-            if (!capture_ring[i]) {
-                reset_capture_ring_locked();
-                return false;
-            }
-            capture_ring_views[i] = (storage_fmt == fmt)
-                                        ? capture_ring[i]
-                                        : [capture_ring[i] newTextureViewWithPixelFormat:fmt];
-            if (!capture_ring_views[i]) {
-                reset_capture_ring_locked();
-                return false;
-            }
+            capture_ring_views[i] = capture_ring[i]
+                ? ((storage_fmt == fmt) ? capture_ring[i] : [capture_ring[i] newTextureViewWithPixelFormat:fmt]) : nil;
+            if (!capture_ring[i] || !capture_ring_views[i]) { reset_capture_ring_locked(); return false; }
         }
-        width = w;
-        height = h;
-        pixel_format = fmt;
+        width = w; height = h; pixel_format = fmt;
         return true;
     }
 
     bool ensure_blit_pso_locked(MTLPixelFormat fmt) {
         if (!device) return false;
-        if (blit_pso && blit_pso_format == fmt) return true;
+        if (blit_pso && overlay_only_pso && blit_pso_format == fmt) return true;
         NSError* err = nil;
         if (!blit_library) {
             blit_library = [device newLibraryWithSource:kPresentBlitShaderSource options:nil error:&err];
-            if (!blit_library) {
-                log_message("present blit shader compile failed: %s",
-                            err ? err.localizedDescription.UTF8String : "unknown");
-                return false;
-            }
+            if (!blit_library) return false;
         }
         id<MTLFunction> vs = [blit_library newFunctionWithName:@"fg_present_vs"];
         id<MTLFunction> fs = [blit_library newFunctionWithName:@"fg_present_fs"];
+        id<MTLFunction> ofs = [blit_library newFunctionWithName:@"fg_overlay_only_fs"];
         MTLRenderPipelineDescriptor* p = [[MTLRenderPipelineDescriptor alloc] init];
-        p.vertexFunction = vs;
-        p.fragmentFunction = fs;
+        p.vertexFunction = vs; p.fragmentFunction = fs;
         p.colorAttachments[0].pixelFormat = fmt;
         blit_pso = [device newRenderPipelineStateWithDescriptor:p error:&err];
-        if (!blit_pso) {
-            log_message("present blit PSO creation failed: %s",
-                        err ? err.localizedDescription.UTF8String : "unknown");
-            return false;
-        }
+        p.fragmentFunction = ofs;
+        p.colorAttachments[0].blendingEnabled = YES;
+        p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        p.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        p.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        overlay_only_pso = [device newRenderPipelineStateWithDescriptor:p error:&err];
+        if (!blit_pso || !overlay_only_pso) { blit_pso = nil; overlay_only_pso = nil; return false; }
         blit_pso_format = fmt;
         return true;
     }
 
-    bool ensure_mtl4_capture_locked(id<MTLTexture> drawable_tex) API_AVAILABLE(macos(26.0)) {
-        if (!device || !drawable_tex) return false;
-        if (!mtl4_slots[0].cb) {
-            if (![device respondsToSelector:@selector(newCommandBuffer)] ||
-                ![device respondsToSelector:@selector(newCommandAllocator)]) {
-                return false;
-            }
-            for (auto& s : mtl4_slots) {
-                s.cb = [device newCommandBuffer];
-                s.alloc = [device newCommandAllocator];
-                s.signaled_value = 0;
-                if (!s.cb || !s.alloc) return false;
-            }
+    bool ensure_mtl4_slots_locked() API_AVAILABLE(macos(26.0)) {
+        if (!device) return false;
+        if (mtl4_slots[0].cb) return true;
+        if (![device respondsToSelector:@selector(newCommandBuffer)] ||
+            ![device respondsToSelector:@selector(newCommandAllocator)]) return false;
+        for (auto& s : mtl4_slots) {
+            s.cb = [device newCommandBuffer];
+            s.alloc = [device newCommandAllocator];
+            s.signaled_value = 0;
+            if (!s.cb || !s.alloc) { mtl4_slots = {}; return false; }
         }
-        if (!mtl4_capture_residency) {
-            MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
-            rsd.initialCapacity = kCaptureRingSize * 2 + 8;
-            NSError* err = nil;
-            mtl4_capture_residency = [device newResidencySetWithDescriptor:rsd error:&err];
-            if (!mtl4_capture_residency) return false;
-            mtl4_resident_ptrs.clear();
-            for (std::uint32_t i = 0; i < kCaptureRingSize; ++i) {
-                if (capture_ring[i]) {
-                    [mtl4_capture_residency addAllocation:capture_ring[i]];
-                    mtl4_resident_ptrs.insert((__bridge const void*)capture_ring[i]);
-                }
-                if (capture_ring_views[i] && capture_ring_views[i] != capture_ring[i]) {
-                    [mtl4_capture_residency addAllocation:capture_ring_views[i]];
-                    mtl4_resident_ptrs.insert((__bridge const void*)capture_ring_views[i]);
-                }
-            }
-            [mtl4_capture_residency commit];
+        return true;
+    }
+
+    // Selects a capture slot avoiding `prev_slot` and any slot still being read by FrameGenerator.
+    std::uint32_t peek_capture_slot_locked() const noexcept {
+        for (std::uint32_t step = 0; step < kCaptureRingSize; ++step) {
+            const std::uint32_t cand = (next_slot + step) % kCaptureRingSize;
+            if (has_prev_frame && cand == prev_slot) continue;
+            if (!slot_fg_completion[cand] || slot_fg_completion[cand]->is_complete()) return cand;
         }
-        const void* tex_ptr = (__bridge const void*)drawable_tex;
-        if (mtl4_resident_ptrs.find(tex_ptr) == mtl4_resident_ptrs.end()) {
-            // Adding an allocation never evicts existing in-flight allocations.
-            [mtl4_capture_residency addAllocation:drawable_tex];
-            [mtl4_capture_residency commit];
-            mtl4_resident_ptrs.insert(tex_ptr);
+        std::uint32_t slot = next_slot;
+        if (has_prev_frame && slot == prev_slot) slot = (slot + 1u) % kCaptureRingSize;
+        return slot;
+    }
+
+    void commit_capture_slot_locked(std::uint32_t slot, std::uint64_t cap_val,
+                                    std::uint64_t seq, std::int64_t submit_ns) noexcept {
+        next_slot = (slot + 1u) % kCaptureRingSize;
+        std::int64_t ts_ns = (submit_ns <= last_frame_ts_ns) ? (last_frame_ts_ns + 1'000'000) : submit_ns;
+        if (last_frame_ts_ns > 0) {
+            const double dt = static_cast<double>(ts_ns - last_frame_ts_ns) * 1e-9;
+            if (dt > 0.002 && dt < 0.25) ema_source_period_sec = 0.85 * ema_source_period_sec + 0.15 * dt;
         }
-        return mtl4_slots[0].cb != nil && mtl4_capture_residency != nil;
+        last_frame_ts_ns = ts_ns;
+        slot_capture_val[slot] = cap_val;
+        slot_sequence[slot] = seq;
+        slot_timestamp_ns[slot] = ts_ns;
     }
 
     void sync_low_latency_config_locked(const RuntimeConfig& cfg, bool fg_active_now) {
-        pacing::LowLatencyConfig ll{};
-        ll.mode = cfg.low_latency;
-        ll.fg_active = fg_active_now;
-        ll.fg_multiplier = std::max(1.5, cfg.multiplier);
-        ll.display_refresh_hz = refresh_hz;
-        ll.explicit_fps_cap = cfg.explicit_fps_cap;
-        low_latency.set_config(ll);
+        low_latency.set_config({cfg.low_latency, fg_active_now, std::max(1.5, cfg.multiplier),
+                                refresh_hz, cfg.explicit_fps_cap, 200'000});
     }
 };
 
 } // namespace
 
-InternalHookGuard::InternalHookGuard() noexcept : previous(t_in_internal_hook) {
-    t_in_internal_hook = true;
-}
-
-InternalHookGuard::~InternalHookGuard() noexcept {
-    t_in_internal_hook = previous;
-}
-
-bool InternalHookGuard::active() noexcept {
-    return t_in_internal_hook;
-}
+InternalHookGuard::InternalHookGuard() noexcept : previous(t_in_internal_hook) { t_in_internal_hook = true; }
+InternalHookGuard::~InternalHookGuard() noexcept { t_in_internal_hook = previous; }
+bool InternalHookGuard::active() noexcept { return t_in_internal_hook; }
 
 struct InjectRuntime::Impl {
-    mutable std::mutex config_mutex;
+    mutable std::mutex config_mutex, state_mutex, shm_mutex;
     RuntimeConfig config{};
 
-    mutable std::mutex state_mutex;
     std::unordered_map<const void*, std::shared_ptr<LayerSession>> sessions;
-    std::unordered_map<const void*, WeakLayerRef> texture_to_layer;
-    std::unordered_map<const void*, WeakLayerRef> drawable_to_layer;
+    std::unordered_map<const void*, WeakLayerRef> texture_to_layer, drawable_to_layer;
     std::unordered_map<const void*, PendingDrawableRecord> pending_captures;
     std::uint64_t pending_seq{0};
 
-    // Shared memory bridge for adapters/wine-reflex/
     int shm_fd{-1};
+    bool owns_shm{false};
     std::string shm_name;
     FgMetalReflexShm* shm{nullptr};
-    std::uint64_t shm_marker_read_seq{0};
-    std::uint64_t shm_last_sleep_gen{0};
+    std::uint64_t shm_marker_read_seq{0}, shm_last_sleep_gen{0}, shm_last_sleep_requests{0};
 
     void prune_dead_entries_locked() {
-        for (auto it = sessions.begin(); it != sessions.end();) {
-            if (it->second->owner_layer == nil) it = sessions.erase(it);
-            else ++it;
-        }
-        for (auto it = texture_to_layer.begin(); it != texture_to_layer.end();) {
-            if (it->second.layer == nil) it = texture_to_layer.erase(it);
-            else ++it;
-        }
-        for (auto it = drawable_to_layer.begin(); it != drawable_to_layer.end();) {
-            if (it->second.layer == nil) it = drawable_to_layer.erase(it);
-            else ++it;
-        }
-        for (auto it = pending_captures.begin(); it != pending_captures.end();) {
-            if (it->second.layer == nil || (pending_seq > 64 && it->second.created_seq + 64 < pending_seq)) {
-                it = pending_captures.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        std::erase_if(sessions, [](const auto& kv) { return kv.second->owner_layer == nil; });
+        std::erase_if(texture_to_layer, [](const auto& kv) { return kv.second.layer == nil; });
+        std::erase_if(drawable_to_layer, [](const auto& kv) { return kv.second.layer == nil; });
+        std::erase_if(pending_captures, [&](const auto& kv) {
+            return kv.second.layer == nil || (pending_seq > 64 && kv.second.created_seq + 64 < pending_seq);
+        });
     }
 
-    void init_reflex_shm() {
+    void init_reflex_shm(const RuntimeConfig& initial_cfg) {
+        std::lock_guard<std::mutex> lock(shm_mutex);
+        if (shm) { munmap(shm, sizeof(FgMetalReflexShm)); shm = nullptr; }
+        if (shm_fd >= 0) { close(shm_fd); shm_fd = -1; }
+        if (owns_shm && !shm_name.empty()) shm_unlink(shm_name.c_str());
+        owns_shm = false;
+
         char name_buf[64]{};
         fgmetal_reflex_shm_name(static_cast<int>(getpid()), name_buf, sizeof(name_buf));
         shm_name = name_buf;
-        shm_fd = shm_open(shm_name.c_str(), O_CREAT | O_RDWR, 0600);
-        if (shm_fd < 0) return;
-        if (ftruncate(shm_fd, static_cast<off_t>(sizeof(FgMetalReflexShm))) != 0) {
-            close(shm_fd);
-            shm_fd = -1;
+
+        auto tiny_sleep = [] {
+            struct timespec req{0, 200'000L};
+            while (nanosleep(&req, &req) == -1 && errno == EINTR) {}
+        };
+        auto shm_open_retry = [](const char* n, int flags, mode_t m) {
+            int fd;
+            do { fd = shm_open(n, flags, m); } while (fd < 0 && errno == EINTR);
+            return fd;
+        };
+
+        bool recovered_stale = false;
+        for (int tries = 0; tries < 4; ++tries) {
+            bool created = false;
+            shm_fd = shm_open_retry(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+            if (shm_fd >= 0) {
+                int rc;
+                do { rc = ftruncate(shm_fd, static_cast<off_t>(sizeof(FgMetalReflexShm))); } while (rc != 0 && errno == EINTR);
+                if (rc != 0) { close(shm_fd); shm_fd = -1; shm_unlink(shm_name.c_str()); return; }
+                created = true;
+            } else if (errno == EEXIST) {
+                shm_fd = shm_open_retry(shm_name.c_str(), O_RDWR, 0600);
+                if (shm_fd < 0 && errno == ENOENT) continue;
+                if (shm_fd < 0) return;
+                struct stat st{};
+                bool sized_ok = false;
+                for (int a = 0; a < 25; ++a) {
+                    if (fstat(shm_fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(FgMetalReflexShm))) {
+                        sized_ok = true; break;
+                    }
+                    tiny_sleep();
+                }
+                if (!sized_ok) {
+                    close(shm_fd); shm_fd = -1;
+                    if (!recovered_stale) { recovered_stale = true; shm_unlink(shm_name.c_str()); continue; }
+                    return;
+                }
+            } else {
+                return;
+            }
+
+            void* p = mmap(nullptr, sizeof(FgMetalReflexShm), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+            if (p == MAP_FAILED) {
+                close(shm_fd); shm_fd = -1;
+                if (created) shm_unlink(shm_name.c_str());
+                return;
+            }
+            shm = static_cast<FgMetalReflexShm*>(p);
+            owns_shm = created;
+            if (created) {
+                std::memset(shm, 0, sizeof(FgMetalReflexShm));
+                shm->version = FGMETAL_REFLEX_SHM_VERSION;
+                shm->host_pid = static_cast<std::uint32_t>(getpid());
+                shm->sleep_mode.store(static_cast<std::uint32_t>(initial_cfg.low_latency), std::memory_order_relaxed);
+                shm->magic.store(FGMETAL_REFLEX_SHM_MAGIC, std::memory_order_release);
+                return;
+            }
+            bool ready = false;
+            for (int a = 0; a < 25; ++a) {
+                if (shm->magic.load(std::memory_order_acquire) == FGMETAL_REFLEX_SHM_MAGIC &&
+                    shm->version == FGMETAL_REFLEX_SHM_VERSION) {
+                    ready = true; break;
+                }
+                tiny_sleep();
+            }
+            if (ready) return;
+            munmap(shm, sizeof(FgMetalReflexShm)); shm = nullptr;
+            close(shm_fd); shm_fd = -1;
+            if (!recovered_stale) { recovered_stale = true; shm_unlink(shm_name.c_str()); continue; }
             return;
         }
-        void* p = mmap(nullptr, sizeof(FgMetalReflexShm), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-        if (p == MAP_FAILED) {
-            close(shm_fd);
-            shm_fd = -1;
-            return;
-        }
-        shm = static_cast<FgMetalReflexShm*>(p);
-        std::memset(shm, 0, sizeof(FgMetalReflexShm));
-        shm->version = FGMETAL_REFLEX_SHM_VERSION;
-        shm->host_pid = static_cast<std::uint32_t>(getpid());
-        shm->sleep_mode.store(static_cast<std::uint32_t>(config.low_latency), std::memory_order_relaxed);
-        shm->magic.store(FGMETAL_REFLEX_SHM_MAGIC, std::memory_order_release);
     }
 
     void close_reflex_shm() {
-        if (shm) {
-            munmap(shm, sizeof(FgMetalReflexShm));
-            shm = nullptr;
-        }
-        if (shm_fd >= 0) {
-            close(shm_fd);
-            shm_fd = -1;
-        }
-        if (!shm_name.empty()) {
-            shm_unlink(shm_name.c_str());
-            shm_name.clear();
-        }
+        std::lock_guard<std::mutex> lock(shm_mutex);
+        if (shm) { munmap(shm, sizeof(FgMetalReflexShm)); shm = nullptr; }
+        if (shm_fd >= 0) { close(shm_fd); shm_fd = -1; }
+        if (owns_shm && !shm_name.empty()) shm_unlink(shm_name.c_str());
+        owns_shm = false;
+        shm_name.clear();
     }
 
-    void poll_and_publish_reflex_shm(LayerSession& session, RuntimeConfig& cfg) {
-        if (!shm || shm->magic.load(std::memory_order_acquire) != FGMETAL_REFLEX_SHM_MAGIC) return;
+    // Returns true if the game's Wine Reflex shim is actively performing its own sleeps.
+    bool poll_and_publish_reflex_shm(LayerSession& session, RuntimeConfig& cfg) {
+        std::lock_guard<std::mutex> lock(shm_mutex);
+        if (!shm || shm->magic.load(std::memory_order_acquire) != FGMETAL_REFLEX_SHM_MAGIC) return false;
 
-        // 1. Drain new game Reflex markers with seqlock post-read validation
-        //    so ring overflow during heavy hitches can never feed torn entries.
         const std::uint64_t write_seq = shm->marker_write_seq.load(std::memory_order_acquire);
         if (write_seq > shm_marker_read_seq) {
             const std::uint64_t start = (write_seq - shm_marker_read_seq >= FGMETAL_REFLEX_MARKER_RING)
-                                            ? (write_seq - (FGMETAL_REFLEX_MARKER_RING - 1u))
-                                            : shm_marker_read_seq;
+                                            ? (write_seq - (FGMETAL_REFLEX_MARKER_RING - 1u)) : shm_marker_read_seq;
             for (std::uint64_t seq = start; seq < write_seq; ++seq) {
-                const FgMetalReflexMarkerEntry local = shm->markers[seq % FGMETAL_REFLEX_MARKER_RING];
+                const auto& entry = shm->markers[seq % FGMETAL_REFLEX_MARKER_RING];
+                const std::uint64_t fid = entry.frame_id.load(std::memory_order_relaxed);
+                const std::int64_t ts = entry.timestamp_ns.load(std::memory_order_relaxed);
+                const std::uint32_t kind = entry.kind.load(std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_acquire);
-                const std::uint64_t verify_seq = shm->marker_write_seq.load(std::memory_order_acquire);
-                if (verify_seq - seq >= FGMETAL_REFLEX_MARKER_RING) {
-                    // Writer lapped this slot while we copied it; discard torn sample.
-                    continue;
-                }
-                if (local.kind <= FGMETAL_MARKER_FG_INTERPOLATED_PRESENT) {
-                    session.low_latency.note_marker(
-                        local.frame_id,
-                        static_cast<pacing::LatencyMarkerKind>(local.kind),
-                        local.timestamp_ns);
+                if (shm->marker_write_seq.load(std::memory_order_acquire) - seq >= FGMETAL_REFLEX_MARKER_RING) continue;
+                if (kind <= FGMETAL_MARKER_FG_INTERPOLATED_PRESENT) {
+                    session.low_latency.note_marker(fid, static_cast<pacing::LatencyMarkerKind>(kind), ts);
                 }
             }
             shm_marker_read_seq = write_seq;
         }
 
-        // 2. Honor game-side Reflex SetSleepMode toggles dynamically.
         const std::uint64_t gen = shm->sleep_mode_gen.load(std::memory_order_acquire);
         if (gen != shm_last_sleep_gen) {
             shm_last_sleep_gen = gen;
-            const std::uint32_t m = std::min<std::uint32_t>(
-                shm->sleep_mode.load(std::memory_order_relaxed), 2u);
-            cfg.low_latency = static_cast<pacing::LowLatencyMode>(m);
-            std::lock_guard<std::mutex> lock(config_mutex);
+            cfg.low_latency = static_cast<pacing::LowLatencyMode>(
+                std::min<std::uint32_t>(shm->sleep_mode.load(std::memory_order_relaxed), 2u));
+            std::lock_guard<std::mutex> clock(config_mutex);
             config.low_latency = cfg.low_latency;
         }
         const std::uint32_t min_us = shm->min_interval_us.load(std::memory_order_relaxed);
-        if (min_us > 0u && cfg.explicit_fps_cap <= 0.0) {
-            cfg.explicit_fps_cap = 1e6 / static_cast<double>(min_us);
+        if (min_us > 0u && cfg.explicit_fps_cap <= 0.0) cfg.explicit_fps_cap = 1e6 / static_cast<double>(min_us);
+
+        // Sync LowLatencyController config BEFORE computing the recommended Reflex sleep.
+        {
+            std::lock_guard<std::mutex> slock(session.mutex);
+            session.sync_low_latency_config_locked(cfg, cfg.enabled && session.has_prev_frame);
         }
 
-        // 3. Publish live telemetry back to Wine Reflex GetLatency / Sleep.
+        const std::uint64_t sleep_reqs = shm->sleep_requests.load(std::memory_order_relaxed);
+        const bool wine_reflex_sleeping = (sleep_reqs != shm_last_sleep_requests);
+        shm_last_sleep_requests = sleep_reqs;
+
         const auto tel = session.low_latency.telemetry();
+        std::int64_t rec_sleep_ns = tel.last_sleep_ns;
+        if (wine_reflex_sleeping && cfg.low_latency != pacing::LowLatencyMode::off) {
+            rec_sleep_ns = session.low_latency.compute_pre_frame_sleep_ns(steady_now_ns());
+        }
         shm->fg_active.store(cfg.enabled ? 1u : 0u, std::memory_order_relaxed);
-        shm->recommended_sleep_us.store(
-            static_cast<std::uint32_t>(std::max<std::int64_t>(0, tel.last_sleep_ns / 1000)),
-            std::memory_order_relaxed);
-        shm->gpu_frame_time_us.store(
-            static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.gpu_frame_time_ema_ns / 1000)),
-            std::memory_order_relaxed);
-        shm->fg_gpu_time_us.store(
-            static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.fg_gpu_time_ema_ns / 1000)),
-            std::memory_order_relaxed);
-        shm->queue_wait_us.store(
-            static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.estimated_render_queue_ns / 1000)),
-            std::memory_order_relaxed);
-        shm->sim_to_present_p50_us.store(
-            static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.sim_to_present_p50_ns / 1000)),
-            std::memory_order_relaxed);
+        shm->recommended_sleep_us.store(static_cast<std::uint32_t>(std::max<std::int64_t>(0, rec_sleep_ns / 1000)), std::memory_order_relaxed);
+        shm->gpu_frame_time_us.store(static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.gpu_frame_time_ema_ns / 1000)), std::memory_order_relaxed);
+        shm->fg_gpu_time_us.store(static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.fg_gpu_time_ema_ns / 1000)), std::memory_order_relaxed);
+        shm->queue_wait_us.store(static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.estimated_render_queue_ns / 1000)), std::memory_order_relaxed);
+        shm->sim_to_present_p50_us.store(static_cast<std::uint64_t>(std::max<std::int64_t>(0, tel.sim_to_present_p50_ns / 1000)), std::memory_order_relaxed);
         shm->frames_paced.store(tel.frames_paced, std::memory_order_relaxed);
+        return wine_reflex_sleeping;
     }
 
     std::shared_ptr<LayerSession> get_or_create_session(CAMetalLayer* layer) {
         if (!layer) return nullptr;
         const void* key = (__bridge const void*)layer;
         std::lock_guard<std::mutex> lock(state_mutex);
-        auto it = sessions.find(key);
-        if (it != sessions.end()) {
-            // Guard against pointer-address reuse after a previous CAMetalLayer deallocated.
+        if (auto it = sessions.find(key); it != sessions.end()) {
             if (it->second->owner_layer == layer) return it->second;
             sessions.erase(it);
         }
         prune_dead_entries_locked();
         auto sess = std::make_shared<LayerSession>();
         sess->owner_layer = layer;
-        sess->refresh_hz = query_layer_refresh_hz(layer);
+        sess->refresh_hz = query_layer_refresh_hz();
         sessions.emplace(key, sess);
         return sess;
     }
 
     std::shared_ptr<LayerSession> find_session(CAMetalLayer* layer) const {
         if (!layer) return nullptr;
-        const void* key = (__bridge const void*)layer;
         std::lock_guard<std::mutex> lock(state_mutex);
-        auto it = sessions.find(key);
-        if (it != sessions.end() && it->second->owner_layer == layer) {
-            return it->second;
-        }
-        return nullptr;
+        auto it = sessions.find((__bridge const void*)layer);
+        return (it != sessions.end() && it->second->owner_layer == layer) ? it->second : nullptr;
     }
 };
 
-InjectRuntime& InjectRuntime::shared() {
-    static InjectRuntime instance;
-    return instance;
+std::shared_ptr<InjectRuntime::Impl> InjectRuntime::snapshot_impl() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    return impl_;
 }
 
-InjectRuntime::~InjectRuntime() {
-    shutdown();
-}
+// Immortal singleton prevents __cxa_atexit static-destruction UAF while swizzled hooks remain active.
+InjectRuntime& InjectRuntime::shared() { static auto* instance = new InjectRuntime(); return *instance; }
+InjectRuntime::~InjectRuntime() { shutdown(); }
 
 void InjectRuntime::initialize(RuntimeConfig config) {
-    if (!impl_) {
-        impl_ = new Impl();
-    }
+    std::shared_ptr<Impl> impl;
     {
-        std::lock_guard<std::mutex> lock(impl_->config_mutex);
-        impl_->config = std::move(config);
+        std::lock_guard<std::mutex> lock(impl_mutex_);
+        if (!impl_) impl_ = std::make_shared<Impl>();
+        impl = impl_;
     }
-    impl_->init_reflex_shm();
+    RuntimeConfig cfg_copy;
+    {
+        std::lock_guard<std::mutex> lock(impl->config_mutex);
+        impl->config = std::move(config);
+        cfg_copy = impl->config;
+    }
+    impl->init_reflex_shm(cfg_copy);
 }
 
 void InjectRuntime::shutdown() {
-    if (!impl_) return;
-    impl_->close_reflex_shm();
+    std::shared_ptr<Impl> impl;
     {
-        std::lock_guard<std::mutex> lock(impl_->state_mutex);
-        impl_->pending_captures.clear();
-        impl_->texture_to_layer.clear();
-        impl_->drawable_to_layer.clear();
-        impl_->sessions.clear();
+        std::lock_guard<std::mutex> lock(impl_mutex_);
+        impl = std::move(impl_);
     }
-    delete impl_;
-    impl_ = nullptr;
+    if (!impl) return;
+    impl->close_reflex_shm();
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    impl->pending_captures.clear();
+    impl->texture_to_layer.clear();
+    impl->drawable_to_layer.clear();
+    impl->sessions.clear();
 }
 
 RuntimeConfig InjectRuntime::config() const {
-    if (!impl_) return {};
-    std::lock_guard<std::mutex> lock(impl_->config_mutex);
-    return impl_->config;
+    auto impl = snapshot_impl();
+    if (!impl) return {};
+    std::lock_guard<std::mutex> lock(impl->config_mutex);
+    return impl->config;
 }
 
 void InjectRuntime::set_enabled(bool enabled) {
-    if (!impl_) return;
-    {
-        std::lock_guard<std::mutex> lock(impl_->config_mutex);
-        impl_->config.enabled = enabled;
-    }
-    std::lock_guard<std::mutex> slock(impl_->state_mutex);
-    for (auto& [_, sess] : impl_->sessions) {
+    auto impl = snapshot_impl();
+    if (!impl) return;
+    { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.enabled = enabled; }
+    std::lock_guard<std::mutex> slock(impl->state_mutex);
+    for (auto& [_, sess] : impl->sessions) {
         std::lock_guard<std::mutex> l(sess->mutex);
         sess->needs_history_reset = true;
     }
 }
 
 void InjectRuntime::set_low_latency_mode(pacing::LowLatencyMode mode) {
-    if (!impl_) return;
+    auto impl = snapshot_impl();
+    if (!impl) return;
     RuntimeConfig cfg;
-    {
-        std::lock_guard<std::mutex> lock(impl_->config_mutex);
-        impl_->config.low_latency = mode;
-        cfg = impl_->config;
-    }
-    std::lock_guard<std::mutex> slock(impl_->state_mutex);
-    for (auto& [_, sess] : impl_->sessions) {
+    { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.low_latency = mode; cfg = impl->config; }
+    std::lock_guard<std::mutex> slock(impl->state_mutex);
+    for (auto& [_, sess] : impl->sessions) {
         std::lock_guard<std::mutex> l(sess->mutex);
         sess->sync_low_latency_config_locked(cfg, cfg.enabled);
     }
 }
 
 void InjectRuntime::set_hud_overlay(bool enabled) {
-    if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->config_mutex);
-    impl_->config.hud_overlay = enabled;
+    if (auto impl = snapshot_impl()) { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.hud_overlay = enabled; }
 }
-
 void InjectRuntime::set_zsad(bool enabled) {
-    if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->config_mutex);
-    impl_->config.use_zsad = enabled;
+    if (auto impl = snapshot_impl()) { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.use_zsad = enabled; }
 }
-
 void InjectRuntime::set_explicit_fps_cap(double fps) {
-    if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->config_mutex);
-    impl_->config.explicit_fps_cap = std::max(0.0, fps);
+    if (auto impl = snapshot_impl()) {
+        std::lock_guard<std::mutex> lock(impl->config_mutex);
+        impl->config.explicit_fps_cap = (std::isfinite(fps) && fps > 0.0) ? fps : 0.0;
+    }
 }
-
 void InjectRuntime::set_hud_protection(bool enabled) {
-    if (!impl_) return;
-    std::lock_guard<std::mutex> lock(impl_->config_mutex);
-    impl_->config.hud_protection = enabled;
+    if (auto impl = snapshot_impl()) { std::lock_guard<std::mutex> lock(impl->config_mutex); impl->config.hud_protection = enabled; }
 }
 
 void InjectRuntime::on_next_drawable_enter(CAMetalLayer* layer) {
-    if (!impl_ || !layer) return;
-
+    auto impl = snapshot_impl();
+    if (!impl || !layer) return;
     {
         InternalHookGuard guard;
-        if (layer.framebufferOnly) {
-            layer.framebufferOnly = NO;
-        }
-        if (layer.maximumDrawableCount < 3) {
-            layer.maximumDrawableCount = 3;
-        }
+        if (layer.framebufferOnly) layer.framebufferOnly = NO;
+        if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
     }
-
-    auto sess = impl_->get_or_create_session(layer);
+    auto sess = impl->get_or_create_session(layer);
     if (!sess) return;
 
     RuntimeConfig cfg = config();
-    impl_->poll_and_publish_reflex_shm(*sess, cfg);
+    const bool wine_sleeping = impl->poll_and_publish_reflex_shm(*sess, cfg);
     {
         std::lock_guard<std::mutex> lock(sess->mutex);
         sess->sync_low_latency_config_locked(cfg, cfg.enabled && sess->has_prev_frame);
     }
-
-    if (cfg.low_latency != pacing::LowLatencyMode::off) {
+    // Avoid double-sleeping when Wine Reflex NvAPI_D3D_Sleep already sleeps the game loop.
+    if (!wine_sleeping && cfg.low_latency != pacing::LowLatencyMode::off) {
         sess->low_latency.sleep_before_frame_start();
     }
-    const std::uint64_t next_seq = sess->sequence_counter.load(std::memory_order_relaxed) + 1u;
-    sess->low_latency.note_marker(next_seq, pacing::LatencyMarkerKind::simulation_start, steady_now_ns());
+    sess->low_latency.note_marker(sess->sequence_counter.load(std::memory_order_relaxed) + 1u,
+                                  pacing::LatencyMarkerKind::simulation_start, steady_now_ns());
 }
 
 void InjectRuntime::on_next_drawable_exit(CAMetalLayer* layer, id<CAMetalDrawable> drawable) {
-    if (!impl_ || !layer || !drawable) return;
+    auto impl = snapshot_impl();
+    if (!impl || !layer || !drawable) return;
     id<MTLTexture> tex = drawable.texture;
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->texture_to_layer.size() > 256 || impl_->drawable_to_layer.size() > 256) {
-        impl_->prune_dead_entries_locked();
-    }
-    impl_->drawable_to_layer[(__bridge const void*)drawable] = WeakLayerRef{layer};
-    if (tex) {
-        impl_->texture_to_layer[(__bridge const void*)tex] = WeakLayerRef{layer};
-    }
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    if (impl->texture_to_layer.size() > 256 || impl->drawable_to_layer.size() > 256) impl->prune_dead_entries_locked();
+    impl->drawable_to_layer[(__bridge const void*)drawable] = WeakLayerRef{layer};
+    if (tex) impl->texture_to_layer[(__bridge const void*)tex] = WeakLayerRef{layer};
 }
 
 void InjectRuntime::on_drawable_size_changed(CAMetalLayer* layer, CGSize new_size) {
-    (void)new_size;
-    if (!impl_ || !layer) return;
-    auto sess = impl_->find_session(layer);
+    auto impl = snapshot_impl();
+    if (!impl || !layer) return;
+    auto sess = impl->find_session(layer);
     if (!sess) return;
+    const bool valid_dims = std::isfinite(new_size.width) && std::isfinite(new_size.height) &&
+                            new_size.width >= 0.0 && new_size.height >= 0.0 &&
+                            new_size.width <= 65536.0 && new_size.height <= 65536.0;
+    const auto nw = valid_dims ? static_cast<std::uint32_t>(std::lround(new_size.width)) : 0u;
+    const auto nh = valid_dims ? static_cast<std::uint32_t>(std::lround(new_size.height)) : 0u;
     std::lock_guard<std::mutex> lock(sess->mutex);
+    // Ignore redundant per-frame setDrawableSize: calls with unchanged dimensions or already-reset (0,0).
+    if (nw == sess->width && nh == sess->height) return;
     sess->reset_capture_ring_locked();
     sess->resize_resets.fetch_add(1, std::memory_order_relaxed);
 }
 
 CAMetalLayer* InjectRuntime::layer_for_texture(id<MTLTexture> texture) {
-    if (!impl_ || !texture) return nil;
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    auto it = impl_->texture_to_layer.find((__bridge const void*)texture);
-    if (it == impl_->texture_to_layer.end()) return nil;
+    auto impl = snapshot_impl();
+    if (!impl || !texture) return nil;
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    auto it = impl->texture_to_layer.find((__bridge const void*)texture);
+    if (it == impl->texture_to_layer.end()) return nil;
     CAMetalLayer* strong = it->second.layer;
-    if (!strong) impl_->texture_to_layer.erase(it);
+    if (!strong) impl->texture_to_layer.erase(it);
     return strong;
 }
 
 CAMetalLayer* InjectRuntime::layer_for_drawable(id<CAMetalDrawable> drawable) {
-    if (!impl_ || !drawable) return nil;
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    auto it = impl_->drawable_to_layer.find((__bridge const void*)drawable);
-    if (it == impl_->drawable_to_layer.end()) return nil;
+    auto impl = snapshot_impl();
+    if (!impl || !drawable) return nil;
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    auto it = impl->drawable_to_layer.find((__bridge const void*)drawable);
+    if (it == impl->drawable_to_layer.end()) return nil;
     CAMetalLayer* strong = it->second.layer;
-    if (!strong) impl_->drawable_to_layer.erase(it);
+    if (!strong) impl->drawable_to_layer.erase(it);
     return strong;
 }
 
 bool InjectRuntime::should_intercept_present(CAMetalLayer* layer, id<CAMetalDrawable> drawable) {
-    if (!impl_ || !layer || !drawable) return false;
+    auto impl = snapshot_impl();
+    if (!impl || !layer || !drawable) return false;
     RuntimeConfig cfg = config();
     if (!cfg.enabled) return false;
     id<MTLTexture> tex = drawable.texture;
-    if (!tex) return false;
-    auto sess = impl_->find_session(layer);
+    if (!tex || !classify_metal_format(tex.pixelFormat).supported) return false;
+    auto sess = impl->find_session(layer);
     if (!sess) return false;
-
-    ColorSpace cs{};
-    AlphaMode am{};
-    FrameColorMetadata meta{};
-    bool supported = false;
-    classify_metal_format(tex.pixelFormat, cs, am, meta, supported);
-    if (!supported) return false;
-
     std::lock_guard<std::mutex> lock(sess->mutex);
-    return sess->has_prev_frame &&
-           sess->width == static_cast<std::uint32_t>(tex.width) &&
-           sess->height == static_cast<std::uint32_t>(tex.height) &&
-           sess->pixel_format == tex.pixelFormat;
+    return sess->has_prev_frame && sess->width == static_cast<std::uint32_t>(tex.width) &&
+           sess->height == static_cast<std::uint32_t>(tex.height) && sess->pixel_format == tex.pixelFormat;
 }
 
-CapturedDrawableInfo InjectRuntime::capture_on_metal3_commit(CAMetalLayer* layer,
-                                                             id<MTLCommandBuffer> cb,
-                                                             id<CAMetalDrawable> drawable) {
+CapturedDrawableInfo InjectRuntime::capture_on_metal3_commit(CAMetalLayer* layer, id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     CapturedDrawableInfo out{};
-    if (!impl_ || !layer || !cb || !drawable) return out;
+    auto impl = snapshot_impl();
+    if (!impl || !layer || !cb || !drawable || !drawable.texture) return out;
     id<MTLTexture> src_tex = drawable.texture;
-    if (!src_tex) return out;
-
-    auto sess = impl_->get_or_create_session(layer);
+    auto sess = impl->get_or_create_session(layer);
     if (!sess) return out;
     RuntimeConfig cfg = config();
-
-    id<MTLTexture> dst_view = nil;
-    id<MTLSharedEvent> cap_ev = nil;
-    std::uint64_t cap_val = 0;
-    std::uint32_t slot = 0;
-    std::uint64_t seq = 0;
     const std::int64_t submit_ns = steady_now_ns();
 
+    std::uint32_t slot = 0;
+    std::uint64_t cap_val = 0, seq = 0;
     {
+        // Hold sess->mutex across slot selection, lightweight blit encoding, and event signaling
+        // so concurrent captures or resizes cannot race on slots or capture_event ordering.
         std::lock_guard<std::mutex> lock(sess->mutex);
         id<MTLDevice> dev = layer.device ? layer.device : src_tex.device;
-        if (!sess->ensure_device_locked(dev, cfg) || !sess->ensure_capture_ring_locked(src_tex)) {
-            return out;
-        }
-        slot = sess->next_slot;
-        sess->next_slot = (sess->next_slot + 1u) % LayerSession::kCaptureRingSize;
-        if (sess->has_prev_frame && slot == sess->prev_slot) {
-            slot = (slot + 1u) % LayerSession::kCaptureRingSize;
-            sess->next_slot = (slot + 1u) % LayerSession::kCaptureRingSize;
-        }
-        cap_val = sess->next_capture_value++;
-        seq = sess->sequence_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (!sess->ensure_device_locked(dev, cfg) || !sess->ensure_capture_ring_locked(src_tex)) return out;
+        slot = sess->peek_capture_slot_locked();
+        id<MTLTexture> dst_view = sess->capture_ring_views[slot];
+        id<MTLSharedEvent> cap_ev = sess->capture_event;
 
-        std::int64_t ts_ns = submit_ns;
-        if (ts_ns <= sess->last_frame_ts_ns) {
-            ts_ns = sess->last_frame_ts_ns + 1'000'000;
-        }
-        if (sess->last_frame_ts_ns > 0) {
-            const double dt = static_cast<double>(ts_ns - sess->last_frame_ts_ns) * 1e-9;
-            if (dt > 0.002 && dt < 0.25) {
-                sess->ema_source_period_sec = 0.85 * sess->ema_source_period_sec + 0.15 * dt;
-            }
-        }
-        sess->last_frame_ts_ns = ts_ns;
-        sess->slot_capture_val[slot] = cap_val;
-        sess->slot_sequence[slot] = seq;
-        sess->slot_timestamp_ns[slot] = ts_ns;
-
-        dst_view = sess->capture_ring_views[slot];
-        cap_ev = sess->capture_event;
-    }
-
-    {
         InternalHookGuard guard;
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (!blit) return out;
-        [blit copyFromTexture:src_tex
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(src_tex.width, src_tex.height, 1)
-                    toTexture:dst_view
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        cap_val = sess->next_capture_value++;
+        seq = sess->sequence_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+        sess->commit_capture_slot_locked(slot, cap_val, seq, submit_ns);
+        [blit copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src_tex.width, src_tex.height, 1) toTexture:dst_view
+             destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
         [cb encodeSignalEvent:cap_ev value:cap_val];
-
         std::weak_ptr<LayerSession> weak_sess = sess;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             if (auto s = weak_sess.lock()) {
                 const std::int64_t gs = media_sec_to_steady_ns(completed.GPUStartTime);
                 const std::int64_t ge = media_sec_to_steady_ns(completed.GPUEndTime);
-                if (ge > gs && gs > 0) {
-                    s->low_latency.note_gpu_completed(seq, gs, ge, 0);
-                }
+                if (ge > gs && gs > 0) s->low_latency.note_gpu_completed(seq, gs, ge, 0);
             }
         }];
     }
-
     sess->low_latency.note_frame_submitted(seq, submit_ns);
     sess->metal3_captures.fetch_add(1, std::memory_order_relaxed);
-
-    out.slot = slot;
-    out.capture_event_value = cap_val;
-    out.submit_ns = submit_ns;
-    out.is_metal4 = false;
-    out.valid = true;
-    return out;
+    return {slot, cap_val, submit_ns, false, false, true};
 }
 
-CapturedDrawableInfo InjectRuntime::capture_on_metal4_signal_drawable(CAMetalLayer* layer,
-                                                                      id<MTL4CommandQueue> queue4,
-                                                                      id<CAMetalDrawable> drawable) {
+CapturedDrawableInfo InjectRuntime::capture_on_metal4_signal_drawable(
+    CAMetalLayer* layer, id<MTL4CommandQueue> queue4, id<CAMetalDrawable> drawable) {
     CapturedDrawableInfo out{};
-    if (!impl_ || !layer || !queue4 || !drawable) return out;
+    auto impl = snapshot_impl();
+    if (!impl || !layer || !queue4 || !drawable || !drawable.texture) return out;
     id<MTLTexture> src_tex = drawable.texture;
-    if (!src_tex) return out;
-
-    auto sess = impl_->get_or_create_session(layer);
+    auto sess = impl->get_or_create_session(layer);
     if (!sess) return out;
     RuntimeConfig cfg = config();
-
-    id<MTLTexture> dst_view = nil;
-    id<MTLSharedEvent> cap_ev = nil;
-    id<MTL4CommandBuffer> cap_cb = nil;
-    id<MTL4CommandAllocator> cap_alloc = nil;
-    id<MTLResidencySet> cap_rs = nil;
-    std::uint64_t cap_val = 0;
-    std::uint32_t slot = 0;
-    std::uint64_t seq = 0;
-    bool will_intercept = false;
     const std::int64_t submit_ns = steady_now_ns();
+    const bool fmt_ok = classify_metal_format(src_tex.pixelFormat).supported;
 
-    ColorSpace cs{};
-    AlphaMode am{};
-    FrameColorMetadata meta{};
-    bool format_supported = false;
-    classify_metal_format(src_tex.pixelFormat, cs, am, meta, format_supported);
+    std::uint32_t slot = 0;
+    std::uint64_t cap_val = 0, seq = 0;
+    bool will_intercept = false;
 
     {
+        // Hold sess->mutex across allocator selection, capture encode, queue4 commit, and signalEvent
+        // so concurrent threads cannot double-claim an allocator or signal capture_event out of order.
         std::lock_guard<std::mutex> lock(sess->mutex);
         id<MTLDevice> dev = layer.device ? layer.device : src_tex.device;
-        if (!sess->ensure_device_locked(dev, cfg) ||
-            !sess->ensure_capture_ring_locked(src_tex) ||
-            !sess->ensure_mtl4_capture_locked(src_tex)) {
-            return out;
-        }
+        if (!sess->ensure_device_locked(dev, cfg) || !sess->ensure_capture_ring_locked(src_tex) ||
+            !sess->ensure_mtl4_slots_locked()) return out;
 
-        // Select a Metal 4 capture slot whose prior GPU commit has ALREADY finished.
-        // Never reset a live allocator while GPU commands from it are still executing!
-        const std::uint64_t signaled = sess->capture_event.signaledValue;
         Mtl4CaptureSlot* chosen = nullptr;
+        std::uint32_t chosen_idx = 0;
+        const std::uint64_t signaled = sess->capture_event.signaledValue;
         for (std::uint32_t step = 0; step < LayerSession::kMtl4CaptureSlots; ++step) {
             const std::uint32_t idx = (sess->mtl4_slot_cursor + step) % LayerSession::kMtl4CaptureSlots;
-            if (signaled >= sess->mtl4_slots[idx].signaled_value) {
-                chosen = &sess->mtl4_slots[idx];
-                sess->mtl4_slot_cursor = (idx + 1u) % LayerSession::kMtl4CaptureSlots;
-                break;
-            }
+            if (signaled >= sess->mtl4_slots[idx].signaled_value) { chosen = &sess->mtl4_slots[idx]; chosen_idx = idx; break; }
         }
-        if (!chosen) {
-            // Extreme worst-case stall (>8 frames backed up on GPU): fail open cleanly
-            // without corrupting live Metal 4 command memory or blocking the game thread.
-            sess->fail_open_frames.fetch_add(1, std::memory_order_relaxed);
-            return out;
-        }
+        if (!chosen) { sess->fail_open_frames.fetch_add(1, std::memory_order_relaxed); return out; }
 
-        will_intercept = cfg.enabled && format_supported && sess->has_prev_frame &&
+        slot = sess->peek_capture_slot_locked();
+        id<MTLTexture> dst_view = sess->capture_ring_views[slot];
+        if (!chosen->residency_set || chosen->cached_src != src_tex || chosen->cached_dst != dst_view) {
+            MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+            rsd.initialCapacity = 4;
+            id<MTLResidencySet> fresh = [dev newResidencySetWithDescriptor:rsd error:nil];
+            if (!fresh) return out;
+            [fresh addAllocation:src_tex];
+            [fresh addAllocation:dst_view];
+            [fresh commit];
+            chosen->residency_set = fresh;
+            chosen->cached_src = src_tex;
+            chosen->cached_dst = dst_view;
+        }
+        will_intercept = cfg.enabled && fmt_ok && sess->has_prev_frame &&
                          sess->width == static_cast<std::uint32_t>(src_tex.width) &&
                          sess->height == static_cast<std::uint32_t>(src_tex.height) &&
                          sess->pixel_format == src_tex.pixelFormat;
+        id<MTLSharedEvent> cap_ev = sess->capture_event;
+        id<MTL4CommandBuffer> cap_cb = chosen->cb;
+        id<MTL4CommandAllocator> cap_alloc = chosen->alloc;
+        id<MTLResidencySet> cap_rs = chosen->residency_set;
 
-        slot = sess->next_slot;
-        sess->next_slot = (sess->next_slot + 1u) % LayerSession::kCaptureRingSize;
-        if (sess->has_prev_frame && slot == sess->prev_slot) {
-            slot = (slot + 1u) % LayerSession::kCaptureRingSize;
-            sess->next_slot = (slot + 1u) % LayerSession::kCaptureRingSize;
-        }
-        cap_val = sess->next_capture_value++;
-        chosen->signaled_value = cap_val;
-        seq = sess->sequence_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
-
-        std::int64_t ts_ns = submit_ns;
-        if (ts_ns <= sess->last_frame_ts_ns) {
-            ts_ns = sess->last_frame_ts_ns + 1'000'000;
-        }
-        if (sess->last_frame_ts_ns > 0) {
-            const double dt = static_cast<double>(ts_ns - sess->last_frame_ts_ns) * 1e-9;
-            if (dt > 0.002 && dt < 0.25) {
-                sess->ema_source_period_sec = 0.85 * sess->ema_source_period_sec + 0.15 * dt;
-            }
-        }
-        sess->last_frame_ts_ns = ts_ns;
-        sess->slot_capture_val[slot] = cap_val;
-        sess->slot_sequence[slot] = seq;
-        sess->slot_timestamp_ns[slot] = ts_ns;
-
-        dst_view = sess->capture_ring_views[slot];
-        cap_ev = sess->capture_event;
-        cap_cb = chosen->cb;
-        cap_alloc = chosen->alloc;
-        cap_rs = sess->mtl4_capture_residency;
-    }
-
-    {
         InternalHookGuard guard;
         [cap_alloc reset];
         [cap_cb beginCommandBufferWithAllocator:cap_alloc];
         [cap_cb useResidencySet:cap_rs];
         id<MTL4ComputeCommandEncoder> comp = [cap_cb computeCommandEncoder];
-        if (!comp) {
-            [cap_cb endCommandBuffer];
-            return out;
-        }
-        // Metal 4 inter-CB consumer barrier: strictly wait for the game's render/compute
-        // passes committed earlier on `queue4` to finish writing `src_tex` before copying!
-        [comp barrierAfterQueueStages:MTLStageAll
-                         beforeStages:MTLStageBlit
-                    visibilityOptions:MTL4VisibilityOptionDevice];
+        if (!comp) { [cap_cb endCommandBuffer]; return out; }
+
+        cap_val = sess->next_capture_value++;
+        seq = sess->sequence_counter.fetch_add(1, std::memory_order_relaxed) + 1u;
+        chosen->signaled_value = cap_val;
+        sess->mtl4_slot_cursor = (chosen_idx + 1u) % LayerSession::kMtl4CaptureSlots;
+        sess->commit_capture_slot_locked(slot, cap_val, seq, submit_ns);
+
+        [comp barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [comp copyFromTexture:src_tex toTexture:dst_view];
         [comp endEncoding];
         [cap_cb endCommandBuffer];
 
         MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
         std::weak_ptr<LayerSession> weak_sess = sess;
-        // Retain cap_rs and dst_view through GPU execution so a concurrent resize never
-        // frees residency while this capture CB is still in flight.
+        id<MTL4CommandAllocator> keep_alloc = cap_alloc;
+        id<MTL4CommandBuffer> keep_cb = cap_cb;
         id<MTLResidencySet> keep_rs = cap_rs;
-        id<MTLTexture> keep_dst = dst_view;
-        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-            (void)keep_rs;
-            (void)keep_dst;
+        id<MTLTexture> keep_src = src_tex, keep_dst = dst_view;
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+            (void)keep_alloc; (void)keep_cb; (void)keep_rs; (void)keep_src; (void)keep_dst;
             if (auto s = weak_sess.lock()) {
-                const std::int64_t gs = media_sec_to_steady_ns(feedback.GPUStartTime);
-                const std::int64_t ge = media_sec_to_steady_ns(feedback.GPUEndTime);
-                if (ge > gs && gs > 0) {
-                    s->low_latency.note_gpu_completed(seq, gs, ge, 0);
-                }
+                const std::int64_t gs = media_sec_to_steady_ns(fb.GPUStartTime);
+                const std::int64_t ge = media_sec_to_steady_ns(fb.GPUEndTime);
+                if (ge > gs && gs > 0) s->low_latency.note_gpu_completed(seq, gs, ge, 0);
             }
         }];
-        id<MTL4CommandBuffer> cbs[1] = {cap_cb};
-        [queue4 commit:cbs count:1 options:opts];
+        [queue4 commit:&cap_cb count:1 options:opts];
         [queue4 signalEvent:cap_ev value:cap_val];
     }
 
     sess->low_latency.note_frame_submitted(seq, submit_ns);
     sess->metal4_captures.fetch_add(1, std::memory_order_relaxed);
-
-    out.slot = slot;
-    out.capture_event_value = cap_val;
-    out.submit_ns = submit_ns;
-    out.is_metal4 = true;
-    out.suppressed_signal_drawable = will_intercept;
-    out.valid = true;
-    return out;
+    return {slot, cap_val, submit_ns, true, will_intercept, true};
 }
 
-void InjectRuntime::store_pending_drawable_capture(id<CAMetalDrawable> drawable,
-                                                   CAMetalLayer* layer,
-                                                   const CapturedDrawableInfo& info) {
-    if (!impl_ || !drawable || !layer || !info.valid) return;
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    const std::uint64_t seq = ++impl_->pending_seq;
-    if (impl_->pending_captures.size() > 64) {
-        impl_->prune_dead_entries_locked();
-    }
-    impl_->pending_captures[(__bridge const void*)drawable] = PendingDrawableRecord{layer, info, seq};
+void InjectRuntime::store_pending_drawable_capture(id<CAMetalDrawable> drawable, CAMetalLayer* layer, const CapturedDrawableInfo& info) {
+    auto impl = snapshot_impl();
+    if (!impl || !drawable || !layer || !info.valid) return;
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    const std::uint64_t seq = ++impl->pending_seq;
+    if (impl->pending_captures.size() > 64) impl->prune_dead_entries_locked();
+    impl->pending_captures[(__bridge const void*)drawable] = PendingDrawableRecord{layer, info, seq};
 }
 
-bool InjectRuntime::take_pending_drawable_capture(id<CAMetalDrawable> drawable,
-                                                  CAMetalLayer** out_layer,
-                                                  CapturedDrawableInfo* out_info) {
-    if (!impl_ || !drawable) return false;
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    auto it = impl_->pending_captures.find((__bridge const void*)drawable);
-    if (it == impl_->pending_captures.end()) return false;
-    CAMetalLayer* strong_layer = it->second.layer;
+bool InjectRuntime::take_pending_drawable_capture(id<CAMetalDrawable> drawable, CAMetalLayer** out_layer, CapturedDrawableInfo* out_info) {
+    auto impl = snapshot_impl();
+    if (!impl || !drawable) return false;
+    std::lock_guard<std::mutex> lock(impl->state_mutex);
+    auto it = impl->pending_captures.find((__bridge const void*)drawable);
+    if (it == impl->pending_captures.end()) return false;
+    CAMetalLayer* strong = it->second.layer;
     CapturedDrawableInfo info = it->second.info;
-    impl_->pending_captures.erase(it);
-    if (!strong_layer) return false;
-    if (out_layer) *out_layer = strong_layer;
+    impl->pending_captures.erase(it);
+    if (!strong) return false;
+    if (out_layer) *out_layer = strong;
     if (out_info) *out_info = info;
     return true;
 }
 
-void InjectRuntime::commit_passthrough_frame(CAMetalLayer* layer,
-                                             id<CAMetalDrawable> drawable,
-                                             const CapturedDrawableInfo& info) {
+void InjectRuntime::commit_passthrough_frame(CAMetalLayer* layer, id<CAMetalDrawable> drawable, const CapturedDrawableInfo& info) {
     (void)drawable;
-    if (!impl_ || !layer || !info.valid) return;
-    auto sess = impl_->find_session(layer);
+    auto impl = snapshot_impl();
+    if (!impl || !layer || !info.valid) return;
+    auto sess = impl->find_session(layer);
     if (!sess) return;
     std::lock_guard<std::mutex> lock(sess->mutex);
     if (info.slot < LayerSession::kCaptureRingSize && sess->capture_ring[info.slot] != nil) {
@@ -1123,349 +929,264 @@ void InjectRuntime::commit_passthrough_frame(CAMetalLayer* layer,
     sess->source_presented.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool InjectRuntime::submit_and_present_async(CAMetalLayer* layer,
-                                             id<CAMetalDrawable> drawable_B,
+bool InjectRuntime::submit_and_present_async(CAMetalLayer* layer, id<CAMetalDrawable> drawable_B,
                                              const CapturedDrawableInfo& info,
                                              id<CAMetalDrawable> (^acquire_drawable)(CAMetalLayer*),
-                                             PresentMode mode,
-                                             double time_or_duration) {
-    if (!impl_ || !layer || !drawable_B || !info.valid) return false;
-    auto sess = impl_->find_session(layer);
-    if (!sess) return false;
+                                             PresentMode mode, double time_or_duration) {
+    auto impl = snapshot_impl();
+    auto sess = (impl && layer) ? impl->find_session(layer) : nullptr;
+    auto fail_open = [&](id<MTLCommandQueue> q, id<MTLSharedEvent> cev, std::uint64_t cval) {
+        if (sess) sess->fail_open_frames.fetch_add(1, std::memory_order_relaxed);
+        if (!drawable_B) return;
+        if (q) {
+            InternalHookGuard guard;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                if (cb) {
+                    if (cev && cval > 0) [cb encodeWaitForEvent:cev value:cval];
+                    present_drawable_on_cb(cb, drawable_B, mode, time_or_duration);
+                    [cb commit];
+                    if (sess) sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        present_drawable_direct(drawable_B, mode, time_or_duration);
+        if (sess) sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    if (!impl || !layer || !drawable_B || !info.valid || !sess) {
+        id<MTLCommandQueue> q = nil;
+        id<MTLSharedEvent> cev = nil;
+        if (sess) { std::lock_guard<std::mutex> l(sess->mutex); q = sess->present_queue; cev = sess->capture_event; }
+        fail_open(q, cev, info.valid ? info.capture_event_value : 0u);
+        return false;
+    }
 
     RuntimeConfig cfg = config();
     id<MTLCommandQueue> pqueue = nil;
-    id<MTLSharedEvent> cap_ev = nil;
-    id<MTLSharedEvent> order_ev = nil;
-    std::uint64_t order_val = 0;
-
-    auto fail_open = [&](id<MTLCommandQueue> q, id<MTLSharedEvent> cev, std::uint64_t cval) {
-        sess->fail_open_frames.fetch_add(1, std::memory_order_relaxed);
-        if (!q) return;
-        InternalHookGuard guard;
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            if (cev && cval > 0) {
-                [cb encodeWaitForEvent:cev value:cval];
-            }
-            if (mode == PresentMode::at_time) {
-                [cb presentDrawable:drawable_B atTime:time_or_duration];
-            } else if (mode == PresentMode::after_minimum_duration) {
-                [cb presentDrawable:drawable_B afterMinimumDuration:time_or_duration];
-            } else {
-                [cb presentDrawable:drawable_B];
-            }
-            [cb commit];
-        }
-        sess->source_presented.fetch_add(1, std::memory_order_relaxed);
-    };
-
+    id<MTLSharedEvent> cap_ev = nil, order_ev = nil;
+    std::uint64_t order_val = 0, b_seq = 0;
     std::shared_ptr<GeneratedFrame> gen_holder;
     id<MTLTexture> m_native_tex = nil;
-    id<MTLTexture> b_capture_tex = nil;
-    metal::EventPoint m_event{};
+    id<MTLRenderPipelineState> blit_pso = nil, overlay_pso = nil;
     double half_period_sec = 0.008;
-    std::uint64_t b_seq = 0;
-    id<MTLRenderPipelineState> blit_pso = nil;
 
     {
         std::unique_lock<std::mutex> lock(sess->mutex);
-        pqueue = sess->present_queue;
-        cap_ev = sess->capture_event;
-        order_ev = sess->present_order_event;
-
-        if (!cfg.enabled || !sess->has_prev_frame || !sess->generator ||
-            info.slot >= LayerSession::kCaptureRingSize ||
-            sess->prev_slot >= LayerSession::kCaptureRingSize ||
-            sess->prev_slot == info.slot ||
-            !sess->capture_ring[sess->prev_slot] ||
-            !sess->capture_ring[info.slot]) {
+        pqueue = sess->present_queue; cap_ev = sess->capture_event; order_ev = sess->present_order_event;
+        const bool bad = !cfg.enabled || !sess->has_prev_frame || !sess->generator ||
+            info.slot >= LayerSession::kCaptureRingSize || sess->prev_slot >= LayerSession::kCaptureRingSize ||
+            sess->prev_slot == info.slot || !sess->capture_ring[sess->prev_slot] || !sess->capture_ring[info.slot];
+        const auto fi = classify_metal_format(sess->pixel_format);
+        if (bad || !fi.supported) {
             if (info.slot < LayerSession::kCaptureRingSize && sess->capture_ring[info.slot]) {
-                sess->prev_slot = info.slot;
-                sess->has_prev_frame = true;
+                sess->prev_slot = info.slot; sess->has_prev_frame = true;
             }
             lock.unlock();
             fail_open(pqueue, cap_ev, info.capture_event_value);
             return false;
         }
 
-        id<MTLTexture> prev_tex = sess->capture_ring[sess->prev_slot];
-        id<MTLTexture> curr_tex = sess->capture_ring[info.slot];
-        b_capture_tex = sess->capture_ring_views[info.slot];
-
-        // Classify using the swapchain's declared format (`sess->pixel_format`) so
-        // sRGB transfer metadata is preserved faithfully even when storage is non-sRGB.
-        ColorSpace cs{};
-        AlphaMode am{};
-        FrameColorMetadata meta{};
-        bool supported = false;
-        classify_metal_format(sess->pixel_format, cs, am, meta, supported);
-        if (!supported) {
-            sess->prev_slot = info.slot;
-            sess->has_prev_frame = true;
+        id<MTLTexture> prev_tex = sess->capture_ring[sess->prev_slot], curr_tex = sess->capture_ring[info.slot];
+        auto wrap_a = sess->fg_device.wrap_texture(prev_tex, fi.cs, fi.alpha, (__bridge const void*)prev_tex);
+        auto wrap_b = sess->fg_device.wrap_texture(curr_tex, fi.cs, fi.alpha, (__bridge const void*)curr_tex);
+        auto dep_res = sess->fg_device.make_event_dependency({cap_ev, info.capture_event_value});
+        if (!wrap_a || !wrap_b || !dep_res) {
+            sess->prev_slot = info.slot; sess->has_prev_frame = true;
             lock.unlock();
             fail_open(pqueue, cap_ev, info.capture_event_value);
             return false;
         }
 
-        auto wrap_a = sess->fg_device.wrap_texture(prev_tex, cs, am, (__bridge const void*)prev_tex);
-        auto wrap_b = sess->fg_device.wrap_texture(curr_tex, cs, am, (__bridge const void*)curr_tex);
-        auto dep_res = sess->fg_device.make_event_dependency(
-            metal::EventPoint{cap_ev, info.capture_event_value});
-        if (!wrap_a.has_value() || !wrap_b.has_value() || !dep_res.has_value()) {
-            sess->prev_slot = info.slot;
-            sess->has_prev_frame = true;
-            lock.unlock();
-            fail_open(pqueue, cap_ev, info.capture_event_value);
-            return false;
-        }
-
-        const std::uint64_t seq_a = sess->slot_sequence[sess->prev_slot];
-        const std::uint64_t seq_b = sess->slot_sequence[info.slot];
+        const std::uint64_t seq_a = sess->slot_sequence[sess->prev_slot], seq_b = sess->slot_sequence[info.slot];
         const std::int64_t ts_a = sess->slot_timestamp_ns[sess->prev_slot];
-        std::int64_t ts_b = sess->slot_timestamp_ns[info.slot];
-        if (ts_b <= ts_a) ts_b = ts_a + 16'666'667;
+        const std::int64_t ts_b = (sess->slot_timestamp_ns[info.slot] > ts_a) ? sess->slot_timestamp_ns[info.slot] : (ts_a + 16'666'667);
         const std::int64_t dur = std::clamp<std::int64_t>(ts_b - ts_a, 1'000'000, 250'000'000);
         b_seq = seq_b;
 
         FrameSubmission sub{};
-        sub.previous.texture = std::move(wrap_a.value());
-        sub.previous.timing.sequence = (seq_a < seq_b) ? seq_a : (seq_b > 0 ? seq_b - 1 : 0);
-        sub.previous.timing.timestamp_ns = ts_a;
-        sub.previous.timing.clock_domain = 1;
-        sub.previous.timing.duration_ns = dur;
-        sub.previous.color_metadata = meta;
-
-        sub.current.texture = std::move(wrap_b.value());
-        sub.current.timing.sequence = seq_b;
-        sub.current.timing.timestamp_ns = ts_b;
-        sub.current.timing.clock_domain = 1;
-        sub.current.timing.duration_ns = dur;
-        sub.current.color_metadata = meta;
-
+        sub.previous = {std::move(*wrap_a), {(seq_a < seq_b) ? seq_a : (seq_b > 0 ? seq_b - 1 : 0), ts_a, 1, dur}, {}, fi.meta};
+        sub.current  = {std::move(*wrap_b), {seq_b, ts_b, 1, dur}, {}, fi.meta};
         sub.interpolation = 0.5f;
         sub.reset_history = sess->needs_history_reset;
-        sub.gpu_dependencies.push_back(std::move(dep_res.value()));
-        sub.hud_options.mode = cfg.hud_protection
-                                   ? HudMode::automatic_protection
-                                   : HudMode::no_hud_knowledge;
+        sub.gpu_dependencies.push_back(std::move(*dep_res));
+        sub.hud_options.mode = cfg.hud_protection ? HudMode::automatic_protection : HudMode::no_hud_knowledge;
 
+        const std::uint32_t prev_slot_used = sess->prev_slot;
         auto gen_res = sess->generator->submit(sub);
-        sess->prev_slot = info.slot;
-        sess->has_prev_frame = true;
-
-        if (!gen_res.has_value()) {
-            log_message("FrameGenerator::submit failed (fail-open): %s",
-                        gen_res.error().message.c_str());
+        sess->prev_slot = info.slot; sess->has_prev_frame = true;
+        if (!gen_res) {
+            log_message("FrameGenerator::submit failed (fail-open): %s", gen_res.error().message.c_str());
             sess->needs_history_reset = true;
             lock.unlock();
             fail_open(pqueue, cap_ev, info.capture_event_value);
             return false;
         }
         sess->needs_history_reset = false;
+        sess->slot_fg_completion[prev_slot_used] = gen_res->completion;
+        sess->slot_fg_completion[info.slot] = gen_res->completion;
+        auto ev_res = sess->fg_device.event_point(*gen_res->completion);
+        if (!ev_res) { lock.unlock(); fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
 
-        auto ev_res = sess->fg_device.event_point(*gen_res.value().completion);
-        if (!ev_res.has_value()) {
-            lock.unlock();
-            fail_open(pqueue, cap_ev, info.capture_event_value);
-            return false;
-        }
-
-        m_native_tex = sess->fg_device.native_texture(gen_res.value().texture);
-        m_event = std::move(ev_res.value());
-        gen_holder = std::make_shared<GeneratedFrame>(std::move(gen_res.value()));
-        order_val = sess->next_present_order_value++;
-
+        m_native_tex = sess->fg_device.native_texture(gen_res->texture);
+        auto m_ev = std::move(*ev_res);
+        gen_holder = std::make_shared<GeneratedFrame>(std::move(*gen_res));
         half_period_sec = std::clamp(sess->ema_source_period_sec * 0.5 - 0.001, 0.003, 0.020);
-        if (cfg.hud_overlay) {
-            if (sess->ensure_blit_pso_locked(drawable_B.texture.pixelFormat)) {
-                blit_pso = sess->blit_pso;
+
+        const MTLPixelFormat dst_fmt = drawable_B.texture.pixelFormat;
+        const bool need_fmt_render = m_native_tex && m_native_tex.pixelFormat != dst_fmt &&
+                                     storage_format_for_capture(dst_fmt) != m_native_tex.pixelFormat;
+        if ((cfg.hud_overlay || need_fmt_render) && sess->ensure_blit_pso_locked(dst_fmt)) {
+            blit_pso = sess->blit_pso;
+            overlay_pso = sess->overlay_only_pso;
+        }
+
+        lock.unlock();
+        InternalHookGuard guard;
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable_M = acquire_drawable ? acquire_drawable(layer) : [layer nextDrawable];
+            if (!drawable_M || !drawable_M.texture || !m_native_tex ||
+                drawable_M.texture.width != m_native_tex.width ||
+                drawable_M.texture.height != m_native_tex.height ||
+                drawable_M.texture.pixelFormat != dst_fmt) {
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
             }
-        }
-    }
+            if (need_fmt_render && blit_pso == nil) {
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
+            }
 
-    InternalHookGuard guard;
-    @autoreleasepool {
-        id<CAMetalDrawable> drawable_M = acquire_drawable ? acquire_drawable(layer) : [layer nextDrawable];
-        if (!drawable_M || !drawable_M.texture || !m_native_tex ||
-            drawable_M.texture.width != m_native_tex.width ||
-            drawable_M.texture.height != m_native_tex.height) {
-            fail_open(pqueue, cap_ev, info.capture_event_value);
-            return false;
-        }
+            const bool use_render_M = (cfg.hud_overlay || need_fmt_render) && blit_pso != nil;
+            id<MTLTexture> src_view = (m_native_tex.pixelFormat == drawable_M.texture.pixelFormat)
+                ? m_native_tex : [m_native_tex newTextureViewWithPixelFormat:drawable_M.texture.pixelFormat];
+            if (!use_render_M && !src_view) {
+                fail_open(pqueue, cap_ev, info.capture_event_value);
+                return false;
+            }
 
-        id<MTLCommandBuffer> cbM = [pqueue commandBuffer];
-        [cbM encodeWaitForEvent:m_event.event value:m_event.value];
+            std::lock_guard<std::mutex> order_lock(sess->present_order_mutex);
+            id<MTLCommandBuffer> cbM = [pqueue commandBuffer];
+            if (!cbM) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
+            [cbM encodeWaitForEvent:m_ev.event value:m_ev.value];
 
-        const bool use_render_M =
-            (cfg.hud_overlay && blit_pso != nil) ||
-            (m_native_tex.pixelFormat != drawable_M.texture.pixelFormat &&
-             storage_format_for_capture(drawable_M.texture.pixelFormat) != m_native_tex.pixelFormat);
-        if (use_render_M && blit_pso != nil) {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = drawable_M.texture;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ren = [cbM renderCommandEncoderWithDescriptor:rpd];
-            PresentOverlayUniforms u{};
-            u.overlay_enabled = cfg.hud_overlay ? 1u : 0u;
-            u.is_interpolated = 1u;
-            u.is_metal4 = (cfg.use_metal4 || info.is_metal4) ? 1u : 0u;
-            u.low_latency_mode = static_cast<std::uint32_t>(cfg.low_latency);
-            [ren setRenderPipelineState:blit_pso];
-            id<MTLTexture> sample_src = (m_native_tex.pixelFormat == drawable_M.texture.pixelFormat)
-                                            ? m_native_tex
-                                            : [m_native_tex newTextureViewWithPixelFormat:drawable_M.texture.pixelFormat];
-            [ren setFragmentTexture:(sample_src ? sample_src : m_native_tex) atIndex:0];
-            [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ren endEncoding];
-        } else {
-            id<MTLBlitCommandEncoder> blit = [cbM blitCommandEncoder];
-            id<MTLTexture> copy_src = (m_native_tex.pixelFormat == drawable_M.texture.pixelFormat)
-                                          ? m_native_tex
-                                          : [m_native_tex newTextureViewWithPixelFormat:drawable_M.texture.pixelFormat];
-            [blit copyFromTexture:(copy_src ? copy_src : m_native_tex)
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(m_native_tex.width, m_native_tex.height, 1)
-                        toTexture:drawable_M.texture
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit endEncoding];
-        }
+            if (use_render_M) {
+                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = drawable_M.texture;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> ren = [cbM renderCommandEncoderWithDescriptor:rpd];
+                if (!ren) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
+                PresentOverlayUniforms u{cfg.hud_overlay ? 1u : 0u, 1u, (cfg.use_metal4 || info.is_metal4) ? 1u : 0u,
+                                         static_cast<std::uint32_t>(cfg.low_latency)};
+                [ren setRenderPipelineState:blit_pso];
+                [ren setFragmentTexture:(src_view ? src_view : m_native_tex) atIndex:0];
+                [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [ren endEncoding];
+            } else {
+                id<MTLBlitCommandEncoder> blit = [cbM blitCommandEncoder];
+                if (!blit) { fail_open(pqueue, cap_ev, info.capture_event_value); return false; }
+                [blit copyFromTexture:src_view sourceSlice:0 sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(m_native_tex.width, m_native_tex.height, 1)
+                            toTexture:drawable_M.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
+            order_val = sess->next_present_order_value++;
+            [cbM encodeSignalEvent:order_ev value:order_val];
+            [cbM presentDrawable:drawable_M];
 
-        [cbM encodeSignalEvent:order_ev value:order_val];
-        [cbM presentDrawable:drawable_M];
-
-        std::weak_ptr<LayerSession> weak_sess = sess;
-        [cbM addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            (void)completed;
-            if (auto s = weak_sess.lock()) {
-                s->generated_completed.fetch_add(1, std::memory_order_relaxed);
-                if (gen_holder && gen_holder->completion) {
-                    if (auto fg_ns = gen_holder->completion->gpu_execution_time_ns()) {
-                        // Record FG GPU time independently so game GPU & queue-wait EMAs
-                        // are never polluted by asynchronous MetalFX completion times.
-                        s->low_latency.note_fg_gpu_completed(static_cast<std::int64_t>(*fg_ns));
+            std::weak_ptr<LayerSession> weak_sess = sess;
+            [cbM addCompletedHandler:^(id<MTLCommandBuffer>) {
+                if (auto s = weak_sess.lock()) {
+                    s->generated_completed.fetch_add(1, std::memory_order_relaxed);
+                    if (gen_holder && gen_holder->completion) {
+                        if (auto fg_ns = gen_holder->completion->gpu_execution_time_ns()) {
+                            s->low_latency.note_fg_gpu_completed(static_cast<std::int64_t>(*fg_ns));
+                        }
                     }
                 }
+                (void)gen_holder;
+            }];
+            [cbM commit];
+            sess->generated_submitted.fetch_add(1, std::memory_order_relaxed);
+
+            id<MTLCommandBuffer> cbB = [pqueue commandBuffer];
+            if (!cbB) {
+                present_drawable_direct(drawable_B, mode, time_or_duration);
+                sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+                return true;
             }
-            (void)gen_holder;
-        }];
-        [cbM commit];
-        sess->generated_submitted.fetch_add(1, std::memory_order_relaxed);
+            [cbB encodeWaitForEvent:order_ev value:order_val];
+            [cbB encodeWaitForEvent:cap_ev value:info.capture_event_value];
 
-        id<MTLCommandBuffer> cbB = [pqueue commandBuffer];
-        [cbB encodeWaitForEvent:order_ev value:order_val];
-        [cbB encodeWaitForEvent:cap_ev value:info.capture_event_value];
-
-        if (cfg.hud_overlay && blit_pso != nil && b_capture_tex != nil) {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = drawable_B.texture;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> ren = [cbB renderCommandEncoderWithDescriptor:rpd];
-            PresentOverlayUniforms u{};
-            u.overlay_enabled = 1u;
-            u.is_interpolated = 0u;
-            u.is_metal4 = (cfg.use_metal4 || info.is_metal4) ? 1u : 0u;
-            u.low_latency_mode = static_cast<std::uint32_t>(cfg.low_latency);
-            [ren setRenderPipelineState:blit_pso];
-            [ren setFragmentTexture:b_capture_tex atIndex:0];
-            [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [ren endEncoding];
-        }
-
-        if (mode == PresentMode::at_time && time_or_duration > 0.0) {
-            [cbB presentDrawable:drawable_B atTime:time_or_duration];
-        } else {
-            const double dur = (mode == PresentMode::after_minimum_duration && time_or_duration > half_period_sec)
-                                   ? time_or_duration
-                                   : half_period_sec;
-            [cbB presentDrawable:drawable_B afterMinimumDuration:dur];
-        }
-
-        [drawable_B addPresentedHandler:^(id<MTLDrawable> presented) {
-            if (auto s = weak_sess.lock()) {
-                const std::int64_t pt = media_sec_to_steady_ns(presented.presentedTime);
-                s->low_latency.note_frame_presented(b_seq, pt > 0 ? pt : steady_now_ns());
+            // Blend only the 142x20 status pill with scissor rect instead of full-screen redraw.
+            if (cfg.hud_overlay && overlay_pso != nil && drawable_B.texture.width >= 160 && drawable_B.texture.height >= 40) {
+                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = drawable_B.texture;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                if (id<MTLRenderCommandEncoder> ren = [cbB renderCommandEncoderWithDescriptor:rpd]) {
+                    [ren setScissorRect:MTLScissorRect{14, 14, 142, 20}];
+                    PresentOverlayUniforms u{1u, 0u, (cfg.use_metal4 || info.is_metal4) ? 1u : 0u,
+                                             static_cast<std::uint32_t>(cfg.low_latency)};
+                    [ren setRenderPipelineState:overlay_pso];
+                    [ren setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                    [ren drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [ren endEncoding];
+                }
             }
-        }];
-        [cbB commit];
-        sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+            if (mode == PresentMode::at_time && time_or_duration > 0.0) {
+                [cbB presentDrawable:drawable_B atTime:time_or_duration];
+            } else {
+                const double dur = (mode == PresentMode::after_minimum_duration && time_or_duration > half_period_sec)
+                                       ? time_or_duration : half_period_sec;
+                [cbB presentDrawable:drawable_B afterMinimumDuration:dur];
+            }
+            [drawable_B addPresentedHandler:^(id<MTLDrawable> presented) {
+                if (auto s = weak_sess.lock()) {
+                    const std::int64_t pt = media_sec_to_steady_ns(presented.presentedTime);
+                    s->low_latency.note_frame_presented(b_seq, pt > 0 ? pt : steady_now_ns());
+                }
+            }];
+            [cbB commit];
+            sess->source_presented.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-
     return true;
 }
 
 std::string InjectRuntime::handle_ipc_command(const std::string& command) {
     std::istringstream iss(command);
-    std::string verb;
+    std::string verb, arg;
     iss >> verb;
-    for (char& c : verb) {
-        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    }
+    for (char& c : verb) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    iss >> arg;
+    auto arg_upper = arg;
+    for (char& c : arg_upper) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
 
-    if (verb == "STATUS" || verb == "STATS" || verb == "PING") {
-        return stats_json();
-    }
-    if (verb == "ON" || verb == "ENABLE") {
-        set_enabled(true);
-        return stats_json();
-    }
-    if (verb == "OFF" || verb == "DISABLE") {
-        set_enabled(false);
-        return stats_json();
-    }
-    if (verb == "TOGGLE") {
-        set_enabled(!config().enabled);
-        return stats_json();
-    }
+    if (verb == "STATUS" || verb == "STATS" || verb == "PING") return stats_json();
+    if (verb == "ON" || verb == "ENABLE") { set_enabled(true); return stats_json(); }
+    if (verb == "OFF" || verb == "DISABLE") { set_enabled(false); return stats_json(); }
+    if (verb == "TOGGLE") { set_enabled(!config().enabled); return stats_json(); }
     if (verb == "LOW_LATENCY" || verb == "LOWLAT" || verb == "LL") {
-        std::string arg;
-        iss >> arg;
-        if (arg == "0" || arg == "OFF" || arg == "off") {
-            set_low_latency_mode(pacing::LowLatencyMode::off);
-        } else if (arg == "2" || arg == "BOOST" || arg == "boost") {
-            set_low_latency_mode(pacing::LowLatencyMode::on_plus_boost);
-        } else {
-            set_low_latency_mode(pacing::LowLatencyMode::on);
-        }
+        set_low_latency_mode((arg_upper == "0" || arg_upper == "OFF") ? pacing::LowLatencyMode::off
+            : ((arg_upper == "2" || arg_upper == "BOOST" || arg_upper == "ON+BOOST")
+                ? pacing::LowLatencyMode::on_plus_boost : pacing::LowLatencyMode::on));
         return stats_json();
     }
     if (verb == "OVERLAY") {
-        std::string arg;
-        iss >> arg;
-        if (arg == "ON" || arg == "on" || arg == "1") {
-            set_hud_overlay(true);
-        } else if (arg == "OFF" || arg == "off" || arg == "0") {
-            set_hud_overlay(false);
-        } else {
-            set_hud_overlay(!config().hud_overlay);
-        }
+        set_hud_overlay((arg_upper == "ON" || arg_upper == "1") ? true
+            : ((arg_upper == "OFF" || arg_upper == "0") ? false : !config().hud_overlay));
         return stats_json();
     }
-    if (verb == "ZSAD") {
-        std::string arg;
-        iss >> arg;
-        set_zsad(arg == "ON" || arg == "on" || arg == "1");
-        return stats_json();
-    }
-    if (verb == "HUD_PROTECT") {
-        std::string arg;
-        iss >> arg;
-        set_hud_protection(!(arg == "OFF" || arg == "off" || arg == "0"));
-        return stats_json();
-    }
+    if (verb == "ZSAD") { set_zsad(arg_upper == "ON" || arg_upper == "1"); return stats_json(); }
+    if (verb == "HUD_PROTECT") { set_hud_protection(!(arg_upper == "OFF" || arg_upper == "0")); return stats_json(); }
     if (verb == "FPS_CAP") {
-        double fps = 0.0;
-        if (iss >> fps) {
-            set_explicit_fps_cap(fps);
-        }
+        char* end = nullptr;
+        const double fps = std::strtod(arg.c_str(), &end);
+        if (end && end != arg.c_str() && *end == '\0' && std::isfinite(fps)) set_explicit_fps_cap(fps);
         return stats_json();
     }
     return "{\"error\":\"unknown_command\"}";
@@ -1476,31 +1197,32 @@ std::string InjectRuntime::stats_json() const {
     std::uint64_t m3_cap = 0, m4_cap = 0, gen_sub = 0, gen_done = 0, src_pres = 0, pt = 0, fo = 0, rs = 0;
     std::size_t session_count = 0;
     pacing::LowLatencyTelemetry ll_tel{};
+    std::uint64_t best_activity = 0;
     bool has_ll = false;
 
-    if (impl_) {
-        std::lock_guard<std::mutex> lock(impl_->state_mutex);
-        for (const auto& [_, s] : impl_->sessions) {
+    if (auto impl = snapshot_impl()) {
+        std::lock_guard<std::mutex> lock(impl->state_mutex);
+        for (const auto& [_, s] : impl->sessions) {
             if (s->owner_layer == nil) continue;
             ++session_count;
-            m3_cap += s->metal3_captures.load(std::memory_order_relaxed);
-            m4_cap += s->metal4_captures.load(std::memory_order_relaxed);
+            const auto s_m3 = s->metal3_captures.load(std::memory_order_relaxed);
+            const auto s_m4 = s->metal4_captures.load(std::memory_order_relaxed);
+            m3_cap += s_m3; m4_cap += s_m4;
             gen_sub += s->generated_submitted.load(std::memory_order_relaxed);
             gen_done += s->generated_completed.load(std::memory_order_relaxed);
             src_pres += s->source_presented.load(std::memory_order_relaxed);
             pt += s->passthrough_frames.load(std::memory_order_relaxed);
             fo += s->fail_open_frames.load(std::memory_order_relaxed);
             rs += s->resize_resets.load(std::memory_order_relaxed);
-            if (!has_ll) {
+            if (!has_ll || s_m3 + s_m4 > best_activity) {
                 ll_tel = s->low_latency.telemetry();
+                best_activity = s_m3 + s_m4;
                 has_ll = true;
             }
         }
     }
 
-    char buf[1024];
-    std::snprintf(
-        buf, sizeof(buf),
+    constexpr const char* kFmt =
         "{\"pid\":%d,\"process\":\"%s\",\"enabled\":%s,\"metal4_enabled\":%s,"
         "\"zsad\":%s,\"hud_protection\":%s,\"hud_overlay\":%s,"
         "\"low_latency_mode\":%u,\"sessions\":%zu,"
@@ -1509,30 +1231,30 @@ std::string InjectRuntime::stats_json() const {
         "\"source_presented\":%llu,\"passthrough_frames\":%llu,"
         "\"fail_open_frames\":%llu,\"resize_resets\":%llu,"
         "\"gpu_frame_ms\":%.3f,\"fg_gpu_ms\":%.3f,\"queue_wait_ms\":%.3f,"
-        "\"sim_to_present_p50_ms\":%.3f,\"effective_source_cap_hz\":%.2f}",
-        static_cast<int>(getpid()),
-        current_process_name().c_str(),
-        cfg.enabled ? "true" : "false",
-        cfg.use_metal4 ? "true" : "false",
-        cfg.use_zsad ? "true" : "false",
-        cfg.hud_protection ? "true" : "false",
-        cfg.hud_overlay ? "true" : "false",
-        static_cast<unsigned>(cfg.low_latency),
-        session_count,
-        static_cast<unsigned long long>(m3_cap),
-        static_cast<unsigned long long>(m4_cap),
-        static_cast<unsigned long long>(gen_sub),
-        static_cast<unsigned long long>(gen_done),
-        static_cast<unsigned long long>(src_pres),
-        static_cast<unsigned long long>(pt),
-        static_cast<unsigned long long>(fo),
-        static_cast<unsigned long long>(rs),
-        static_cast<double>(ll_tel.gpu_frame_time_ema_ns) * 1e-6,
-        static_cast<double>(ll_tel.fg_gpu_time_ema_ns) * 1e-6,
-        static_cast<double>(ll_tel.estimated_render_queue_ns) * 1e-6,
-        static_cast<double>(ll_tel.sim_to_present_p50_ns) * 1e-6,
-        ll_tel.effective_source_cap_hz);
-    return std::string(buf);
+        "\"sim_to_present_p50_ms\":%.3f,\"effective_source_cap_hz\":%.2f}";
+    const auto& proc = cached_process_name_json();
+    auto format_into = [&](char* dst, std::size_t cap) {
+        return std::snprintf(
+            dst, cap, kFmt,
+            static_cast<int>(getpid()), proc.c_str(),
+            cfg.enabled ? "true" : "false", cfg.use_metal4 ? "true" : "false",
+            cfg.use_zsad ? "true" : "false", cfg.hud_protection ? "true" : "false",
+            cfg.hud_overlay ? "true" : "false", static_cast<unsigned>(cfg.low_latency), session_count,
+            static_cast<unsigned long long>(m3_cap), static_cast<unsigned long long>(m4_cap),
+            static_cast<unsigned long long>(gen_sub), static_cast<unsigned long long>(gen_done),
+            static_cast<unsigned long long>(src_pres), static_cast<unsigned long long>(pt),
+            static_cast<unsigned long long>(fo), static_cast<unsigned long long>(rs),
+            static_cast<double>(ll_tel.gpu_frame_time_ema_ns) * 1e-6,
+            static_cast<double>(ll_tel.fg_gpu_time_ema_ns) * 1e-6,
+            static_cast<double>(ll_tel.estimated_render_queue_ns) * 1e-6,
+            static_cast<double>(ll_tel.sim_to_present_p50_ns) * 1e-6,
+            ll_tel.effective_source_cap_hz);
+    };
+    const int needed = format_into(nullptr, 0);
+    if (needed <= 0) return "{}";
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    (void)format_into(out.data(), out.size() + 1u);
+    return out;
 }
 
 } // namespace framegen::inject

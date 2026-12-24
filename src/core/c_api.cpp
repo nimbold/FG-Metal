@@ -175,10 +175,10 @@ bool same_image_metadata(const framegen_image_t& a, const framegen_image_t& b) {
 }
 
 struct FrameRecord {
+    std::vector<std::shared_ptr<NativeLease>> leases;
     framegen_source_frame_t source{};
     FrameInput input;
     std::shared_ptr<const GpuSyncPoint> render_dependency;
-    std::vector<std::shared_ptr<NativeLease>> leases;
     std::uint64_t history_generation{};
 };
 
@@ -199,11 +199,12 @@ struct TicketImpl {
 
 struct ContextImpl : std::enable_shared_from_this<ContextImpl> {
     std::mutex backend_operation_mutex, mutex;
+    // Destroyed last so backend/generator teardown runs while the native device lease is still held.
+    std::shared_ptr<NativeLease> device_lease;
     std::shared_ptr<detail::BackendProvider> provider;
     detail::BackendInstance backend;
     framegen_backend_info_t backend_info{};
     std::unique_ptr<FrameGenerator> generator;
-    std::shared_ptr<NativeLease> device_lease;
     framegen_capability_result_t capabilities{};
     framegen_context_config_t config{};
     framegen_hud_options_t hud_options{};
@@ -214,7 +215,7 @@ struct ContextImpl : std::enable_shared_from_this<ContextImpl> {
     std::uint64_t device_id{}, history_generation{1}, last_source_frame_id{}, next_ticket_id{1};
     std::uint64_t last_backend_history_generation{}, stream_id{}, clock_domain{};
     std::shared_ptr<ContextImpl> emergency_retirement_hold;
-    std::uint32_t max_in_flight{2}, history_capacity{4}, active_in_flight{};
+    std::uint32_t max_in_flight{2}, history_capacity{4}, active_in_flight{}, pending_submissions{};
     bool configured{}, device_lost{}, destroyed{};
 };
 
@@ -291,6 +292,7 @@ private:
         for (;;) {
             std::unique_lock queue_lock(mutex_);
             condition_.wait(queue_lock, [&] { return !states_.empty(); });
+            std::vector<std::shared_ptr<ContextImpl>> ready_to_release;
             for (auto it = states_.begin(); it != states_.end();) {
                 const auto& state = *it;
                 bool empty{};
@@ -302,7 +304,17 @@ private:
                         return t.client_released && t.presentation_notified && (!t.gpu_completed || !t.consumer_finished);
                     });
                 }
-                it = empty ? states_.erase(it) : std::next(it);
+                if (empty) {
+                    ready_to_release.push_back(std::move(*it));
+                    it = states_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (!ready_to_release.empty()) {
+                queue_lock.unlock();
+                ready_to_release.clear();
+                queue_lock.lock();
             }
             if (!states_.empty()) condition_.wait_for(queue_lock, std::chrono::milliseconds(5));
         }
@@ -638,9 +650,13 @@ framegen_status_t framegen_context_set_hud_options(framegen_context_t* context, 
             if (options->debug_visualization != FRAMEGEN_HUD_DEBUG_DISABLED && options->debug_visualization != FRAMEGEN_HUD_DEBUG_FINAL_COMPOSITE &&
                 (!(sup & FRAMEGEN_CAP_HUD_DEBUG_VISUALIZATION) || !(neg & FRAMEGEN_CAP_HUD_DEBUG_VISUALIZATION)))
                 return fail(FRAMEGEN_STATUS_CAPABILITY_UNAVAILABLE, "HUD debug visualization must be supported and negotiated");
-            if (std::memcmp(&state->hud_options, options, offsetof(framegen_hud_options_t, reserved)) == 0) return succeed();
+            if (state->hud_options.mode == options->mode &&
+                state->hud_options.ui_temporal_source == options->ui_temporal_source &&
+                state->hud_options.debug_visualization == options->debug_visualization) return succeed();
             if (state->history_generation == UINT64_MAX) return fail(FRAMEGEN_STATUS_INTERNAL_ERROR, "history generation sequence is exhausted");
-            state->hud_options = *options;
+            state->hud_options = {.struct_size = sizeof(framegen_hud_options_t), .struct_version = FRAMEGEN_ABI_VERSION,
+                                  .mode = options->mode, .ui_temporal_source = options->ui_temporal_source,
+                                  .debug_visualization = options->debug_visualization};
             state->last_backend_history_generation = 0;
             invalidate_history_locked(*state, FRAMEGEN_INVALIDATE_HISTORY_RESET, old_frames);
         }
@@ -664,9 +680,13 @@ framegen_status_t framegen_context_set_temporal_quality_options(framegen_context
             if (req && (!(state->backend_info.supported_capabilities & FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER) ||
                         !(state->capabilities.negotiated_capabilities & FRAMEGEN_CAP_TEMPORAL_QUALITY_CONTROLLER)))
                 return fail(FRAMEGEN_STATUS_CAPABILITY_UNAVAILABLE, "temporal quality control must be supported and negotiated");
-            if (std::memcmp(&state->temporal_quality_options, options, offsetof(framegen_temporal_quality_options_t, reserved)) == 0) return succeed();
+            if (state->temporal_quality_options.policy == options->policy &&
+                state->temporal_quality_options.debug_visualization == options->debug_visualization) return succeed();
             if (state->history_generation == UINT64_MAX) return fail(FRAMEGEN_STATUS_INTERNAL_ERROR, "history generation sequence is exhausted");
-            state->temporal_quality_options = *options;
+            state->temporal_quality_options = {.struct_size = sizeof(framegen_temporal_quality_options_t),
+                                               .struct_version = FRAMEGEN_ABI_VERSION,
+                                               .policy = options->policy,
+                                               .debug_visualization = options->debug_visualization};
             state->last_backend_history_generation = 0;
             invalidate_history_locked(*state, FRAMEGEN_INVALIDATE_HISTORY_RESET, old_frames);
         }
@@ -927,7 +947,8 @@ framegen_status_t framegen_request_interpolation(
             if (state->hud_options.mode == FRAMEGEN_HUD_MODE_EXPLICIT_UI_PLANE && (!(pi & FRAMEGEN_INPUT_UI_PLANE) || !(ci & FRAMEGEN_INPUT_UI_PLANE)))
                 return fail(FRAMEGEN_STATUS_CAPABILITY_UNAVAILABLE, "explicit UI-plane mode requires both source UI textures");
             retire_released_tickets_locked(*state);
-            if (state->active_in_flight >= state->max_in_flight || state->tickets.size() >= state->max_in_flight)
+            if (state->active_in_flight >= state->max_in_flight ||
+                state->tickets.size() + state->pending_submissions >= state->max_in_flight)
                 return fail(FRAMEGEN_STATUS_BACKPRESSURE, "GPU work or retained-ticket capacity is currently full");
             if (state->next_ticket_id == 0 || state->next_ticket_id == UINT64_MAX)
                 return fail(FRAMEGEN_STATUS_INTERNAL_ERROR, "interpolation ticket identifier sequence is exhausted");
@@ -954,24 +975,29 @@ framegen_status_t framegen_request_interpolation(
             submission.temporal_quality = to_cpp_temporal_options(state->temporal_quality_options);
             if (prev->render_dependency) submission.gpu_dependencies.push_back(prev->render_dependency);
             if (curr->render_dependency) submission.gpu_dependencies.push_back(curr->render_dependency);
-            state->tickets.emplace(ticket_state->id, ticket_state);
             ++state->active_in_flight;
+            ++state->pending_submissions;
             ticket_state->gpu_counted_in_flight = true;
             ++state->statistics.interpolation_requests;
         }
+
+        // Pre-allocate the map node before submitting live GPU work so insertion is noexcept.
+        decltype(state->tickets) staging;
+        staging.emplace(ticket_state->id, ticket_state);
+        auto ticket_node = staging.extract(ticket_state->id);
 
         {
             std::unique_lock backend_lock(state->backend_operation_mutex);
             {
                 std::scoped_lock lock(state->mutex);
                 if (state->destroyed || state->device_lost || !state->configured ||
-                    state->history_generation != request->history_generation || ticket_state->status == FRAMEGEN_TICKET_INVALIDATED) {
+                    state->history_generation != request->history_generation) {
                     if (ticket_state->gpu_counted_in_flight && state->active_in_flight != 0) {
                         --state->active_in_flight;
                         ticket_state->gpu_counted_in_flight = false;
                     }
+                    if (state->pending_submissions != 0) --state->pending_submissions;
                     ticket_state->gpu_completed = ticket_state->presentation_notified = ticket_state->consumer_finished = true;
-                    state->tickets.erase(ticket_state->id);
                     return state->device_lost ? fail(FRAMEGEN_STATUS_DEVICE_LOST, "device was lost before backend submission")
                         : fail(state->destroyed ? FRAMEGEN_STATUS_INVALID_STATE : FRAMEGEN_STATUS_STALE_FRAME, "history changed before backend submission");
                 }
@@ -982,20 +1008,47 @@ framegen_status_t framegen_request_interpolation(
             catch (const std::exception& e) { generated = std::unexpected(Error{ErrorCode::backend_failure, e.what()}); }
             catch (...) { generated = std::unexpected(Error{ErrorCode::backend_failure, "backend submission threw an unknown exception"}); }
             const auto enqueue_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - enqueue_started).count();
-            std::scoped_lock lock(state->mutex);
-            state->statistics.total_cpu_enqueue_time_ns += static_cast<std::uint64_t>(std::max<std::int64_t>(0, enqueue_ns));
-            if (!generated) {
-                if (ticket_state->gpu_counted_in_flight && state->active_in_flight != 0) {
-                    --state->active_in_flight;
-                    ticket_state->gpu_counted_in_flight = false;
+            bool need_defer = false;
+            framegen_status_t post_fail_status = FRAMEGEN_STATUS_OK;
+            const char* post_fail_msg = nullptr;
+            {
+                std::scoped_lock lock(state->mutex);
+                if (state->pending_submissions != 0) --state->pending_submissions;
+                state->statistics.total_cpu_enqueue_time_ns += static_cast<std::uint64_t>(std::max<std::int64_t>(0, enqueue_ns));
+                if (!generated) {
+                    if (ticket_state->gpu_counted_in_flight && state->active_in_flight != 0) {
+                        --state->active_in_flight;
+                        ticket_state->gpu_counted_in_flight = false;
+                    }
+                    ticket_state->gpu_completed = true;
+                    ++state->statistics.failed_requests;
+                    return fail(map_cpp_error(generated.error()), generated.error().message);
                 }
-                ticket_state->gpu_completed = true;
-                ++state->statistics.failed_requests;
-                state->tickets.erase(ticket_state->id);
-                return fail(map_cpp_error(generated.error()), generated.error().message);
+                ticket_state->generated = std::move(*generated);
+                // Re-check lifecycle/history after submit() in case invalidation or destroy raced with backend submit.
+                if (state->destroyed || state->device_lost || !state->configured ||
+                    state->history_generation != request->history_generation) {
+                    ticket_state->status = state->device_lost ? FRAMEGEN_TICKET_FAILED : FRAMEGEN_TICKET_INVALIDATED;
+                    ticket_state->error_status = state->device_lost ? FRAMEGEN_STATUS_DEVICE_LOST : FRAMEGEN_STATUS_STALE_FRAME;
+                    ticket_state->client_released = true;
+                    ticket_state->presentation_notified = true;
+                    ticket_state->consumer_finished = true;
+                    refresh_ticket_locked(*state, *ticket_state);
+                    if (!ticket_state->gpu_completed) {
+                        state->tickets.insert(std::move(ticket_node));
+                        need_defer = true;
+                    }
+                    post_fail_status = state->device_lost ? FRAMEGEN_STATUS_DEVICE_LOST
+                        : (state->destroyed ? FRAMEGEN_STATUS_INVALID_STATE : FRAMEGEN_STATUS_STALE_FRAME);
+                    post_fail_msg = state->device_lost ? "device was lost during backend submission"
+                        : "history changed during backend submission";
+                } else {
+                    state->tickets.insert(std::move(ticket_node));
+                    state->last_backend_history_generation = request->history_generation;
+                }
             }
-            ticket_state->generated = std::move(*generated);
-            state->last_backend_history_generation = request->history_generation;
+            if (need_defer) DeferredRetirement::instance().enqueue(state);
+            if (post_fail_status != FRAMEGEN_STATUS_OK) return fail(post_fail_status, post_fail_msg);
         }
         *out_ticket = public_ticket.release();
         return succeed();
@@ -1042,8 +1095,8 @@ framegen_status_t framegen_ticket_poll(framegen_ticket_t* ticket, std::int64_t n
             gen->presentation_deadline_ns = t->deadline_ns;
             auto fail_export = [&](framegen_status_t err) {
                 if (!t->presentation_notified) { t->status = FRAMEGEN_TICKET_FAILED; t->error_status = err; ++state->statistics.failed_requests; }
-                out_result->status = t->status;
-                out_result->error_status = t->error_status;
+                out_result->status = FRAMEGEN_TICKET_FAILED;
+                out_result->error_status = err;
                 initialize_output(*gen);
             };
             auto image = state->backend.export_image(t->generated.texture);

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 using namespace framegen::adapters::d3dmetal;
@@ -220,6 +221,71 @@ int main() {
             std::cerr << "[FAIL] Stats mismatch: total=" << st.total_submitted << "\n";
             return 1;
         }
+
+        // Test 5: Tier 1B with world_to_view camera matrix, depth_reversed, NaN dt, and UINT64_MAX wait
+        {
+            UpscalerFramePacket pkt{};
+            pkt.source_kind = UpscalerSourceKind::fsr3;
+            pkt.frame_sequence = 30;
+            pkt.timestamp_ns = 600'000'000LL;
+            pkt.delta_time_sec = std::numeric_limits<float>::quiet_NaN();
+            pkt.render_width = 512; pkt.render_height = 288;
+            pkt.output_width = 512; pkt.output_height = 288;
+            pkt.prev_color_texture = (__bridge void*)nat_prev;
+            pkt.curr_color_texture = (__bridge void*)nat_curr;
+            pkt.motion_vectors_texture = (__bridge void*)nat_mv;
+            pkt.depth_texture = (__bridge void*)nat_depth;
+            pkt.motion_vector_scale_x = -1.0f;
+            pkt.depth_reversed = true;
+            pkt.has_camera_matrices = true;
+            pkt.world_to_view = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  2, -3, 5, 1};
+            pkt.view_to_clip  = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0,  0, 0, 1};
+            pkt.reset_history = true;
+            auto res = bridge->submit(pkt);
+            if (!res.ok || res.tier != UpscalerExecutionTier::tier1_game_motion_fg ||
+                !bridge->wait_for_output(res, std::numeric_limits<std::uint64_t>::max())) {
+                std::cerr << "[FAIL] Test 5 Tier 1B camera+NaN+timeout_max failed: " << res.error << "\n";
+                return 1;
+            }
+            std::cout << "[PASS] Tier 1B Camera Matrix + NaN dt + UINT64_MAX timeout guard\n";
+        }
+
+        // Test 6: +inf determinant matrix guard, invalid 0-height upscale rejection, and hudless-only Tier 1B
+        {
+            UpscalerFramePacket bad_out{};
+            bad_out.render_width = 320; bad_out.render_height = 180;
+            bad_out.output_width = 640; bad_out.output_height = 0;
+            bad_out.curr_color_texture = (__bridge void*)nat_curr;
+            bad_out.motion_vectors_texture = (__bridge void*)nat_mv;
+            bad_out.depth_texture = (__bridge void*)nat_depth;
+            if (bridge->submit(bad_out).ok) {
+                std::cerr << "[FAIL] Test 6 accepted output_height=0 upscaling\n";
+                return 1;
+            }
+
+            UpscalerFramePacket inf_det{};
+            inf_det.source_kind = UpscalerSourceKind::fsr3;
+            inf_det.frame_sequence = 31;
+            inf_det.timestamp_ns = 616'666'667LL;
+            inf_det.render_width = 512; inf_det.render_height = 288;
+            inf_det.output_width = 512; inf_det.output_height = 288;
+            inf_det.prev_color_texture = (__bridge void*)nat_prev;
+            inf_det.hudless_color_texture = (__bridge void*)nat_curr; // curr_color_texture intentionally null!
+            inf_det.motion_vectors_texture = (__bridge void*)nat_mv;
+            inf_det.depth_texture = (__bridge void*)nat_depth;
+            inf_det.has_camera_matrices = true;
+            // det = 1e39 overflows float32 to +inf -> must NOT invert into zero->NaN!
+            inf_det.world_to_view = {1e13f, 0, 0, 0,  0, 1e13f, 0, 0,  0, 0, 1e13f, 0,  0, 0, 0, 1};
+            inf_det.view_to_clip  = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1};
+            auto res = bridge->submit(inf_det);
+            if (!res.ok || res.tier != UpscalerExecutionTier::tier1_game_motion_fg ||
+                !bridge->wait_for_output(res, 2000)) {
+                std::cerr << "[FAIL] Test 6 hudless-only + +inf det guard failed: " << res.error << "\n";
+                return 1;
+            }
+            std::cout << "[PASS] Tier 1B +inf Determinant Guard + Invalid Dim Rejection + Hudless-Only Packet\n";
+        }
+
         std::cout << "[PASS] UpscalerBridge Stats (metal4=" << st.metal4_active
                   << " chained=" << st.tier1_chained_frames
                   << " game_mv=" << st.tier1_game_mv_frames

@@ -39,7 +39,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rife_model.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/postprocess.metal"
     "${CMAKE_CURRENT_SOURCE_DIR}/ffx_optical_flow.metal"
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused_postprocess.metal"
 )
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rife_model.metal" FRAMEGEN_RIFE_METAL_SOURCE)
 configure_file(
@@ -57,12 +56,6 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/ffx_optical_flow.metal" FRAMEGEN_FFX_OPTI
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/ffx_optical_flow_shader.hpp.in"
     "${CMAKE_CURRENT_BINARY_DIR}/ffx_optical_flow_shader.hpp"
-    @ONLY
-)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/fused_postprocess.metal" FRAMEGEN_FUSED_POSTPROCESS_METAL_SOURCE)
-configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/fused_postprocess_shader.hpp.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/fused_postprocess_shader.hpp"
     @ONLY
 )
 target_compile_options(framegen_metal PRIVATE

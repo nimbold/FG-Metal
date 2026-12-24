@@ -246,6 +246,9 @@ private:
     std::vector<std::size_t> decision_trace_slots_;
     std::vector<std::int64_t> added_latencies_;
     std::size_t latency_head_{};
+    mutable std::int64_t cached_p50_ns_{};
+    mutable std::int64_t cached_p95_ns_{};
+    mutable bool latency_stats_dirty_{};
     std::vector<std::uint64_t> terminal_decisions_;
 };
 

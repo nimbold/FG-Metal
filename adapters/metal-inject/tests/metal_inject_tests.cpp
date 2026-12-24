@@ -12,7 +12,9 @@
 #include <signal.h>
 #include <spawn.h>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -335,6 +337,77 @@ int main(int argc, char** argv) {
     fails += test_srgb_and_layer_recreate("Metal4 sRGB + CAMetalLayer Destroy/Recreate",
                                           host_path, dylib_path, ctl_path, "metal4", true);
     fails += test_target_filter_skip(host_path, dylib_path, ctl_path);
+
+    // Regression: redundant per-frame setDrawableSize: with unchanged dims must NOT reset FG!
+    {
+        auto host = spawn_host(
+            host_path, dylib_path,
+            {"--mode", "metal3", "--frames", "12", "--delay-ms", "15", "--resize-frame", "0",
+             "--redundant-set-size", "--hold-ms", "300"},
+            {"FGMETAL_ENABLE=1", "FGMETAL_METAL4=1", "FGMETAL_LOW_LATENCY=1", "FGMETAL_CONTENT_RECT=-4,0,64,64"});
+        std::string log;
+        if (host.pid <= 0 || !wait_for_stdout_token(host.stdout_fd, "DONE_FRAMES", 6000, log)) {
+            std::cerr << "[FAIL] redundant_set_size: host hung\n";
+            if (host.pid > 0) { kill(host.pid, SIGKILL); wait_host_exit(host); }
+            ++fails;
+        } else {
+            // Regression for macOS BSD accept() inheriting O_NONBLOCK:
+            // Connect to the IPC socket, sleep 15ms BEFORE writing, and verify server waits & replies.
+            bool delayed_ipc_ok = false;
+            const std::string spath = "/tmp/fgmetal-ctl." + std::to_string(static_cast<int>(host.pid)) + ".sock";
+            const int sfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (sfd >= 0) {
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                std::strncpy(addr.sun_path, spath.c_str(), sizeof(addr.sun_path) - 1);
+                if (::connect(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    const char msg[] = "STATUS\n";
+                    if (::write(sfd, msg, sizeof(msg) - 1) == static_cast<ssize_t>(sizeof(msg) - 1)) {
+                        char rbuf[512]{};
+                        const ssize_t rn = ::read(sfd, rbuf, sizeof(rbuf) - 1);
+                        delayed_ipc_ok = (rn > 0 && std::string(rbuf, static_cast<std::size_t>(rn)).find("\"pid\"") != std::string::npos);
+                    }
+                }
+                ::close(sfd);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            std::string stats = run_ctl(ctl_path, host.pid, "STATS");
+            const int rc = wait_host_exit(host);
+            std::uint64_t gen_sub = 0, resizes = 0, fail_open = 0;
+            if (rc != 0 || !delayed_ipc_ok ||
+                !extract_u64(stats, "generated_submitted", gen_sub) ||
+                !extract_u64(stats, "resize_resets", resizes) ||
+                !extract_u64(stats, "fail_open_frames", fail_open) ||
+                gen_sub < 6 || resizes != 0 || fail_open != 0) {
+                std::cerr << "[FAIL] redundant_set_size+delayed_ipc: rc=" << rc
+                          << " delayed_ipc=" << delayed_ipc_ok << " stats=" << stats << "\n";
+                ++fails;
+            } else {
+                std::cout << "[PASS] Redundant unchanged setDrawableSize + delayed blocking IPC + negative rect guard (gen="
+                          << gen_sub << " resizes=" << resizes << ")\n";
+            }
+        }
+    }
+
+    // Regression: fgmetal-ctl must reject 64->32 bit overflowing --pid values (4294967295 -> -1).
+    {
+        pid_t p = fork();
+        if (p == 0) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+            execl(ctl_path.c_str(), ctl_path.c_str(), "--pid", "4294967295", "STATUS", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(p, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 2) {
+            std::cerr << "[FAIL] fgmetal-ctl overflow --pid did not exit 2\n";
+            ++fails;
+        } else {
+            std::cout << "[PASS] fgmetal-ctl rejects 64->32 bit overflowing --pid\n";
+        }
+    }
 
     return fails == 0 ? 0 : 1;
 }

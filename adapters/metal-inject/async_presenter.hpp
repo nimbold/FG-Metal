@@ -11,6 +11,8 @@
 #include "config.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace framegen::inject {
@@ -122,7 +124,9 @@ private:
     ~InjectRuntime();
 
     struct Impl;
-    Impl* impl_{nullptr};
+    std::shared_ptr<Impl> snapshot_impl() const noexcept;
+    mutable std::mutex impl_mutex_;
+    std::shared_ptr<Impl> impl_;
 };
 
 /// Thread-local reentrancy guard so internal `nextDrawable` / `commit` / `present`

@@ -1,6 +1,7 @@
 #include "framegen/pacing.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -26,27 +27,45 @@ std::optional<std::int64_t> positive_difference(std::int64_t end, std::int64_t s
 }
 
 std::int64_t interpolate_timestamp(std::int64_t start, std::int64_t end, float fraction) noexcept {
-    const long double delta = static_cast<long double>(end) - static_cast<long double>(start);
-    const auto rounded = std::round(static_cast<long double>(start) + delta * static_cast<long double>(fraction));
-    if (rounded >= static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
-        return std::numeric_limits<std::int64_t>::max();
+    if (end <= start) return start;
+    if (!std::isfinite(fraction) || fraction <= 0.0F) return start;
+    if (fraction >= 1.0F) return end;
+    const auto delta = static_cast<__uint128_t>(static_cast<std::uint64_t>(end) - static_cast<std::uint64_t>(start));
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(fraction);
+    const std::uint32_t exp_bits = (bits >> 23) & 0xFFu;
+    const std::uint32_t mant = exp_bits == 0 ? (bits & 0x7FFFFFu) : ((bits & 0x7FFFFFu) | 0x800000u);
+    const int exp = exp_bits == 0 ? -149 : static_cast<int>(exp_bits) - 150;
+    __uint128_t offset = 0;
+    if (exp >= 0) {
+        offset = delta;
+    } else {
+        const unsigned shift = static_cast<unsigned>(-exp);
+        if (shift < 128u) {
+            offset = (delta * static_cast<__uint128_t>(mant) + (static_cast<__uint128_t>(1) << (shift - 1u))) >> shift;
+        }
     }
-    if (rounded <= static_cast<long double>(std::numeric_limits<std::int64_t>::min() + 1)) {
-        return std::numeric_limits<std::int64_t>::min() + 1;
-    }
-    return static_cast<std::int64_t>(rounded);
+    if (offset > delta) offset = delta;
+    const __int128 result = static_cast<__int128>(start) + static_cast<__int128>(offset);
+    return static_cast<std::int64_t>(std::clamp<__int128>(
+        result,
+        static_cast<__int128>(std::numeric_limits<std::int64_t>::min() + 1),
+        static_cast<__int128>(std::numeric_limits<std::int64_t>::max())));
 }
 
 std::pair<std::int64_t, std::int64_t> percentiles_50_95(std::vector<std::int64_t> values) {
     if (values.empty()) return {0, 0};
-    auto nth = [&](double p) {
-        const auto idx = std::min<std::size_t>(
-            static_cast<std::size_t>(std::ceil(p * static_cast<double>(values.size()))) - 1,
-            values.size() - 1);
-        std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(idx), values.end());
-        return values[idx];
-    };
-    return {nth(0.50), nth(0.95)};
+    const auto n = values.size();
+    const auto idx50 = std::min<std::size_t>(
+        static_cast<std::size_t>(std::ceil(0.50 * static_cast<double>(n))) - 1, n - 1);
+    const auto idx95 = std::min<std::size_t>(
+        static_cast<std::size_t>(std::ceil(0.95 * static_cast<double>(n))) - 1, n - 1);
+    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(idx50), values.end());
+    const auto p50 = values[idx50];
+    if (idx95 > idx50) {
+        std::nth_element(values.begin() + static_cast<std::ptrdiff_t>(idx50 + 1),
+                         values.begin() + static_cast<std::ptrdiff_t>(idx95), values.end());
+    }
+    return {p50, values[idx95]};
 }
 
 Error invalid(std::string message) {
@@ -144,7 +163,8 @@ Result<std::optional<GenerationRequest>> PresentationScheduler::submit_source_fr
         .presentation_deadline_ns = presentation_deadline,
         .timing_generation = timing_generation_,
     };
-    latest_opportunity_ = request;
+    // Never clobber an active or ready pending opportunity when a later source arrives early.
+    if (!active_ && !ready_) latest_opportunity_ = request;
 
     if (now_ns >= request.generation_deadline_ns) {
         ++dropped_generated_frames_;
@@ -262,6 +282,15 @@ Result<bool> PresentationScheduler::note_generated_ready(
 
 PresentationDecision PresentationScheduler::on_display_opportunity(const DisplayOpportunity& opportunity) {
     std::scoped_lock lock(mutex_);
+    if (opportunity.callback_timestamp_ns == kUnknownTimestamp ||
+        opportunity.target_presentation_ns == kUnknownTimestamp) {
+        return PresentationDecision{
+            .decision_id = next_decision_id_ == UINT64_MAX ? 0 : next_decision_id_++,
+            .disposition = PresentationDisposition::no_frame,
+            .target_presentation_ns = opportunity.target_presentation_ns,
+            .render_submit_deadline_ns = opportunity.render_deadline_ns,
+        };
+    }
     std::vector<std::uint64_t> retired_request_ids;
     if (display_timing_seen_ && timing_generation_ != opportunity.timing_generation) {
         if (active_) retired_request_ids.push_back(active_->request.request_id);
@@ -315,6 +344,7 @@ PresentationDecision PresentationScheduler::on_display_opportunity(const Display
         trace = trace_for_generation_locked(*ready_, decision);
         trace.queue_depth = queue_depth_locked();
         ready_.reset();
+        latest_opportunity_.reset();
     } else if (latest_opportunity_ && matches_target(*latest_opportunity_)) {
         bool trace_copied = false;
         if (active_ && active_->request.request_id == latest_opportunity_->request_id) {
@@ -346,6 +376,7 @@ PresentationDecision PresentationScheduler::on_display_opportunity(const Display
         trace.render_submit_deadline_ns = opportunity.render_deadline_ns;
         trace.queue_depth = queue_depth_locked();
         ++real_frame_fallbacks_;
+        latest_opportunity_.reset();
     } else if (const auto source = fallback_source_locked(
                    opportunity.target_presentation_ns, output_latency_locked(source_period_ns_))) {
         decision.disposition = PresentationDisposition::real_frame;
@@ -425,6 +456,7 @@ void PresentationScheduler::note_actual_presentation(
                 added_latencies_[latency_head_] = sample;
                 latency_head_ = (latency_head_ + 1) % config_.diagnostics_capacity;
             }
+            latency_stats_dirty_ = true;
         }
     }
     if (trace) {
@@ -458,13 +490,18 @@ void PresentationScheduler::note_dropped_drawable(
 
 DiagnosticsSnapshot PresentationScheduler::diagnostics() const {
     std::scoped_lock lock(mutex_);
-    const auto [p50, p95] = percentiles_50_95(added_latencies_);
+    if (latency_stats_dirty_) {
+        std::tie(cached_p50_ns_, cached_p95_ns_) = percentiles_50_95(added_latencies_);
+        latency_stats_dirty_ = false;
+    }
     std::vector<FrameTrace> recent;
     recent.reserve(trace_count_);
     const auto cap = traces_.size();
-    const auto start = trace_count_ < cap ? 0 : trace_head_;
-    for (std::size_t i = 0; i < trace_count_; ++i) {
-        recent.push_back(traces_[(start + i) % cap]);
+    if (trace_count_ < cap) {
+        recent.insert(recent.end(), traces_.begin(), traces_.begin() + static_cast<std::ptrdiff_t>(trace_count_));
+    } else if (cap > 0) {
+        recent.insert(recent.end(), traces_.begin() + static_cast<std::ptrdiff_t>(trace_head_), traces_.end());
+        recent.insert(recent.end(), traces_.begin(), traces_.begin() + static_cast<std::ptrdiff_t>(trace_head_));
     }
     return DiagnosticsSnapshot{
         .source_frames = submitted_frames_,
@@ -489,8 +526,8 @@ DiagnosticsSnapshot PresentationScheduler::diagnostics() const {
         .last_generated_ready_ns = last_generated_ready_ns_,
         .last_target_presentation_ns = last_target_presentation_ns_,
         .last_actual_presentation_ns = last_actual_presentation_ns_,
-        .p50_added_latency_ns = p50,
-        .p95_added_latency_ns = p95,
+        .p50_added_latency_ns = cached_p50_ns_,
+        .p95_added_latency_ns = cached_p95_ns_,
         .recent_frames = std::move(recent),
     };
 }
@@ -570,6 +607,12 @@ void PresentationScheduler::update_display_generation_locked(const DisplayOpport
         display_timing_seen_ = true;
         timing_generation_ = opportunity.timing_generation;
         refresh_period_ns_ = std::max<std::int64_t>(1, opportunity.refresh_period_ns);
+        // Adopt initial display generation for pre-vsync queued work tagged with generation 0.
+        if (active_ && active_->request.timing_generation == 0) active_->request.timing_generation = timing_generation_;
+        if (ready_ && ready_->request.timing_generation == 0) ready_->request.timing_generation = timing_generation_;
+        if (latest_opportunity_ && latest_opportunity_->timing_generation == 0) {
+            latest_opportunity_->timing_generation = timing_generation_;
+        }
         return;
     }
     if (timing_generation_ == opportunity.timing_generation) return;
